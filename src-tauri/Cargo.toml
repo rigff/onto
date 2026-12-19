@@ -1,6 +1,6 @@
 [package]
 name = "onto"
-version = "0.2.0"
+version = "0.2.1"
 description = "Onto - оболочка для сессий Claude Code с голосовым вводом"
 authors = ["rigff"]
 edition = "2021"
@@ -30,6 +30,6 @@ libc = "0.2"
 [profile.release]
 codegen-units = 1
 lto = true
-opt-level = "s"
+opt-level = 3
 panic = "abort"
 strip = true

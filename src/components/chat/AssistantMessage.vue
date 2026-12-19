@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from "vue";
 
 import { enhanceCodeBlocks } from "../../lib/modules/code-copy";
-import { renderMarkdown, renderMarkdownFresh } from "../../lib/modules/markdown-render";
+import { renderMarkdown, renderMarkdownFresh, renderStreamingMarkdownBlocks } from "../../lib/modules/markdown-render";
 import { splitMermaidFences } from "../../lib/modules/mermaid";
 import { formatClock } from "../../lib/modules/timestamps";
 import type { DisplayMessage } from "../../lib/types";
@@ -66,7 +66,8 @@ interface RenderSegment {
 /**
  * Сообщение режется на markdown-куски и блоки ```mermaid```, которые
  * рисует отдельный компонент. Пока идет стриминг (блок может быть не
- * дописан), все сообщение рендерится как обычный markdown.
+ * дописан), сообщение рендерится markdown-блоками: закрытые блоки берутся
+ * из кэша, пересчитывается только недописанный хвост.
  */
 const segments = computed<RenderSegment[]>(() => {
   const result: RenderSegment[] = [];
@@ -75,7 +76,15 @@ const segments = computed<RenderSegment[]>(() => {
     const html = cacheable ? renderMarkdown(text) : renderMarkdownFresh(text);
     if (html.trim().length > 0) result.push({ key: result.length, kind: "markdown", html });
   };
-  if (props.message.streaming || props.message.isError) {
+  if (props.message.streaming && !props.message.isError) {
+    if (renderedText.value.trim().length > 0) {
+      for (const block of renderStreamingMarkdownBlocks(renderedText.value)) {
+        result.push({ key: block.key, kind: "markdown", html: block.html });
+      }
+    }
+    return result;
+  }
+  if (props.message.isError) {
     if (renderedText.value.trim().length > 0) pushMarkdown(renderedText.value);
     return result;
   }

@@ -10,11 +10,35 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::ipc::Channel;
+use tauri::{AppHandle, Manager};
 
 use super::permissions::PendingPermissions;
 use super::{process, protocol, stream_reader};
 use crate::models::{ImageAttachment, LiveSessionInfo, SessionEvent};
+
+/// Канал событий сессии: поток чтения держит общую копию, а повторный
+/// start_session (например, после перезагрузки окна) подменяет канал,
+/// не перезапуская процесс.
+#[derive(Clone)]
+pub struct SessionEventSink {
+    events: Arc<Mutex<Channel<SessionEvent>>>,
+}
+
+impl SessionEventSink {
+    fn new(events: Channel<SessionEvent>) -> Self {
+        Self { events: Arc::new(Mutex::new(events)) }
+    }
+
+    pub fn send(&self, event: SessionEvent) {
+        let events = self.events.lock().unwrap();
+        let _ = events.send(event);
+    }
+
+    fn replace(&self, events: Channel<SessionEvent>) {
+        *self.events.lock().unwrap() = events;
+    }
+}
 
 /// Живой процесс сессии: для управления хватает stdin и pid.
 struct RunningSession {
@@ -30,6 +54,8 @@ struct RunningSession {
     /// Остановка запрошена приложением (перезапуск/закрытие вкладки):
     /// watcher выхода не шлет session_exited, чтобы не сбить новый процесс.
     stop_requested: Arc<AtomicBool>,
+    /// Куда уходят события процесса.
+    events: SessionEventSink,
 }
 
 #[derive(Default)]
@@ -39,7 +65,7 @@ pub struct SessionProcessManager {
 }
 
 impl SessionProcessManager {
-    /// Запускает процесс Claude; события уходят через emit "session-event".
+    /// Запускает процесс Claude; события идут в канал events.
     pub fn start(
         &self,
         app: &AppHandle,
@@ -48,11 +74,17 @@ impl SessionProcessManager {
         resume: bool,
         model: Option<&str>,
         allow_bypass_permissions: bool,
+        events: Channel<SessionEvent>,
     ) -> Result<(), String> {
-        if self.sessions.lock().unwrap().contains_key(session_id) {
-            // Процесс уже запущен (например, окно перезагрузилось): повторяем
-            // initialize-handshake, чтобы фронтенд снова получил каталог
-            // команд и моделей.
+        let existing = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions.get(session_id).map(|session| session.events.clone())
+        };
+        if let Some(sink) = existing {
+            // Процесс уже запущен (например, окно перезагрузилось): канал
+            // подменяем и повторяем initialize-handshake, чтобы фронтенд
+            // снова получил каталог команд и моделей.
+            sink.replace(events);
             let initialize = protocol::initialize(&format!("initialize-{session_id}"));
             let _ = self.write_frame(session_id, &initialize);
             return Ok(());
@@ -94,6 +126,7 @@ impl SessionProcessManager {
         let stderr = child.stderr.take().ok_or("Не удалось получить stderr процесса")?;
 
         let stop_requested = Arc::new(AtomicBool::new(false));
+        let sink = SessionEventSink::new(events);
         self.sessions.lock().unwrap().insert(
             session_id.to_string(),
             RunningSession {
@@ -103,6 +136,7 @@ impl SessionProcessManager {
                 busy_since_ms: None,
                 allow_bypass_permissions,
                 stop_requested: stop_requested.clone(),
+                events: sink.clone(),
             },
         );
 
@@ -110,9 +144,9 @@ impl SessionProcessManager {
         let initialize = protocol::initialize(&format!("initialize-{session_id}"));
         let _ = self.write_frame(session_id, &initialize);
 
-        stream_reader::spawn_stdout_reader(app.clone(), session_id.to_string(), stdout);
-        stream_reader::spawn_stderr_reader(app.clone(), session_id.to_string(), stderr);
-        spawn_exit_watcher(app.clone(), session_id.to_string(), child, stop_requested);
+        stream_reader::spawn_stdout_reader(app.clone(), session_id.to_string(), stdout, sink.clone());
+        stream_reader::spawn_stderr_reader(session_id.to_string(), stderr, sink.clone());
+        spawn_exit_watcher(app.clone(), session_id.to_string(), child, stop_requested, sink);
         Ok(())
     }
 
@@ -253,17 +287,20 @@ fn now_millis() -> i64 {
 
 /// Ждет завершения процесса и убирает сессию из реестра; фронтенд узнает
 /// об этом из события session_exited (кроме намеренной остановки приложением).
-fn spawn_exit_watcher(app: AppHandle, session_id: String, mut child: Child, stop_requested: Arc<AtomicBool>) {
+fn spawn_exit_watcher(
+    app: AppHandle,
+    session_id: String,
+    mut child: Child,
+    stop_requested: Arc<AtomicBool>,
+    events: SessionEventSink,
+) {
     thread::spawn(move || {
         let code = child.wait().ok().and_then(|status| status.code());
         if !stop_requested.load(Ordering::Acquire) {
-            let _ = app.emit(
-                "session-event",
-                SessionEvent {
-                    session_id: session_id.clone(),
-                    payload: serde_json::json!({ "kind": "session_exited", "code": code }),
-                },
-            );
+            events.send(SessionEvent {
+                session_id: session_id.clone(),
+                payload: serde_json::json!({ "kind": "session_exited", "code": code }),
+            });
         }
         let manager = app.state::<SessionProcessManager>();
         manager.sessions.lock().unwrap().remove(&session_id);

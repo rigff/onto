@@ -1,4 +1,4 @@
-import type { SessionEventPayload, SessionTab, TurnStats } from "../types";
+import type { DisplayMessage, SessionEventPayload, SessionTab, TurnStats } from "../types";
 import {
   applyNotificationMessage,
   applySystemTaskEvent,
@@ -25,6 +25,36 @@ import {
   normalizeCommandText,
   parseSlashCommandMessage,
 } from "./slash-commands";
+
+/** Индекс вызовов инструментов по toolUseId: связывание результата с
+ *  вызовом не перебирает всю ленту на длинной истории. */
+const toolUsesByTab = new WeakMap<SessionTab, Map<string, DisplayMessage>>();
+
+function toolUseIndexFor(tab: SessionTab): Map<string, DisplayMessage> {
+  let index = toolUsesByTab.get(tab);
+  if (!index) {
+    index = new Map();
+    toolUsesByTab.set(tab, index);
+  }
+  return index;
+}
+
+function indexToolUse(tab: SessionTab, message: DisplayMessage): void {
+  if (message.kind !== "tool_use" || !message.toolUseId) return;
+  toolUseIndexFor(tab).set(message.toolUseId, message);
+}
+
+function findToolUse(tab: SessionTab, toolUseId: string): DisplayMessage | undefined {
+  const index = toolUseIndexFor(tab);
+  const known = index.get(toolUseId);
+  if (known) return known;
+  // Вкладка могла получить историю с диска: индексируем по первому запросу.
+  const found = tab.messages.find(
+    (item) => item.kind === "tool_use" && item.toolUseId === toolUseId,
+  );
+  if (found) index.set(toolUseId, found);
+  return found;
+}
 
 /**
  * Применяет одно событие процесса Claude к состоянию вкладки.
@@ -99,9 +129,7 @@ function stampNewMessages(tab: SessionTab, fromIndex: number): void {
     if (!message) continue;
     if (message.timestampMs === undefined) message.timestampMs = now;
     if (message.kind !== "tool_result" || !message.toolUseId) continue;
-    const use = tab.messages.find(
-      (item) => item.kind === "tool_use" && item.toolUseId === message.toolUseId,
-    );
+    const use = findToolUse(tab, message.toolUseId);
     if (use && use.durationMs === undefined && use.timestampMs !== undefined) {
       use.durationMs = Math.max(0, (message.timestampMs ?? now) - use.timestampMs);
     }
@@ -241,6 +269,8 @@ function applyStreamEvent(tab: SessionTab, streamEvent: StreamEvent): void {
           toolName: block.name ?? "tool",
           toolUseId: block.id,
         });
+        const created = tab.messages[tab.messages.length - 1];
+        if (created) indexToolUse(tab, created);
       }
       break;
     }
@@ -298,12 +328,12 @@ function applyAssistantMessage(tab: SessionTab, message: AssistantMessage): void
       continue;
     }
     if (block.type === "tool_use") {
-      const existing = tab.messages.find(
-        (item) => item.kind === "tool_use" && block.id !== undefined && item.id === block.id,
-      );
+      const found = block.id !== undefined ? findToolUse(tab, block.id) : undefined;
+      const existing = found && found.id === block.id ? found : undefined;
       if (existing) {
         existing.input = block.input;
         existing.inputPartial = undefined;
+        indexToolUse(tab, existing);
       } else {
         tab.messages.push({
           id: block.id ?? `tool-${Date.now()}`,
@@ -313,6 +343,8 @@ function applyAssistantMessage(tab: SessionTab, message: AssistantMessage): void
           toolUseId: block.id,
           input: block.input,
         });
+        const created = tab.messages[tab.messages.length - 1];
+        if (created) indexToolUse(tab, created);
       }
       applyTaskToolUse(tab, block.id, block.name ?? "tool", block.input);
       // EnterPlanMode CLI выполняет сам, без вопроса: режим меняется на plan.

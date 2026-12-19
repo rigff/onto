@@ -8,13 +8,18 @@ const CHUNK_SAMPLES = 640; // 40 мс при 16 кГц - длина чанка t
 /**
  * Ворклет ресемплинга микрофона в 16 кГц моно. Грузится из Blob, потому что
  * Vite не подставляет URL файла в строковый аргумент addModule.
+ * Результат копится в чанк tinyasr прямо здесь: один postMessage на 40 мс
+ * вместо сообщения на каждый блок рендера (128 семплов, ~375 в секунду).
  */
 const RESAMPLE_PROCESSOR_SOURCE = `
+const CHUNK_SAMPLES = ${CHUNK_SAMPLES};
 class ResampleTo16kProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.ratio = sampleRate / 16000;
     this.leftover = new Float32Array(0);
+    this.chunk = new Float32Array(CHUNK_SAMPLES);
+    this.filled = 0;
   }
 
   process(inputs) {
@@ -24,11 +29,11 @@ class ResampleTo16kProcessor extends AudioWorkletProcessor {
     combined.set(this.leftover, 0);
     combined.set(input, this.leftover.length);
     const outLength = Math.max(0, Math.floor((combined.length - 1) / this.ratio));
-    const out = new Float32Array(outLength);
     for (let i = 0; i < outLength; i++) {
       const t = i * this.ratio;
       const base = Math.floor(t);
       const frac = t - base;
+      let sample;
       if (frac < 1e-6) {
         // При кратных соотношениях (48k -> 16k) усредняем тройки семплов,
         // как делает сам Telegram перед tinyasr.
@@ -36,17 +41,21 @@ class ResampleTo16kProcessor extends AudioWorkletProcessor {
         const end = Math.min(combined.length - 1, base + 1);
         let sum = 0;
         for (let j = start; j <= end; j++) sum += combined[j];
-        out[i] = sum / (end - start + 1);
+        sample = sum / (end - start + 1);
       } else {
         const next = Math.min(base + 1, combined.length - 1);
-        out[i] = combined[base] * (1 - frac) + combined[next] * frac;
+        sample = combined[base] * (1 - frac) + combined[next] * frac;
+      }
+      this.chunk[this.filled++] = sample;
+      if (this.filled === CHUNK_SAMPLES) {
+        const out = this.chunk;
+        this.port.postMessage(out, [out.buffer]);
+        this.chunk = new Float32Array(CHUNK_SAMPLES);
+        this.filled = 0;
       }
     }
     const consumed = Math.floor(outLength * this.ratio);
     this.leftover = combined.slice(consumed);
-    if (outLength > 0) {
-      this.port.postMessage(out, [out.buffer]);
-    }
     return true;
   }
 }
@@ -59,8 +68,9 @@ export function useVoiceInput() {
   const preparing = ref(false);
   const transcript = ref("");
   const errorMessage = ref<string | null>(null);
-  /** Громкость голоса 0..1 для визуализации кнопки записи. */
-  const level = ref(0);
+  /** Громкость голоса 0..1 для визуализации кнопки записи. Обычный объект,
+   *  а не ref: обновление на каждом кадре не должно перерисовывать композер. */
+  const level = { current: 0 };
 
   let mediaStream: MediaStream | null = null;
   let audioContext: AudioContext | null = null;
@@ -144,8 +154,8 @@ export function useVoiceInput() {
       // остаток на весь диапазон, чтобы визуализатор живо реагировал.
       const target = Math.min(1, Math.max(0, (rms - 0.005) * 16));
       // Сглаживание по времени: атака ~0.1с, спад ~0.3с.
-      const smoothing = Math.min(1, dt * (target > level.value ? 10 : 3.2));
-      level.value += (target - level.value) * smoothing;
+      const smoothing = Math.min(1, dt * (target > level.current ? 10 : 3.2));
+      level.current += (target - level.current) * smoothing;
       levelRaf = requestAnimationFrame(step);
     };
     levelRaf = requestAnimationFrame(step);
@@ -182,7 +192,7 @@ export function useVoiceInput() {
     cancelAnimationFrame(levelRaf);
     transcriptWatcher?.();
     transcriptWatcher = null;
-    level.value = 0;
+    level.current = 0;
     analyser = null;
     levelData = null;
     mediaStream?.getTracks().forEach((track) => track.stop());

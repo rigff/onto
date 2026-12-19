@@ -6,6 +6,8 @@ import type { ChatTurnMarker } from "../../lib/modules/chat-minimap";
 const props = defineProps<{
   markers: ChatTurnMarker[];
   scrollContainer: HTMLElement | null;
+  /** Раскрывает скрытое окном сообщение, чтобы у якоря появился элемент. */
+  revealAnchor?: (anchorId: string) => Promise<HTMLElement | null>;
 }>();
 
 const emit = defineEmits<{ navigate: [] }>();
@@ -27,6 +29,25 @@ const hoverIndex = ref<number | null>(null);
 let scrollTarget: HTMLElement | null = null;
 let activeFrame = 0;
 let resizeObserver: ResizeObserver | null = null;
+// Найденные элементы-якоря кэшируются: на кадр прокрутки остаются только
+// замеры позиций, без поиска по DOM.
+let anchorElements: Array<HTMLElement | null> = [];
+
+function anchorAt(index: number): HTMLElement | null {
+  const cached = anchorElements[index];
+  if (cached?.isConnected) return cached;
+  const marker = props.markers[index];
+  if (!marker) return null;
+  const element = document.getElementById(marker.anchorId);
+  if (element) anchorElements[index] = element;
+  return element;
+}
+
+async function resolveAnchor(anchorId: string): Promise<HTMLElement | null> {
+  const existing = document.getElementById(anchorId);
+  if (existing) return existing;
+  return props.revealAnchor ? props.revealAnchor(anchorId) : null;
+}
 
 /** Шаг строки сжимается, чтобы вся история влезла в высоту ленты. */
 const markerStep = computed(() => {
@@ -60,15 +81,15 @@ function isInWave(index: number): boolean {
   return hoverIndex.value !== null && Math.abs(index - hoverIndex.value) < LENS_RANGE;
 }
 
-function jumpToMarker(index: number): void {
+async function jumpToMarker(index: number): Promise<void> {
   const marker = props.markers[index];
   const container = props.scrollContainer;
   if (!marker || !container) return;
-  const anchor = document.getElementById(marker.anchorId);
-  if (!anchor) return;
   activeIndex.value = index;
   // Пользователь сам выбрал ход: лента не должна утягивать его обратно вниз.
   emit("navigate");
+  const anchor = await resolveAnchor(marker.anchorId);
+  if (!anchor || !container.isConnected) return;
   const top =
     anchor.getBoundingClientRect().top -
     container.getBoundingClientRect().top +
@@ -92,8 +113,8 @@ function updateActiveMarker(): void {
   const threshold =
     container.getBoundingClientRect().top + Math.min(180, container.clientHeight * 0.35);
   let active = 0;
-  for (const [index, marker] of props.markers.entries()) {
-    const anchor = document.getElementById(marker.anchorId);
+  for (let index = 0; index < props.markers.length; index++) {
+    const anchor = anchorAt(index);
     if (!anchor) continue;
     if (anchor.getBoundingClientRect().top <= threshold) active = index;
     else break;
@@ -114,7 +135,13 @@ function bindScrollTarget(container: HTMLElement | null): void {
 }
 
 watch(() => props.scrollContainer, bindScrollTarget, { immediate: true });
-watch(() => props.markers, () => scheduleActiveUpdate());
+watch(
+  () => props.markers,
+  () => {
+    anchorElements = [];
+    scheduleActiveUpdate();
+  },
+);
 
 onMounted(() => {
   // Рейка тянется от верха ленты до зоны кнопки «вниз»; по этой высоте

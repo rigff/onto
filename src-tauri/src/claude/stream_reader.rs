@@ -8,15 +8,26 @@ use std::thread;
 use std::thread::JoinHandle;
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use super::protocol;
-use super::session_process::SessionProcessManager;
+use super::session_process::{SessionEventSink, SessionProcessManager};
+use super::stream_batch::StreamBatcher;
 use crate::models::SessionEvent;
 
-/// Читает stdout до EOF и пересылает каждую строку во frontend.
-pub fn spawn_stdout_reader(app: AppHandle, session_id: String, stdout: ChildStdout) -> JoinHandle<()> {
+/// Читает stdout до EOF и пересылает строки в канал сессии; частые дельты
+/// стрима склеиваются пачками, чтобы не заваливать окно событиями.
+pub fn spawn_stdout_reader(
+    app: AppHandle,
+    session_id: String,
+    stdout: ChildStdout,
+    events: SessionEventSink,
+) -> JoinHandle<()> {
     thread::spawn(move || {
+        let emit_session = session_id.clone();
+        let batcher = StreamBatcher::new(move |payload: Value| {
+            events.send(SessionEvent { session_id: emit_session.clone(), payload });
+        });
         let reader = BufReader::new(stdout);
         for line in reader.lines() {
             let Ok(line) = line else { break };
@@ -33,14 +44,13 @@ pub fn spawn_stdout_reader(app: AppHandle, session_id: String, stdout: ChildStdo
             if kind == "result" {
                 app.state::<SessionProcessManager>().mark_turn_finished(&session_id);
             }
-            let payload = json!({ "kind": kind, "data": parsed });
-            let _ = app.emit("session-event", SessionEvent { session_id: session_id.clone(), payload });
+            batcher.push(kind, parsed);
         }
     })
 }
 
 /// stderr не парсится: это диагностика, которую показываем как текст.
-pub fn spawn_stderr_reader(app: AppHandle, session_id: String, stderr: ChildStderr) -> JoinHandle<()> {
+pub fn spawn_stderr_reader(session_id: String, stderr: ChildStderr, events: SessionEventSink) -> JoinHandle<()> {
     thread::spawn(move || {
         let reader = BufReader::new(stderr);
         for line in reader.lines() {
@@ -49,7 +59,7 @@ pub fn spawn_stderr_reader(app: AppHandle, session_id: String, stderr: ChildStde
                 continue;
             }
             let payload = json!({ "kind": "stderr", "text": line });
-            let _ = app.emit("session-event", SessionEvent { session_id: session_id.clone(), payload });
+            events.send(SessionEvent { session_id: session_id.clone(), payload });
         }
     })
 }

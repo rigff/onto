@@ -86,14 +86,17 @@ function openGroupFolder(cwd: string): void {
   });
 }
 
+const clockFormatter = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" });
+const dayFormatter = new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "2-digit", year: "2-digit" });
+
 /** Дата без деталей: сегодня - время, иначе день и месяц. */
 function formattedDate(timestampMs: number): string {
   const date = new Date(timestampMs);
   const now = new Date();
   if (date.toDateString() === now.toDateString()) {
-    return date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+    return clockFormatter.format(date);
   }
-  return date.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit", year: "2-digit" });
+  return dayFormatter.format(date);
 }
 
 function isOpen(session: SessionMeta): boolean {

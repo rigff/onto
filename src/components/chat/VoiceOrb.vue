@@ -1,24 +1,18 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, useTemplateRef, watch } from "vue";
+import { onBeforeUnmount, onMounted, useTemplateRef } from "vue";
 
 import { createLiquidOrb, type LiquidOrb } from "../../lib/modules/liquid-orb";
 
-const props = defineProps<{ level: number }>();
+const props = defineProps<{ readLevel: () => number }>();
 
 const canvas = useTemplateRef<HTMLCanvasElement>("canvas");
 let orb: LiquidOrb | null = null;
 
 onMounted(() => {
   if (canvas.value) {
-    orb = createLiquidOrb(canvas.value);
-    orb?.setLevel(props.level);
+    orb = createLiquidOrb(canvas.value, props.readLevel);
   }
 });
-
-watch(
-  () => props.level,
-  (value) => orb?.setLevel(value),
-);
 
 onBeforeUnmount(() => {
   orb?.destroy();

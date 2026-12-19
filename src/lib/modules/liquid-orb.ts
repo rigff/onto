@@ -80,7 +80,10 @@ export interface LiquidOrb {
   destroy(): void;
 }
 
-export function createLiquidOrb(canvas: HTMLCanvasElement): LiquidOrb | null {
+export function createLiquidOrb(
+  canvas: HTMLCanvasElement,
+  readLevel?: () => number,
+): LiquidOrb | null {
   const gl = canvas.getContext("webgl", { alpha: true, premultipliedAlpha: false });
   if (!gl) return null;
   const program = createProgram(gl);
@@ -108,6 +111,9 @@ export function createLiquidOrb(canvas: HTMLCanvasElement): LiquidOrb | null {
     if (destroyed) return;
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
+    // Источник громкости можно читать прямо в кадре: без реактивного
+    // состояния и перерисовок родительского компонента.
+    if (readLevel) target = readLevel();
     // Сглаживаем громкость; фаза спешит с голосом и замирает в тишине.
     level += (target - level) * Math.min(1, dt * 16);
     phase += dt * (0.35 + 8.5 * level);

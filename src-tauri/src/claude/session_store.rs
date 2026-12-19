@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -19,6 +19,7 @@ const TITLE_MAX_WORDS: usize = 6;
 const TITLE_MAX_CHARS: usize = 48;
 const META_SCAN_LINES: usize = 200;
 const META_CACHE_MAX: usize = 512;
+const SESSION_PATH_CACHE_MAX: usize = 1024;
 const HISTORY_ITEM_MAX: usize = 2000;
 const TEXT_MAX_CHARS: usize = 20_000;
 const THINKING_MAX_CHARS: usize = 8_000;
@@ -125,31 +126,154 @@ pub fn list_sessions(limit: usize) -> Result<Vec<SessionMeta>, String> {
 /// История сессии для отображения в чате и контекст последнего вызова модели.
 pub fn session_history(session_id: &str) -> Result<SessionHistory, String> {
     let path = find_session_file(session_id).ok_or_else(|| "Сессия не найдена в хранилище".to_string())?;
-    let file = File::open(&path).map_err(|error| error.to_string())?;
-    let reader = BufReader::new(file);
+    parse_session_history_file(&path).map_err(|error| error.to_string())
+}
 
-    let mut items = Vec::new();
+const TAIL_CHUNK_BYTES: usize = 256 * 1024;
+
+/// История читается с конца файла: в длинных сессиях нужны последние
+/// элементы, а разбор всего транскрипта - самая долгая часть открытия.
+fn parse_session_history_file(path: &Path) -> std::io::Result<SessionHistory> {
+    parse_session_history_file_with_chunk(path, TAIL_CHUNK_BYTES)
+}
+
+fn parse_session_history_file_with_chunk(path: &Path, chunk_bytes: usize) -> std::io::Result<SessionHistory> {
+    let mut groups: Vec<Vec<HistoryItem>> = Vec::new();
+    let mut collected = 0usize;
     let mut context_used: Option<u64> = None;
     let mut context_model: Option<String> = None;
-    for line in reader.lines() {
-        let Ok(line) = line else { continue };
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
+    read_tail_lines(path, chunk_bytes, |line| {
+        // Служебные строки (progress, snapshot) пропускаем без разбора JSON.
+        let Some(line_type) = declared_line_type(line) else { return true };
+        if !matches!(line_type, "user" | "assistant" | "system") {
+            return true;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(line) else { return true };
+        // Идем от новых строк к старым: первый найденный usage - последний вызов.
         if let Some((used, model)) = context_usage_from_line(&value) {
-            context_used = Some(used);
-            context_model = model.or(context_model);
+            context_used.get_or_insert(used);
+            if context_model.is_none() {
+                context_model = model;
+            }
         }
         let timestamp_ms = value.get("timestamp").and_then(Value::as_str).and_then(parse_timestamp_ms);
-        for mut item in history_items_from_line(&value) {
+        let mut group = history_items_from_line(&value);
+        if group.is_empty() {
+            return true;
+        }
+        for item in &mut group {
             item.set_timestamp(timestamp_ms);
-            items.push(item);
         }
-        if items.len() >= HISTORY_ITEM_MAX {
-            break;
-        }
+        collected += group.len();
+        groups.push(group);
+        collected < HISTORY_ITEM_MAX
+    })?;
+    let mut items: Vec<HistoryItem> = Vec::with_capacity(collected.min(HISTORY_ITEM_MAX));
+    for mut group in groups.into_iter().rev() {
+        items.append(&mut group);
+    }
+    if items.len() > HISTORY_ITEM_MAX {
+        let excess = items.len() - HISTORY_ITEM_MAX;
+        items.drain(..excess);
     }
     Ok(SessionHistory { items, context_used, context_model })
+}
+
+/// Отдает непустые строки файла от конца к началу; false из visit - стоп.
+fn read_tail_lines(
+    path: &Path,
+    chunk_bytes: usize,
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> std::io::Result<()> {
+    let mut file = File::open(path)?;
+    let mut position = file.metadata()?.len();
+    let mut carry: Vec<u8> = Vec::new();
+    while position > 0 {
+        let size = std::cmp::min(position, chunk_bytes as u64) as usize;
+        position -= size as u64;
+        file.seek(SeekFrom::Start(position))?;
+        let mut buffer = vec![0u8; size];
+        file.read_exact(&mut buffer)?;
+        buffer.extend_from_slice(&carry);
+        let parts: Vec<&[u8]> = buffer.split(|&byte| byte == b'\n').collect();
+        // При чтении с середины файла первый кусок - недочитанное начало строки.
+        let first_complete = if position > 0 { 1 } else { 0 };
+        for line in parts[first_complete..].iter().rev() {
+            if line.is_empty() {
+                continue;
+            }
+            if !visit(line) {
+                return Ok(());
+            }
+        }
+        carry = if position > 0 {
+            parts.first().map(|part| part.to_vec()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+    }
+    Ok(())
+}
+
+/// Верхнеуровневое поле "type" строки транскрипта без полного разбора JSON:
+/// быстрый скан байтов со слежением за строками и глубиной вложенности.
+fn declared_line_type(line: &[u8]) -> Option<&str> {
+    let mut index = 0;
+    let mut depth = 0usize;
+    while index < line.len() {
+        match line[index] {
+            b'"' => {
+                let start = index + 1;
+                let end = skip_json_string(line, start)?;
+                if depth == 1 && &line[start..end] == b"type" {
+                    if let Some(value) = read_type_value(line, end + 1) {
+                        return Some(value);
+                    }
+                }
+                index = end + 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_string(line: &[u8], mut index: usize) -> Option<usize> {
+    while index < line.len() {
+        match line[index] {
+            b'\\' => index += 2,
+            b'"' => return Some(index),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn read_type_value(line: &[u8], mut index: usize) -> Option<&str> {
+    while line.get(index).is_some_and(|byte| byte.is_ascii_whitespace()) {
+        index += 1;
+    }
+    if line.get(index) != Some(&b':') {
+        return None;
+    }
+    index += 1;
+    while line.get(index).is_some_and(|byte| byte.is_ascii_whitespace()) {
+        index += 1;
+    }
+    if line.get(index) != Some(&b'"') {
+        return None;
+    }
+    let start = index + 1;
+    let end = skip_json_string(line, start)?;
+    std::str::from_utf8(&line[start..end]).ok()
 }
 
 /// Токены последнего вызова модели в основном потоке (input плюс кэш):
@@ -195,12 +319,32 @@ pub fn delete_session(session_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Расположение файлов сессий: поиск по всем проектам нужен только один раз.
+fn session_path_cache() -> &'static Mutex<HashMap<String, PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Ищет файл транскрипта сессии по всем проектным директориям.
 fn find_session_file(session_id: &str) -> Option<PathBuf> {
+    let cached = {
+        let cache = session_path_cache().lock().unwrap();
+        cache.get(session_id).cloned()
+    };
+    if let Some(path) = cached {
+        if path.is_file() {
+            return Some(path);
+        }
+    }
     let projects = fs::read_dir(projects_dir()).ok()?;
     for project in projects.flatten() {
         let candidate = project.path().join(format!("{session_id}.jsonl"));
         if candidate.is_file() {
+            let mut cache = session_path_cache().lock().unwrap();
+            if cache.len() >= SESSION_PATH_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(session_id.to_string(), candidate.clone());
             return Some(candidate);
         }
     }
@@ -463,4 +607,91 @@ fn truncate(text: &str, max_chars: usize) -> String {
     }
     let cut: String = text.chars().take(max_chars).collect();
     format!("{cut}...")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_history_path(name: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let mut path = std::env::temp_dir();
+        path.push(format!("onto-history-{name}-{}-{unique}.jsonl", std::process::id()));
+        path
+    }
+
+    fn user_line(text: &str) -> String {
+        format!(
+            r#"{{"type":"user","timestamp":"2026-12-19T10:00:00.000Z","message":{{"role":"user","content":"{text}"}}}}"#
+        )
+    }
+
+    fn assistant_line(text: &str, used_tokens: u64) -> String {
+        format!(
+            r#"{{"message":{{"role":"assistant","model":"m","usage":{{"input_tokens":{used_tokens},"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"content":[{{"type":"text","text":"{text}"}}]}},"type":"assistant","timestamp":"2026-12-19T10:00:01.000Z"}}"#
+        )
+    }
+
+    fn user_text(item: &HistoryItem) -> Option<&str> {
+        match item {
+            HistoryItem::User { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn history_keeps_last_items_of_long_transcript() {
+        let path = temp_history_path("long");
+        let mut content = String::new();
+        for index in 0..(HISTORY_ITEM_MAX + 5) {
+            content.push_str(&user_line(&format!("msg-{index}")));
+            content.push('\n');
+        }
+        fs::write(&path, content).unwrap();
+        let history = parse_session_history_file_with_chunk(&path, 13).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(history.items.len(), HISTORY_ITEM_MAX);
+        assert_eq!(user_text(&history.items[0]), Some("msg-5"));
+        let last = format!("msg-{}", HISTORY_ITEM_MAX + 4);
+        assert_eq!(user_text(&history.items[HISTORY_ITEM_MAX - 1]), Some(last.as_str()));
+    }
+
+    #[test]
+    fn history_reads_context_from_last_call_and_keeps_order() {
+        let path = temp_history_path("context");
+        let content = [
+            user_line("привет"),
+            assistant_line("ответ", 100),
+            r#"{"type":"progress","data":{"type":"text"}}"#.to_string(),
+            user_line("еще"),
+            assistant_line("ответ-2", 250),
+        ]
+        .join("\n");
+        fs::write(&path, content).unwrap();
+        let history = parse_session_history_file_with_chunk(&path, 7).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(history.context_used, Some(250));
+        assert_eq!(history.context_model.as_deref(), Some("m"));
+        assert_eq!(history.items.len(), 4);
+        assert_eq!(user_text(&history.items[0]), Some("привет"));
+        assert!(history.items.iter().all(|item| match item {
+            HistoryItem::User { timestamp_ms, .. }
+            | HistoryItem::Assistant { timestamp_ms, .. }
+            | HistoryItem::Thinking { timestamp_ms, .. }
+            | HistoryItem::ToolUse { timestamp_ms, .. }
+            | HistoryItem::ToolResult { timestamp_ms, .. } => timestamp_ms.is_some(),
+        }));
+    }
+
+    #[test]
+    fn declared_line_type_ignores_nested_type_fields() {
+        let nested = br#"{"message":{"type":"message","content":[{"type":"text","text":"\"type\":\"user\""}]},"type":"assistant"}"#;
+        assert_eq!(declared_line_type(nested), Some("assistant"));
+        assert_eq!(declared_line_type(br#"{"type" : "user"}"#), Some("user"));
+        assert_eq!(declared_line_type(b"not a json line"), None);
+        assert_eq!(declared_line_type(br#"{"value":"type","other":1}"#), None);
+    }
 }

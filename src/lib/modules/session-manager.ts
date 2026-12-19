@@ -1,5 +1,5 @@
 import { computed, reactive, ref, watch } from "vue";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { Channel } from "@tauri-apps/api/core";
 
 import {
   answerPermission,
@@ -16,6 +16,7 @@ import {
   startSession,
   stopBackgroundTask,
   stopSession,
+  type SessionEventEnvelope,
   type WireImage,
 } from "../api/sessions";
 import { describeError } from "../api/call";
@@ -36,7 +37,7 @@ import {
   setCustomSessionTitle,
   UNTITLED_SESSION,
 } from "./session-titles";
-import type { DisplayMessage, HistoryItem, SessionEventPayload, SessionMeta, SessionTab } from "../types";
+import type { DisplayMessage, HistoryItem, SessionMeta, SessionTab } from "../types";
 import {
   describeTaskNotification,
   isApiErrorMessage,
@@ -84,20 +85,27 @@ export const activeTab = computed(
 /** Вкладка, ждущая подтверждения включения режима "без подтверждений". */
 export const bypassConfirmTabId = ref<string | null>(null);
 
-let unlisten: UnlistenFn | null = null;
+/** Событие процесса сессии из ее канала. */
+function handleSessionEvent(message: SessionEventEnvelope): void {
+  const tab = tabs.find((candidate) => candidate.id === message.sessionId);
+  if (!tab) return;
+  applySessionEvent(tab, message.payload);
+  // Ход завершен: обновляем список, чтобы подтянуть ai-title и время.
+  if (message.payload.kind === "result") void refreshRecentSessions();
+}
 
-/** Подписка на события процессов и восстановление вкладок при старте. */
+/** Канал событий создается на каждый start_session: повторный вызов
+ *  подменяет канал живого процесса и заново шлет initialize-handshake. */
+function startSessionWithEvents(
+  request: Parameters<typeof startSession>[0],
+): Promise<void> {
+  const events = new Channel<SessionEventEnvelope>();
+  events.onmessage = handleSessionEvent;
+  return startSession(request, events);
+}
+
+/** Восстановление вкладок и подписка на события процессов при старте. */
 export async function initSessionManager(): Promise<void> {
-  unlisten ??= await listen<{ sessionId: string; payload: SessionEventPayload }>(
-    "session-event",
-    (event) => {
-      const tab = tabs.find((candidate) => candidate.id === event.payload.sessionId);
-      if (!tab) return;
-      applySessionEvent(tab, event.payload.payload);
-      // Ход завершен: обновляем список, чтобы подтянуть ai-title и время.
-      if (event.payload.payload.kind === "result") void refreshRecentSessions();
-    },
-  );
   await refreshRecentSessions();
   await restoreTabs();
   await restoreLiveSessions();
@@ -128,14 +136,30 @@ async function loadLocalCommands(cwd?: string): Promise<void> {
 }
 
 /** Обновляет список последних сессий из хранилища Claude Code. */
+let refreshInFlight: Promise<void> | null = null;
+let refreshQueued = false;
+
 export async function refreshRecentSessions(): Promise<void> {
-  try {
-    const sessions = await listSessions(MAX_RECENT_SESSIONS);
-    recentSessions.value = sessions;
-    syncOpenTabTitles(sessions);
-  } catch {
-    recentSessions.value = [];
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return refreshInFlight;
   }
+  const run = async (): Promise<void> => {
+    do {
+      refreshQueued = false;
+      try {
+        const sessions = await listSessions(MAX_RECENT_SESSIONS);
+        recentSessions.value = sessions;
+        syncOpenTabTitles(sessions);
+      } catch {
+        recentSessions.value = [];
+      }
+    } while (refreshQueued);
+  };
+  refreshInFlight = run().finally(() => {
+    refreshInFlight = null;
+  });
+  return refreshInFlight;
 }
 
 /** Заголовки открытых вкладок следуют за ai-title из транскрипта. */
@@ -527,7 +551,7 @@ export async function warmUpSession(tabId: string): Promise<void> {
   // Повторный start_session для уже живого процесса заставляет Rust заново
   // прислать initialize-handshake (каталог команд и моделей может быть
   // потерян, например, после перезагрузки окна).
-  await startSession({
+  await startSessionWithEvents({
     sessionId: tab.id,
     cwd: tab.cwd,
     resume: tab.hasTranscript,
@@ -701,7 +725,7 @@ async function ensureProcess(tab: SessionTab): Promise<void> {
   // "default" - это модель CLI по умолчанию, флаг --model ей не нужен.
   const model = startModelFlag(tab);
   try {
-    await startSession({
+    await startSessionWithEvents({
       sessionId: tab.id,
       cwd: tab.cwd,
       resume: tab.hasTranscript,
@@ -968,16 +992,18 @@ async function restoreTabs(): Promise<void> {
   } catch {
     return;
   }
-  for (const entry of saved) {
-    const tab = createTab({
+  const restored = saved.map((entry) =>
+    createTab({
       ...entry,
       title: sessionDisplayTitle(entry.id, entry.title),
       hasTranscript: true,
       pinned: true,
-    });
-    await loadHistory(tab);
-  }
-  activeTabId.value = tabs[0]?.id ?? null;
+    }),
+  );
+  activeTabId.value = restored[0]?.id ?? null;
+  // Истории грузятся параллельно: чтение идет в фоновом потоке бэкенда,
+  // а последовательный обход вкладок складывал бы их времена.
+  await Promise.all(restored.map((tab) => loadHistory(tab)));
 }
 
 /**
@@ -1001,6 +1027,19 @@ async function restoreLiveSessions(): Promise<void> {
       tab.busy = true;
       tab.turnStartedAt = info.busySinceMs;
       tab.outcome = null;
+    }
+    // Канал событий привязан к окну: после перезагрузки подключаем его
+    // заново, повторный start_session подменяет канал живого процесса.
+    try {
+      await startSessionWithEvents({
+        sessionId: tab.id,
+        cwd: tab.cwd,
+        resume: true,
+        model: startModelFlag(tab),
+        allowBypassPermissions: tab.allowBypassPermissions === true,
+      });
+    } catch {
+      // Процесс мог завершиться между снимком live_sessions и подключением.
     }
   }
 }

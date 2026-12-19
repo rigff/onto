@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { autoScrollEnabled } from "../../lib/composables/useAutoScroll";
 import { buildChatTurns } from "../../lib/modules/chat-minimap";
@@ -24,10 +24,19 @@ const listElement = ref<HTMLElement | null>(null);
 /** Пользователь у нижнего края: можно следовать за новым контентом. */
 const stickToBottom = ref(true);
 const NEAR_BOTTOM_PX = 48;
+const SCROLL_EDGE_PX = 240;
+/** Сколько записей ленты держим в DOM: длинная история не монтирует все
+ *  сообщения разом, старые догружаются прокруткой или кнопкой. */
+const ENTRY_PAGE_SIZE = 120;
 // Пока идет плавный переход по мини-карте, лента не считается "прилипшей"
 // к низу: иначе автоскролл во время стрима тут же утащил бы ее обратно.
 let navigating = false;
 let navigateTimer: number | undefined;
+let prepending = false;
+// Окно отрисованных записей [windowStart, windowEnd); windowEnd = null -
+// до самого конца, новые сообщения появляются сами.
+const windowStart = ref(0);
+const windowEnd = ref<number | null>(null);
 
 type ChatEntry =
   | { kind: "message"; key: string; message: DisplayMessage }
@@ -70,10 +79,102 @@ const entries = computed<ChatEntry[]>(() => {
 /** Маркеры ходов для мини-карты справа. */
 const turnMarkers = computed(() => buildChatTurns(props.tab.messages));
 
+const visibleEntries = computed<ChatEntry[]>(() => {
+  const all = entries.value;
+  const start = Math.min(windowStart.value, all.length);
+  const end = windowEnd.value === null ? all.length : Math.min(windowEnd.value, all.length);
+  return start >= end ? [] : all.slice(start, end);
+});
+
+const hiddenEarlierCount = computed(() => Math.min(windowStart.value, entries.value.length));
+
+function resetToTail(): void {
+  windowStart.value = Math.max(0, entries.value.length - ENTRY_PAGE_SIZE);
+  windowEnd.value = null;
+}
+
+// История вкладки приходит целиком (загрузка или перечитывание): показываем
+// хвост, ранние сообщения догружаются по мере прокрутки вверх.
+watch(
+  () => props.tab.messages,
+  () => resetToTail(),
+  { immediate: true },
+);
+
+/** Догрузка старых записей сверху без сдвига видимой области. */
+async function prependEarlierPage(): Promise<void> {
+  const element = listElement.value;
+  if (!element || prepending || windowStart.value === 0) return;
+  prepending = true;
+  const previousHeight = element.scrollHeight;
+  windowStart.value = Math.max(0, windowStart.value - ENTRY_PAGE_SIZE);
+  await nextTick();
+  element.scrollTop += element.scrollHeight - previousHeight;
+  prepending = false;
+}
+
+function showEarlier(): void {
+  void prependEarlierPage();
+}
+
+/** Догружает записи у верхнего и нижнего края окна по мере прокрутки. */
+function expandWindowForViewport(element: HTMLElement): void {
+  if (element.scrollTop < SCROLL_EDGE_PX && windowStart.value > 0) {
+    void prependEarlierPage();
+  }
+  if (
+    windowEnd.value !== null &&
+    windowEnd.value < entries.value.length &&
+    element.scrollHeight - element.scrollTop - element.clientHeight < SCROLL_EDGE_PX
+  ) {
+    const nextEnd = windowEnd.value + ENTRY_PAGE_SIZE;
+    windowEnd.value = nextEnd >= entries.value.length ? null : nextEnd;
+  }
+}
+
+/**
+ * Раскрывает окно вокруг скрытого якоря для перехода по мини-карте.
+ * Далекий прыжок оставляет в DOM только страницу вокруг цели.
+ */
+async function revealAnchor(anchorId: string): Promise<HTMLElement | null> {
+  const existing = document.getElementById(anchorId);
+  if (existing) return existing;
+  const messageId = anchorId.startsWith("chat-msg-")
+    ? anchorId.slice("chat-msg-".length)
+    : anchorId;
+  const all = entries.value;
+  const entryIndex = all.findIndex((entry) =>
+    entry.kind === "toolGroup"
+      ? entry.items.some((item) => item.id === messageId)
+      : entry.message.id === messageId,
+  );
+  if (entryIndex < 0) return null;
+  const margin = Math.floor(ENTRY_PAGE_SIZE / 2);
+  const currentEnd = windowEnd.value ?? all.length;
+  let start = windowStart.value;
+  let end = currentEnd;
+  if (entryIndex < start) {
+    start = Math.max(0, entryIndex - margin);
+    end = Math.min(currentEnd, start + ENTRY_PAGE_SIZE * 2);
+  }
+  if (entryIndex >= currentEnd) {
+    end = Math.min(all.length, entryIndex + margin + 1);
+    start = Math.max(start, entryIndex - ENTRY_PAGE_SIZE);
+  }
+  windowStart.value = start;
+  windowEnd.value = end >= all.length ? null : end;
+  await nextTick();
+  return document.getElementById(anchorId);
+}
+
 function onScroll(): void {
   const element = listElement.value;
   if (!element || navigating) return;
-  stickToBottom.value = element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_BOTTOM_PX;
+  expandWindowForViewport(element);
+  const atBottom =
+    windowEnd.value === null &&
+    element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_BOTTOM_PX;
+  stickToBottom.value = atBottom;
 }
 
 /** Переход по мини-карте: отключаем прилипание к низу на время прокрутки. */
@@ -87,7 +188,10 @@ function onMinimapNavigate(): void {
   }, 800);
 }
 
-onBeforeUnmount(() => window.clearTimeout(navigateTimer));
+onBeforeUnmount(() => {
+  window.clearTimeout(navigateTimer);
+  cancelAnimationFrame(scrollFrame);
+});
 
 function scrollToBottom(): void {
   const element = listElement.value;
@@ -96,10 +200,24 @@ function scrollToBottom(): void {
   stickToBottom.value = true;
 }
 
+let scrollFrame = 0;
+
+/** Один скролл и один layout на кадр: дельты стрима приходят пачками. */
+function scheduleScrollToBottom(): void {
+  if (scrollFrame !== 0) return;
+  scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0;
+    scrollToBottom();
+  });
+}
+
 function jumpToBottom(): void {
   stickToBottom.value = true;
+  resetToTail();
   void nextTick(scrollToBottom);
 }
+
+onMounted(scrollToBottom);
 
 // Следим за любым ростом контента: новые сообщения и стриминг текста или
 // размышлений. Свое сообщение - всегда вниз; остальное - только если
@@ -116,11 +234,12 @@ watch(
     const last = props.tab.messages[props.tab.messages.length - 1];
     if (length > previousLength && last?.kind === "user") {
       stickToBottom.value = true;
-      void nextTick(scrollToBottom);
+      resetToTail();
+      scheduleScrollToBottom();
       return;
     }
     if (autoScrollEnabled.value && stickToBottom.value) {
-      void nextTick(scrollToBottom);
+      scheduleScrollToBottom();
     }
   },
 );
@@ -130,7 +249,10 @@ watch(
   <div class="message-area">
     <div ref="listElement" class="message-list" @scroll.passive="onScroll">
       <div class="message-column">
-        <template v-for="entry in entries" :key="entry.key">
+        <button v-if="hiddenEarlierCount > 0" class="show-earlier" @click="showEarlier">
+          Показать более ранние сообщения · скрыто {{ hiddenEarlierCount }}
+        </button>
+        <template v-for="entry in visibleEntries" :key="entry.key">
           <ToolGroupCard
             v-if="entry.kind === 'toolGroup'"
             :id="`chat-msg-${entry.items[0]?.id ?? entry.key}`"
@@ -197,6 +319,7 @@ watch(
       v-if="turnMarkers.length > 1"
       :markers="turnMarkers"
       :scroll-container="listElement"
+      :reveal-anchor="revealAnchor"
       @navigate="onMinimapNavigate"
     />
   </div>
@@ -234,6 +357,21 @@ watch(
    карточки с overflow: hidden схлопываются в полоски вместо прокрутки. */
 .message-column > * {
   flex-shrink: 0;
+}
+
+.show-earlier {
+  align-self: center;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-high);
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.show-earlier:hover {
+  color: var(--text);
+  background: var(--hover-strong);
 }
 
 .scroll-bottom {

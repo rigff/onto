@@ -17,19 +17,35 @@ export function useSidebarWidth() {
   let startClientX = 0;
   let startWidth = DEFAULT_WIDTH;
   let zoomFactor = 1;
+  let pendingClientX = 0;
+  let moveFrame = 0;
 
-  function onPointerMove(event: PointerEvent): void {
-    if (!dragging) return;
+  /** Ширина применяется раз в кадр: смена layout на каждый pointermove
+   *  перекладывала всю ленту чата. */
+  function applyPendingWidth(): void {
+    moveFrame = 0;
     // Тянем по приращению от точки захвата: абсолютная координата клика
     // ломалась от отступов, а при CSS-зуме != 100% координаты окна
     // расходятся с layout-пикселями и ползунок "убегал" в максимум.
-    const delta = (event.clientX - startClientX) / zoomFactor;
+    const delta = (pendingClientX - startClientX) / zoomFactor;
     width.value = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.round(startWidth + delta)));
+  }
+
+  function onPointerMove(event: PointerEvent): void {
+    if (!dragging) return;
+    pendingClientX = event.clientX;
+    if (moveFrame !== 0) return;
+    moveFrame = requestAnimationFrame(applyPendingWidth);
   }
 
   function stopDrag(): void {
     if (!dragging) return;
     dragging = false;
+    if (moveFrame !== 0) {
+      cancelAnimationFrame(moveFrame);
+      moveFrame = 0;
+      applyPendingWidth();
+    }
     window.removeEventListener("pointermove", onPointerMove);
     window.removeEventListener("pointerup", stopDrag);
     window.removeEventListener("pointercancel", stopDrag);

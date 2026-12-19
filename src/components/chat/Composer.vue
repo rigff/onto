@@ -30,6 +30,12 @@ const {
   start: startVoice,
   stop: stopVoice,
 } = useVoiceInput();
+
+/** Громкость визуализатор читает сам в своем кадре: без реактивного
+ *  обновления и перерисовки композера 60 раз в секунду. */
+function readVoiceLevel(): number {
+  return voiceLevel.current;
+}
 const {
   attachments,
   addFromDialog,
@@ -219,22 +225,36 @@ const MIN_COMPOSER_HEIGHT = 56;
 const resizingComposer = ref(false);
 let resizeStartY = 0;
 let resizeStartHeight = 0;
+let resizeClientY = 0;
+let resizeFrame = 0;
+let resizeMaxHeight = Number.POSITIVE_INFINITY;
 
-function onComposerResizeMove(event: PointerEvent): void {
+/** Высота применяется раз в кадр: перетаскивание не должно перекладывать
+ *  ленту сообщений на каждый pointermove. */
+function applyComposerResize(): void {
+  resizeFrame = 0;
   const element = input.value;
   if (!element) return;
   const zoom = Number(document.documentElement.style.getPropertyValue("zoom")) || 1;
-  const delta = (resizeStartY - event.clientY) / zoom;
+  const delta = (resizeStartY - resizeClientY) / zoom;
   const next = Math.round(resizeStartHeight + delta);
-  // Верхнюю границу задает CSS max-height (50vh): читаем ее разрешенное значение.
-  const cssMax = Number.parseFloat(getComputedStyle(element).maxHeight);
-  const upper = Number.isFinite(cssMax) ? cssMax : next;
-  element.style.height = `${Math.min(upper, Math.max(MIN_COMPOSER_HEIGHT, next))}px`;
+  element.style.height = `${Math.min(resizeMaxHeight, Math.max(MIN_COMPOSER_HEIGHT, next))}px`;
+}
+
+function onComposerResizeMove(event: PointerEvent): void {
+  resizeClientY = event.clientY;
+  if (resizeFrame !== 0) return;
+  resizeFrame = requestAnimationFrame(applyComposerResize);
 }
 
 function stopComposerResize(): void {
   if (!resizingComposer.value) return;
   resizingComposer.value = false;
+  if (resizeFrame !== 0) {
+    cancelAnimationFrame(resizeFrame);
+    resizeFrame = 0;
+    applyComposerResize();
+  }
   window.removeEventListener("pointermove", onComposerResizeMove);
   window.removeEventListener("pointerup", stopComposerResize);
   window.removeEventListener("pointercancel", stopComposerResize);
@@ -249,6 +269,9 @@ function startComposerResize(event: PointerEvent): void {
   resizingComposer.value = true;
   resizeStartY = event.clientY;
   resizeStartHeight = element.offsetHeight;
+  // Верхнюю границу задает CSS max-height (50vh): читаем ее один раз на старте.
+  const cssMax = Number.parseFloat(getComputedStyle(element).maxHeight);
+  resizeMaxHeight = Number.isFinite(cssMax) ? cssMax : Number.POSITIVE_INFINITY;
   window.addEventListener("pointermove", onComposerResizeMove);
   window.addEventListener("pointerup", stopComposerResize);
   window.addEventListener("pointercancel", stopComposerResize);
@@ -279,12 +302,19 @@ function rememberComposerHeight(): void {
   }
 }
 
+/** Наблюдатель тоже срабатывает на каждом шаге перетаскивания: в это время
+ *  высоту сохранит stopComposerResize, лишние записи в localStorage не нужны. */
+function onComposerResized(): void {
+  if (resizingComposer.value) return;
+  rememberComposerHeight();
+}
+
 onMounted(() => {
   window.addEventListener("keydown", onGlobalKeydown);
   restoreComposerHeight();
   const element = input.value;
   if (element) {
-    composerResizeObserver = new ResizeObserver(rememberComposerHeight);
+    composerResizeObserver = new ResizeObserver(onComposerResized);
     composerResizeObserver.observe(element);
   }
 });
@@ -373,7 +403,7 @@ async function restoreCaretAfterRecording(): Promise<void> {
         <!-- Transition живет постоянно: иначе он монтируется сразу с каплей
              внутри, и enter-анимация появления не проигрывается. -->
         <Transition name="orb-swap">
-          <VoiceOrb v-if="recording" key="orb" :level="voiceLevel" />
+          <VoiceOrb v-if="recording" key="orb" :read-level="readVoiceLevel" />
           <Icon v-else-if="!preparing" key="mic" name="mic" :size="18" />
         </Transition>
       </button>

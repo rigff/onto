@@ -47,7 +47,7 @@ async function reload(): Promise<void> {
         <div class="cwd-row">
           <span class="session-cwd" :title="tab.cwd">{{ tab.cwd }}</span>
           <button class="open-cwd" title="Открыть папку в проводнике" @click="openFolder">
-            <Icon name="folderOpen" :size="12" />
+            <Icon class="row-icon" name="folderOpen" :size="12" />
           </button>
         </div>
       </div>
@@ -64,7 +64,9 @@ async function reload(): Promise<void> {
         </button>
       </div>
     </header>
-    <MessageList :tab="tab" />
+    <!-- Свой экземпляр ленты на вкладку: состояние карточек и прокрутки
+         не переезжает между сессиями, окно рендера стартует с хвоста. -->
+    <MessageList :key="tab.id" :tab="tab" />
     <QuestionCard
       v-if="tab.pendingPermission?.toolName === 'AskUserQuestion'"
       :key="tab.pendingPermission.requestId"
@@ -126,12 +128,17 @@ async function reload(): Promise<void> {
   text-overflow: ellipsis;
 }
 
-/* Иконка проводника у пути: видна только при наведении на строку пути. */
+/* Иконка проводника у пути: видна только при наведении на строку пути.
+   Квадратная кнопка центрует иконку ровно по середине строки пути, а
+   row-icon опускает ее на пиксель к оптическому центру текста. */
 .open-cwd {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   flex-shrink: 0;
-  padding: 3px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
   border: none;
   border-radius: 5px;
   background: transparent;

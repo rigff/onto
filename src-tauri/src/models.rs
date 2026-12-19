@@ -113,7 +113,7 @@ pub struct LiveSessionInfo {
     pub allow_bypass_permissions: bool,
 }
 
-/// Событие сессии, уходящее во frontend через emit.
+/// Событие сессии, уходящее во frontend через канал start_session.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionEvent {

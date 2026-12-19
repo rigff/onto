@@ -1,5 +1,13 @@
+import type { Channel } from "@tauri-apps/api/core";
+
 import { call } from "./call";
-import type { HistoryItem, SessionMeta } from "../types";
+import type { HistoryItem, SessionEventPayload, SessionMeta } from "../types";
+
+/** Конверт события сессии, приходящего в канал start_session. */
+export interface SessionEventEnvelope {
+  sessionId: string;
+  payload: SessionEventPayload;
+}
 
 /** Последние сессии из хранилища Claude Code, от новых к старым. */
 export function listSessions(limit: number): Promise<SessionMeta[]> {
@@ -23,17 +31,21 @@ export function deleteSession(sessionId: string): Promise<void> {
   return call<void>("delete_session", { sessionId });
 }
 
-/** Запускает процесс Claude для новой сессии либо возобновляет старую. */
-export function startSession(request: {
-  sessionId: string;
-  cwd: string;
-  resume: boolean;
-  /** Значение --model (из каталога моделей); не передается для default. */
-  model?: string;
-  /** Разрешить режим "без подтверждений" (только после согласия пользователя). */
-  allowBypassPermissions?: boolean;
-}): Promise<void> {
-  return call<void>("start_session", { request });
+/** Запускает процесс Claude для новой сессии либо возобновляет старую.
+ *  События процесса приходят в переданный канал. */
+export function startSession(
+  request: {
+    sessionId: string;
+    cwd: string;
+    resume: boolean;
+    /** Значение --model (из каталога моделей); не передается для default. */
+    model?: string;
+    /** Разрешить режим "без подтверждений" (только после согласия пользователя). */
+    allowBypassPermissions?: boolean;
+  },
+  events: Channel<SessionEventEnvelope>,
+): Promise<void> {
+  return call<void>("start_session", { request, events });
 }
 
 /** Останавливает процесс сессии вместе с его дочерними процессами. */

@@ -1,10 +1,13 @@
 //! Команды Tauri: тонкая прослойка между фронтендом и модулями ядра.
 
+use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 
 use crate::claude::{session_process::SessionProcessManager, session_store};
 use crate::local_commands::{self, LocalCommand};
-use crate::models::{ImageAttachment, LiveSessionInfo, SessionHistory, SessionMeta, SessionStartRequest};
+use crate::models::{
+    ImageAttachment, LiveSessionInfo, SessionEvent, SessionHistory, SessionMeta, SessionStartRequest,
+};
 use crate::path_search;
 use crate::task_output;
 
@@ -69,6 +72,7 @@ pub fn start_session(
     app: AppHandle,
     state: State<'_, SessionProcessManager>,
     request: SessionStartRequest,
+    events: Channel<SessionEvent>,
 ) -> Result<(), String> {
     state.start(
         &app,
@@ -77,6 +81,7 @@ pub fn start_session(
         request.resume,
         request.model.as_deref(),
         request.allow_bypass_permissions,
+        events,
     )
 }
 

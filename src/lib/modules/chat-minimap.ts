@@ -15,6 +15,11 @@ export interface ChatTurnMarker {
 const TITLE_MAX_CHARS = 80;
 const REPLY_MAX_CHARS = 84;
 
+/** Готовые строки маркера: текст сообщения не меняется, а пересборка
+ *  маркеров идет на каждое новое сообщение - кэшируем по объекту сообщения. */
+const titleCache = new WeakMap<DisplayMessage, string>();
+const replyCache = new WeakMap<DisplayMessage, string>();
+
 interface TurnBucket {
   anchorId: string;
   title: string;
@@ -51,7 +56,7 @@ export function buildChatTurns(messages: DisplayMessage[]): ChatTurnMarker[] {
     if (message.kind === "notification") continue;
     const bucket = current ?? startBucket(message, implicitTitle(message));
     if (message.kind === "assistant") {
-      if (!bucket.reply && message.text.trim()) bucket.reply = message.text;
+      if (!bucket.reply && message.text.trim()) bucket.reply = replyPreview(message);
     } else if (message.kind === "thinking") {
       bucket.thinkingCount++;
       bucket.thinkingMs += message.durationMs ?? 0;
@@ -68,21 +73,45 @@ export function buildChatTurns(messages: DisplayMessage[]): ChatTurnMarker[] {
   }));
 }
 
+function replyPreview(message: DisplayMessage): string {
+  let preview = replyCache.get(message);
+  if (preview === undefined) {
+    preview = oneLine(message.text, REPLY_MAX_CHARS);
+    replyCache.set(message, preview);
+  }
+  return preview;
+}
+
 function turnTitle(message: DisplayMessage): string {
-  if (message.kind === "command") return message.text;
-  const text = oneLine(message.text, TITLE_MAX_CHARS);
-  if (text) return text;
-  return message.images?.length ? "Изображение" : "Сообщение";
+  let title = titleCache.get(message);
+  if (title === undefined) {
+    if (message.kind === "command") {
+      title = message.text;
+    } else {
+      const text = oneLine(message.text, TITLE_MAX_CHARS);
+      title = text || (message.images?.length ? "Изображение" : "Сообщение");
+    }
+    titleCache.set(message, title);
+  }
+  return title;
 }
 
 /** Ход без реплики пользователя (сессия началась с ответа или инструмента). */
 function implicitTitle(message: DisplayMessage): string {
-  if (message.kind === "assistant") {
-    return oneLine(message.text, TITLE_MAX_CHARS) || "Ответ ассистента";
+  let title = titleCache.get(message);
+  if (title === undefined) {
+    if (message.kind === "assistant") {
+      title = oneLine(message.text, TITLE_MAX_CHARS) || "Ответ ассистента";
+    } else if (message.kind === "tool_use") {
+      title = message.toolName ?? "Инструмент";
+    } else if (message.kind === "thinking") {
+      title = "Размышления";
+    } else {
+      title = "Фрагмент сессии";
+    }
+    titleCache.set(message, title);
   }
-  if (message.kind === "tool_use") return message.toolName ?? "Инструмент";
-  if (message.kind === "thinking") return "Размышления";
-  return "Фрагмент сессии";
+  return title;
 }
 
 function describeBucket(bucket: TurnBucket): string {
@@ -93,7 +122,7 @@ function describeBucket(bucket: TurnBucket): string {
       bucket.thinkingMs > 0 ? `размышления ${formatDuration(bucket.thinkingMs)}` : "размышления",
     );
   }
-  const reply = oneLine(bucket.reply, REPLY_MAX_CHARS);
+  const reply = bucket.reply;
   if (reply && facts.length > 0) return `${reply} · ${facts.join(" · ")}`;
   if (reply) return reply;
   if (facts.length > 0) return facts.join(" · ");
