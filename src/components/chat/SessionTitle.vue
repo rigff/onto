@@ -1,0 +1,122 @@
+<script setup lang="ts">
+import { ref } from "vue";
+import type { ComponentPublicInstance } from "vue";
+
+import { renameSession } from "../../lib/modules/session-manager";
+import type { SessionTab } from "../../lib/types";
+import Icon from "../ui/Icon.vue";
+
+const props = defineProps<{ tab: SessionTab }>();
+
+const editing = ref(false);
+const draft = ref("");
+
+let selectPending = false;
+let selectJustSet = false;
+
+function begin(): void {
+  draft.value = props.tab.title;
+  editing.value = true;
+  selectPending = true;
+}
+
+function captureInput(element: Element | ComponentPublicInstance | null): void {
+  if (!(element instanceof HTMLInputElement)) return;
+  element.focus();
+  // Выделяем только при появлении поля, иначе каждый ререндер при вводе
+  // заново выделял бы весь текст и затирал его следующей буквой.
+  if (selectPending) {
+    selectPending = false;
+    requestAnimationFrame(() => {
+      element.select();
+      selectJustSet = true;
+    });
+  }
+}
+
+/** Первый mousedown по полю не снимает выделение, следующий ставит каретку. */
+function onTitleMouseDown(event: MouseEvent): void {
+  if (!selectJustSet) return;
+  selectJustSet = false;
+  event.preventDefault();
+}
+
+function commit(): void {
+  if (!editing.value) return;
+  editing.value = false;
+  renameSession(props.tab.id, draft.value);
+}
+
+function cancel(): void {
+  editing.value = false;
+}
+</script>
+
+<template>
+  <span class="session-title">
+    <input
+      v-if="editing"
+      :ref="captureInput"
+      v-model="draft"
+      class="title-input"
+      @keydown.enter.prevent="commit"
+      @keydown.esc.prevent="cancel"
+      @mousedown="onTitleMouseDown"
+      @blur="commit"
+    />
+    <template v-else>
+      <span class="title-text">{{ tab.title }}</span>
+      <button class="rename" title="Переименовать сессию" @click="begin">
+        <Icon name="pencil" :size="12" />
+      </button>
+    </template>
+  </span>
+</template>
+
+<style scoped>
+.session-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.title-text {
+  min-width: 0;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.title-input {
+  min-width: 180px;
+  padding: 1px 6px;
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  outline: none;
+  font-size: inherit;
+  font-weight: 600;
+}
+
+.rename {
+  display: inline-flex;
+  padding: 2px;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  color: var(--text-faint);
+  opacity: 0;
+}
+
+.session-title:hover .rename,
+.rename:focus-visible {
+  opacity: 1;
+}
+
+.rename:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+</style>

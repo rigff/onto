@@ -1,0 +1,212 @@
+:root {
+  color-scheme: light;
+  /* shadcn/ui (zinc + blue primary): светлая тема. */
+  --bg-solid: #ffffff;
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --surface-high: #f4f4f5;
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --hover: #f4f4f5;
+  --hover-strong: #e4e4e7;
+  --text: #09090b;
+  --text-dim: #52525b;
+  --text-faint: #71717a;
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --accent-glow: rgba(37, 99, 235, 0.3);
+  --accent-border: rgba(37, 99, 235, 0.35);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+  --warning: #b45309;
+  --green: #15803d;
+  --green-soft: rgba(22, 163, 74, 0.12);
+  --blue: #7c3aed;
+  --blue-soft: rgba(124, 58, 237, 0.1);
+  --orange: #ea580c;
+  --code-bg: #f4f4f5;
+  --radius: 10px;
+  /* Стекольные токены обнулены: shadcn - плоский стиль. */
+  --glass-blur: none;
+  --glass-border: #e4e4e7;
+  --glass-bg: #ffffff;
+  --glass-shadow: 0 1px 2px rgba(9, 9, 11, 0.05);
+  --strip: #fafafa;
+  --tab-active-bg: #ffffff;
+  --tab-active-shadow: 0 1px 2px rgba(9, 9, 11, 0.08);
+  --glass-panel: #ffffff;
+  --shadow: 0 8px 24px rgba(9, 9, 11, 0.12);
+  --backdrop: rgba(9, 9, 11, 0.45);
+  --scrollbar: #d4d4d8;
+  --scrollbar-hover: #a1a1aa;
+  --selection: rgba(37, 99, 235, 0.18);
+  --font: "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Code", "Consolas", monospace;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  /* shadcn/ui (zinc + blue primary): тёмная тема. */
+  --bg-solid: #09090b;
+  --bg: #09090b;
+  --surface: #09090b;
+  --surface-high: #27272a;
+  --border: #27272a;
+  --border-strong: #3f3f46;
+  --hover: #27272a;
+  --hover-strong: #3f3f46;
+  --text: #fafafa;
+  --text-dim: #a1a1aa;
+  --text-faint: #71717a;
+  --accent: #3b82f6;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --accent-glow: rgba(59, 130, 246, 0.35);
+  --accent-border: rgba(59, 130, 246, 0.4);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --warning: #fbbf24;
+  --green: #4ade80;
+  --green-soft: rgba(74, 222, 128, 0.14);
+  --blue: #a78bfa;
+  --blue-soft: rgba(167, 139, 250, 0.16);
+  --orange: #fb923c;
+  --code-bg: #27272a;
+  --glass-border: #27272a;
+  --glass-bg: #09090b;
+  --glass-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --strip: #0f0f11;
+  --tab-active-bg: #09090b;
+  --tab-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+  --glass-panel: #18181b;
+  --shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  --backdrop: rgba(0, 0, 0, 0.6);
+  --scrollbar: #3f3f46;
+  --scrollbar-hover: #52525b;
+  --selection: rgba(59, 130, 246, 0.3);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 14px;
+  overflow: hidden;
+  background: var(--bg-solid);
+}
+
+/* Легкое пленочное зерно поверх матового фона: фактура без градиентов. */
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  pointer-events: none;
+  opacity: 0.04;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='2' stitchTiles='stitch'/><feColorMatrix type='saturate' values='0'/></filter><rect width='180' height='180' filter='url(%23n)'/></svg>");
+  background-size: 180px 180px;
+}
+
+button {
+  font-family: inherit;
+  cursor: pointer;
+  /* Без этого браузерный цвет кнопок красит иконки в SVG. */
+  color: inherit;
+}
+
+/* Фокус с клавиатуры: тонкое акцентное кольцо вместо системной рамки.
+   Строки сайдбара и вкладки переопределяют это своим стилем "выбранной". */
+:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+input,
+textarea {
+  font-family: inherit;
+  color: var(--text);
+}
+
+::selection {
+  background: var(--selection);
+}
+
+/* Всплывающие панели поверх контента: выпадашки, меню, диалоги, карточки. */
+.popover,
+.dialog,
+.mode-menu,
+.suggestions,
+.permission-card,
+.question-card,
+.plan-card {
+  box-shadow: var(--glass-shadow);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar);
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-hover);
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Блоки кода в чате: кнопка «Копировать» в правом верхнем углу. */
+.code-wrap {
+  position: relative;
+}
+
+.code-copy {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-high);
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.code-copy:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.code-copy.copied {
+  color: var(--green);
+  border-color: var(--green);
+}
+
+/* Иконки рядом с текстом: строчные буквы визуально сидят чуть ниже середины
+   строки, поэтому иконку опускаем на пиксель - строка выглядит оптически
+   центрированной, а не смещенной вверх. */
+.row-icon {
+  position: relative;
+  top: 1px;
+}

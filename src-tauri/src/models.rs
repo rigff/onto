@@ -1,0 +1,106 @@
+use serde::{Deserialize, Serialize};
+
+/// Краткая сводка сессии для списков в интерфейсе.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMeta {
+    pub id: String,
+    pub cwd: String,
+    pub title: String,
+    pub last_updated_ms: i64,
+}
+
+/// Прикрепленное к сообщению изображение: base64 без префикса data URL.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttachment {
+    pub media_type: String,
+    pub data: String,
+}
+
+/// Один отображаемый элемент истории сессии.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HistoryItem {
+    User {
+        text: String,
+        /// Изображения сообщения как data URL для <img> во фронтенде.
+        images: Vec<String>,
+        #[serde(rename = "timestampMs")]
+        timestamp_ms: Option<i64>,
+    },
+    Assistant {
+        text: String,
+        #[serde(rename = "timestampMs")]
+        timestamp_ms: Option<i64>,
+    },
+    Thinking {
+        text: String,
+        #[serde(rename = "timestampMs")]
+        timestamp_ms: Option<i64>,
+    },
+    ToolUse {
+        name: String,
+        /// Структурированный ввод инструмента: фронтенд сам решает, как его показать.
+        input: serde_json::Value,
+        #[serde(rename = "toolUseId")]
+        tool_use_id: Option<String>,
+        #[serde(rename = "timestampMs")]
+        timestamp_ms: Option<i64>,
+    },
+    ToolResult {
+        text: String,
+        #[serde(rename = "isError")]
+        is_error: bool,
+        #[serde(rename = "toolUseId")]
+        tool_use_id: Option<String>,
+        #[serde(rename = "timestampMs")]
+        timestamp_ms: Option<i64>,
+    },
+}
+
+impl HistoryItem {
+    /// Проставляет метку времени строки транскрипта всем вариантам.
+    pub fn set_timestamp(&mut self, timestamp_ms: Option<i64>) {
+        match self {
+            HistoryItem::User { timestamp_ms: slot, .. }
+            | HistoryItem::Assistant { timestamp_ms: slot, .. }
+            | HistoryItem::Thinking { timestamp_ms: slot, .. }
+            | HistoryItem::ToolUse { timestamp_ms: slot, .. }
+            | HistoryItem::ToolResult { timestamp_ms: slot, .. } => *slot = timestamp_ms,
+        }
+    }
+}
+
+/// История сессии и контекст последнего вызова модели в основном потоке.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHistory {
+    pub items: Vec<HistoryItem>,
+    /// Токены последнего вызова (input плюс кэш); None, пока usage не найден.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    /// Имя модели последнего вызова: по нему фронтенд узнает размер окна.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_model: Option<String>,
+}
+
+/// Параметры запуска процесса Claude для сессии.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStartRequest {
+    pub session_id: String,
+    pub cwd: String,
+    pub resume: bool,
+    /// Значение флага --model (из каталога моделей); None - модель CLI по умолчанию.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// Событие сессии, уходящее во frontend через emit.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEvent {
+    pub session_id: String,
+    pub payload: serde_json::Value,
+}

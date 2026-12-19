@@ -1,0 +1,688 @@
+import type { SessionEventPayload, SessionTab, TurnStats } from "../types";
+import {
+  applyNotificationMessage,
+  applySystemTaskEvent,
+  clearToolTaskIds,
+  markRunningTasksStopped,
+  registerBackgroundResult,
+} from "./background-tasks";
+import { findModelOption, findModelOptionByResolved } from "./models";
+import {
+  describeTaskNotification,
+  isApiErrorMessage,
+  parseInterruptMessage,
+  parseLocalCommandOutput,
+  parseSetModelOutput,
+  parseTaskNotification,
+} from "./notifications";
+import { rememberSessionModel } from "./session-models";
+import { deriveSessionTitle, NEW_SESSION_TITLE } from "./session-titles";
+import { applyTaskToolResult, applyTaskToolUse } from "./task-tracker";
+import {
+  applyInitializeResponse,
+  formatSlashCommand,
+  isSlashCommandInput,
+  normalizeCommandText,
+  parseSlashCommandMessage,
+} from "./slash-commands";
+
+/**
+ * Применяет одно событие процесса Claude к состоянию вкладки.
+ * Чистая функция: не трогает бэкенд, только мутирует переданный tab.
+ *
+ * Живой ответ и размышления держатся отдельно от messages (streamingText,
+ * streamingThinking): дельты копятся туда, а полное assistant-сообщение их
+ * финализирует без дубликатов.
+ */
+export function applySessionEvent(tab: SessionTab, event: SessionEventPayload): void {
+  const firstNewMessage = tab.messages.length;
+  switch (event.kind) {
+    case "system":
+      applySystemEvent(tab, event.data as SystemMessage);
+      break;
+    case "stream_event":
+      applyStreamEvent(tab, (event.data as StreamEventEnvelope).event);
+      break;
+    case "assistant":
+      applyAssistantMessage(tab, (event.data as { message: AssistantMessage }).message);
+      break;
+    case "user":
+      applyUserMessage(tab, event.data as UserMessageEnvelope);
+      break;
+    case "result":
+      applyResult(tab, event.data as ResultMessage);
+      break;
+    case "control_request":
+      applyControlRequest(tab, event.data as ControlRequest);
+      break;
+    case "control_response":
+      applyControlResponse(tab, event.data as ControlResponseEnvelope);
+      break;
+    case "session_exited":
+      if (tab.busy) tab.outcome = "error";
+      tab.running = false;
+      tab.busy = false;
+      tab.turnStartedAt = undefined;
+      // Процесс умер: недоставленные сообщения очереди уже не обработаются.
+      tab.queued = [];
+      tab.pendingCommands = [];
+      markRunningTasksStopped(tab);
+      finalizeThinking(tab);
+      finalizeText(tab);
+      break;
+    case "stderr":
+      if (event.text) {
+        tab.messages.push({
+          id: `stderr-${Date.now()}`,
+          kind: "assistant",
+          text: event.text,
+          isError: true,
+        });
+      }
+      break;
+    default:
+      break;
+  }
+  stampNewMessages(tab, firstNewMessage);
+}
+
+/**
+ * Новым сообщениям события проставляется время появления, а паре
+ * tool_use -> tool_result - длительность выполнения инструмента.
+ */
+function stampNewMessages(tab: SessionTab, fromIndex: number): void {
+  const now = Date.now();
+  for (let index = fromIndex; index < tab.messages.length; index++) {
+    const message = tab.messages[index];
+    if (!message) continue;
+    if (message.timestampMs === undefined) message.timestampMs = now;
+    if (message.kind !== "tool_result" || !message.toolUseId) continue;
+    const use = tab.messages.find(
+      (item) => item.kind === "tool_use" && item.toolUseId === message.toolUseId,
+    );
+    if (use && use.durationMs === undefined && use.timestampMs !== undefined) {
+      use.durationMs = Math.max(0, (message.timestampMs ?? now) - use.timestampMs);
+    }
+  }
+}
+
+interface SystemMessage {
+  subtype?: string;
+  model?: string;
+  status?: string;
+  permissionMode?: string;
+  estimated_tokens?: number;
+}
+
+interface StreamEventEnvelope {
+  event: StreamEvent;
+}
+
+interface StreamEvent {
+  type?: string;
+  message?: { model?: string };
+  content_block?: ContentBlock;
+  delta?: Delta;
+}
+
+interface ContentBlock {
+  type?: string;
+  id?: string;
+  name?: string;
+  input?: unknown;
+  text?: string;
+  thinking?: string;
+}
+
+interface Delta {
+  type?: string;
+  text?: string;
+  thinking?: string;
+  partial_json?: string;
+}
+
+interface MessageUsage {
+  input_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+}
+
+interface AssistantMessage {
+  id: string;
+  model?: string;
+  content?: ContentBlock[];
+  usage?: MessageUsage;
+}
+
+interface UserMessage {
+  content?: unknown;
+}
+
+/** User-событие потока: uuid есть у эха наших stdin-сообщений (--replay-user-messages). */
+interface UserMessageEnvelope {
+  uuid?: string;
+  message?: UserMessage;
+}
+
+interface ResultMessage {
+  subtype?: string;
+  is_error?: boolean;
+  result?: string;
+  total_cost_usd?: number;
+  duration_ms?: number;
+  modelUsage?: Record<string, { contextWindow?: number }>;
+}
+
+interface ControlRequest {
+  request_id: string;
+  request?: {
+    subtype?: string;
+    tool_name?: string;
+    input?: unknown;
+  };
+}
+
+function applySystemEvent(tab: SessionTab, system: SystemMessage): void {
+  // События фоновых процессов (task_started, task_notification, ...)
+  // обрабатываются отдельным модулем и не касаются чата.
+  if (applySystemTaskEvent(tab, system)) return;
+  if (system.subtype === "init") {
+    // init несет модель по умолчанию из настроек CLI, а не текущий выбор
+    // сессии: не перезаписываем уже известную модель, иначе шапка сбивается
+    // с выбранного пользователем варианта (например, флеша на про).
+    if (!tab.model) tab.model = system.model;
+    tab.permissionMode = system.permissionMode;
+  }
+  if (system.subtype === "status" && system.status) {
+    tab.statusLine = system.status;
+  }
+  if (system.subtype === "thinking_tokens") {
+    tab.thinkingTokens = system.estimated_tokens ?? tab.thinkingTokens;
+  }
+}
+
+function applyStreamEvent(tab: SessionTab, streamEvent: StreamEvent): void {
+  switch (streamEvent.type) {
+    case "message_start":
+      tab.busy = true;
+      tab.turnStartedAt ??= Date.now();
+      tab.outcome = null;
+      tab.thinkingTokens = 0;
+      // Модель могла смениться командой /model или set_model: поток
+      // сообщает фактическую модель в каждом message_start.
+      if (streamEvent.message?.model) {
+        syncStreamModel(tab, streamEvent.message.model);
+      }
+      break;
+    case "content_block_start": {
+      const block = streamEvent.content_block;
+      if (!block) return;
+      if (block.type === "thinking") {
+        tab.streamingThinking = {
+          id: `thinking-${Date.now()}`,
+          text: block.thinking ?? "",
+          startedAt: Date.now(),
+        };
+      }
+      if (block.type === "text") {
+        tab.streamingText ??= { id: `stream-${Date.now()}`, text: "", startedAt: Date.now() };
+      }
+      if (block.type === "tool_use") {
+        tab.messages.push({
+          id: block.id ?? `tool-${Date.now()}`,
+          kind: "tool_use",
+          text: block.name ?? "tool",
+          toolName: block.name ?? "tool",
+          toolUseId: block.id,
+        });
+      }
+      break;
+    }
+    case "content_block_delta": {
+      const delta = streamEvent.delta;
+      if (!delta) return;
+      if (delta.type === "thinking_delta" && delta.thinking) {
+        tab.streamingThinking ??= { id: `thinking-${Date.now()}`, text: "", startedAt: Date.now() };
+        tab.streamingThinking.text += delta.thinking;
+      }
+      if (delta.type === "text_delta" && delta.text) {
+        tab.streamingText ??= { id: `stream-${Date.now()}`, text: "", startedAt: Date.now() };
+        tab.streamingText.text += delta.text;
+      }
+      if (delta.type === "input_json_delta" && delta.partial_json) {
+        const last = tab.messages[tab.messages.length - 1];
+        if (last?.kind === "tool_use") {
+          last.inputPartial = (last.inputPartial ?? "") + delta.partial_json;
+        }
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+/** Полное сообщение приходит после стрима: финализируем блоки по порядку. */
+function applyAssistantMessage(tab: SessionTab, message: AssistantMessage): void {
+  applyContextUsage(tab, message);
+  for (const block of message.content ?? []) {
+    if (block.type === "thinking") {
+      const text = block.thinking ?? "";
+      if (tab.streamingThinking) {
+        tab.streamingThinking.text = text;
+        finalizeThinking(tab);
+      } else if (text.trim()) {
+        tab.messages.push({ id: `thinking-${message.id}`, kind: "thinking", text });
+      }
+      continue;
+    }
+    if (block.type === "text" && block.text) {
+      if (tab.streamingText) {
+        tab.streamingText.text = block.text;
+        finalizeText(tab);
+      } else {
+        // Ошибка API приходит в полном assistant-сообщении: выделяем баннером.
+        tab.messages.push({
+          id: `assistant-${message.id}`,
+          kind: "assistant",
+          text: block.text,
+          isError: isApiErrorMessage(block.text) || undefined,
+        });
+      }
+      continue;
+    }
+    if (block.type === "tool_use") {
+      const existing = tab.messages.find(
+        (item) => item.kind === "tool_use" && block.id !== undefined && item.id === block.id,
+      );
+      if (existing) {
+        existing.input = block.input;
+        existing.inputPartial = undefined;
+      } else {
+        tab.messages.push({
+          id: block.id ?? `tool-${Date.now()}`,
+          kind: "tool_use",
+          text: block.name ?? "tool",
+          toolName: block.name ?? "tool",
+          toolUseId: block.id,
+          input: block.input,
+        });
+      }
+      applyTaskToolUse(tab, block.id, block.name ?? "tool", block.input);
+      // EnterPlanMode CLI выполняет сам, без вопроса: режим меняется на plan.
+      if (block.name === "EnterPlanMode") {
+        tab.permissionMode = "plan";
+      }
+    }
+  }
+}
+
+/**
+ * Заполнение контекста - это usage одного вызова модели (input плюс кэш).
+ * usage из result накапливается за все вызовы хода и для окна не годится.
+ */
+function applyContextUsage(tab: SessionTab, message: AssistantMessage): void {
+  const usage = message.usage;
+  if (!usage) return;
+  const used =
+    (usage.input_tokens ?? 0) +
+    (usage.cache_read_input_tokens ?? 0) +
+    (usage.cache_creation_input_tokens ?? 0);
+  if (used <= 0) return;
+  tab.contextUsed = used;
+  if (message.model) tab.contextModel = message.model;
+}
+
+/** User-события в stream-json - это результаты инструментов и уведомления. */
+function applyUserMessage(tab: SessionTab, envelope: UserMessageEnvelope): void {
+  // Эхо нашего сообщения из stdin: CLI прислал его, когда реально дошел до
+  // него в очереди - переносим пузырь из очереди в историю чата.
+  if (envelope.uuid && releaseQueuedMessage(tab, envelope.uuid)) {
+    return;
+  }
+  const content = envelope.message?.content;
+  if (typeof content === "string") {
+    pushNotification(tab, content);
+    return;
+  }
+  if (!Array.isArray(content)) return;
+  for (const block of content as ContentBlock[]) {
+    if (block.type === "text" && block.text) {
+      pushNotification(tab, block.text);
+    }
+    if (block.type !== "tool_result") continue;
+    const raw = block as ContentBlock & { tool_use_id?: string; content?: unknown; is_error?: boolean };
+    const text = toolResultContentText(raw.content);
+    applyTaskToolResult(tab, raw.tool_use_id, text);
+    // Фоновая Bash-команда: результат несет id задачи и путь лога.
+    registerBackgroundResult(tab, raw.tool_use_id, text);
+    // В чате храним укороченный текст, как и история с диска: гигантский
+    // вывод инструмента не должен копиться в реактивном состоянии.
+    tab.messages.push({
+      id: `result-${raw.tool_use_id ?? Date.now()}-${tab.messages.length}`,
+      kind: "tool_result",
+      text: truncateText(text, TOOL_RESULT_MAX_CHARS),
+      isError: raw.is_error === true,
+      toolUseId: raw.tool_use_id,
+    });
+  }
+}
+
+/** Сообщение из очереди дошло до Claude: пузырь встает в историю. */
+function releaseQueuedMessage(tab: SessionTab, uuid: string): boolean {
+  const index = tab.queued.findIndex((message) => message.id === uuid);
+  if (index < 0) return false;
+  const [queued] = tab.queued.splice(index, 1);
+  if (queued) {
+    tab.turnStartedAt = Date.now();
+    tab.messages.push({
+      id: queued.id,
+      kind: "user",
+      text: queued.text,
+      images: queued.images,
+    });
+    if (tab.title === NEW_SESSION_TITLE) {
+      const title = deriveSessionTitle(queued.text);
+      if (title) tab.title = title;
+    }
+  }
+  return true;
+}
+
+/**
+ * Вывод /model ("Set model to sonnet (deepseek-flash[1m])") переключает
+ * модель сессии и запоминает выбор: следующее возобновление процесса
+ * поднимется с ней, а не с моделью CLI по умолчанию.
+ */
+function applySetModelOutput(tab: SessionTab, output: string): boolean {
+  const notice = parseSetModelOutput(output);
+  if (!notice) return false;
+  const option =
+    (notice.value ? findModelOption(notice.value) : undefined) ??
+    findModelOptionByResolved(notice.resolved ?? notice.value ?? "");
+  if (!option) {
+    if (notice.resolved) tab.model = notice.resolved;
+    return false;
+  }
+  tab.modelChoice = option.value;
+  tab.model = option.resolvedModel;
+  rememberSessionModel(tab.id, option.value);
+  divergedModels.delete(tab);
+  return true;
+}
+
+/**
+ * Модель из message_start сверяем с выбранной сессией. Поток может называть
+ * ту же модель без суффикса контекста ("deepseek-flash" против
+ * "deepseek-flash[1m]") - это не смена, в шапке оставляем полное имя.
+ * Если явного выбора у сессии нет, перенимаем фактическую модель хода.
+ */
+function syncStreamModel(tab: SessionTab, actualModel: string): void {
+  const chosen = tab.modelChoice ? findModelOption(tab.modelChoice) : undefined;
+  if (chosen?.resolvedModel && sameModelName(chosen.resolvedModel, actualModel)) {
+    tab.model = chosen.resolvedModel;
+    divergedModels.delete(tab);
+    return;
+  }
+  if (!chosen) {
+    const option = findModelOptionByResolved(actualModel);
+    if (option) {
+      tab.modelChoice = option.value;
+      tab.model = option.resolvedModel;
+      rememberSessionModel(tab.id, option.value);
+      divergedModels.delete(tab);
+      return;
+    }
+  }
+  tab.model = actualModel;
+  noteModelDivergence(tab, actualModel, chosen?.resolvedModel);
+}
+
+/** Имя модели без суффикса контекста в скобках: "x[1m]" и "x" - одно и то же. */
+function sameModelName(left: string, right: string): boolean {
+  const base = (name: string): string => name.replace(/\[[^\]]*\]\s*$/, "").trim().toLowerCase();
+  return base(left) === base(right);
+}
+
+// Какую модель расхождения уже отметили в ленте: одна пометка на состояние,
+// а не на каждый message_start хода с несколькими шагами инструментов.
+const divergedModels = new WeakMap<object, string>();
+
+function noteModelDivergence(tab: SessionTab, actualModel: string, chosenModel?: string): void {
+  if (!tab.modelChoice || !chosenModel) return;
+  const key = `${chosenModel} -> ${actualModel}`;
+  if (divergedModels.get(tab) === key) return;
+  divergedModels.set(tab, key);
+  tab.messages.push({
+    id: `model-divergence-${Date.now()}`,
+    kind: "notification",
+    text: `Модель хода: ${actualModel} (выбранная ${chosenModel} недоступна)`,
+    timestampMs: Date.now(),
+  });
+}
+
+/** Служебные тексты user-событий: вызов слеш-команды или уведомление. */
+function pushNotification(tab: SessionTab, text: string): void {
+  const command = parseSlashCommandMessage(text);
+  if (command) {
+    handleCommandEcho(tab, formatSlashCommand(command));
+    return;
+  }
+  const localOutput = parseLocalCommandOutput(text);
+  if (localOutput !== null) {
+    const modelChanged = applySetModelOutput(tab, localOutput);
+    tab.messages.push({
+      id: `command-output-${Date.now()}-${tab.messages.length}`,
+      kind: "notification",
+      text: modelChanged && tab.model ? `Модель сессии: ${tab.model}` : localOutput,
+    });
+    return;
+  }
+  const interrupted = parseInterruptMessage(text);
+  if (interrupted) {
+    tab.messages.push({
+      id: `interrupt-${Date.now()}-${tab.messages.length}`,
+      kind: "notification",
+      text: interrupted,
+    });
+    return;
+  }
+  if (isApiErrorMessage(text)) {
+    tab.messages.push({
+      id: `api-error-${Date.now()}-${tab.messages.length}`,
+      kind: "assistant",
+      text,
+      isError: true,
+    });
+    return;
+  }
+  const notification = parseTaskNotification(text);
+  if (!notification) return;
+  applyNotificationMessage(tab, notification);
+  tab.messages.push({
+    id: `notification-${notification.id}-${Date.now()}`,
+    kind: "notification",
+    text: describeTaskNotification(notification),
+  });
+}
+
+function applyResult(tab: SessionTab, result: ResultMessage): void {
+  // Если в очереди есть сообщения, CLI сразу начнет следующий ход:
+  // секунды статуса отсчитываются заново.
+  tab.busy = tab.queued.length > 0;
+  tab.turnStartedAt = tab.busy ? Date.now() : undefined;
+  tab.outcome = result.is_error && result.subtype !== "error_during_execution" ? "error" : "done";
+  tab.pendingCommands = [];
+  // Ход завершен: неотвеченный запрос (например, после прерывания) уже неактуален.
+  tab.pendingPermission = null;
+  // Задачи хода закончились вместе с ним; стоп следующего хода их не тронет.
+  clearToolTaskIds(tab);
+  tab.thinkingTokens = 0;
+  finalizeThinking(tab);
+  finalizeText(tab);
+  tab.lastTurn = extractTurnStats(result);
+  // Окно контекста приходит в modelUsage: оно переживает смену хода.
+  tab.contextWindow = extractContextWindow(result.modelUsage) ?? tab.contextWindow;
+  if (result.is_error) {
+    if (result.subtype === "error_during_execution") {
+      // Прерывание хода (Esc/Стоп) тоже приходит как "ошибка исполнения":
+      // красный баннер тут не нужен, ставим тихую пометку, если ее еще нет.
+      const last = tab.messages[tab.messages.length - 1];
+      const alreadyNoted = last?.kind === "notification" && last.text.startsWith("Запрос прерван");
+      if (!alreadyNoted) {
+        tab.messages.push({
+          id: `interrupted-${Date.now()}`,
+          kind: "notification",
+          text: "Выполнение прервано",
+        });
+      }
+    } else {
+      // В result.result лежит человекочитаемый текст ошибки (например,
+      // "API Error: 400 ..."); subtype - запасной вариант.
+      const detail =
+        typeof result.result === "string" && result.result.trim().length > 0
+          ? result.result
+          : `Ошибка: ${result.subtype ?? "неизвестная"}`;
+      tab.messages.push({
+        id: `error-${Date.now()}`,
+        kind: "assistant",
+        text: detail,
+        isError: true,
+      });
+    }
+  }
+}
+
+function extractTurnStats(result: ResultMessage): TurnStats {
+  return {
+    costUsd: result.total_cost_usd,
+    durationMs: result.duration_ms,
+  };
+}
+
+function extractContextWindow(
+  modelUsage?: Record<string, { contextWindow?: number }>,
+): number | undefined {
+  for (const usage of Object.values(modelUsage ?? {})) {
+    if (typeof usage?.contextWindow === "number" && usage.contextWindow > 0) {
+      return usage.contextWindow;
+    }
+  }
+  return undefined;
+}
+
+function applyControlRequest(tab: SessionTab, request: ControlRequest): void {
+  if (request.request?.subtype === "can_use_tool") {
+    tab.pendingPermission = {
+      requestId: request.request_id,
+      toolName: request.request.tool_name ?? "tool",
+      input: JSON.stringify(request.request.input, null, 2),
+      inputData: request.request.input,
+    };
+  }
+}
+
+interface ControlResponseEnvelope {
+  response?: { subtype?: string; request_id?: string; response?: unknown };
+}
+
+/**
+ * Ответы на control-запросы: initialize несет каталог команд с описаниями,
+ * ошибки (например, отклоненная смена режима) видны в чате.
+ */
+function applyControlResponse(tab: SessionTab, envelope: ControlResponseEnvelope): void {
+  const response = envelope.response;
+  if (!response) return;
+  if (response.subtype === "success") {
+    applyInitializeResponse(response.request_id, response.response);
+    return;
+  }
+  if (response.subtype !== "error") return;
+  const payload = response.response;
+  const detail =
+    typeof payload === "object" && payload !== null && "error" in payload
+      ? String((payload as { error?: unknown }).error)
+      : "запрос отклонен";
+  tab.messages.push({
+    id: `control-error-${Date.now()}`,
+    kind: "assistant",
+    text: `Ошибка управления: ${detail}`,
+    isError: true,
+  });
+}
+
+/** Живой результат инструмента храним не длиннее, чем историю с диска. */
+const TOOL_RESULT_MAX_CHARS = 8000;
+
+function truncateText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}...`;
+}
+
+function toolResultContentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return (content as Array<{ type?: string; text?: string }>)
+      .filter((block) => block.type === "text" && typeof block.text === "string")
+      .map((block) => block.text ?? "")
+      .join("\n");
+  }
+  if (content === undefined || content === null) return "";
+  return String(content);
+}
+
+/**
+ * CLI эхом присылает вызов слеш-команды уже после ее результата. Если чип
+ * уже показан оптимистично (или команда ждала в очереди), дубль не нужен.
+ */
+function handleCommandEcho(tab: SessionTab, label: string): void {
+  const normalized = normalizeCommandText(label);
+  const pendingIndex = tab.pendingCommands.findIndex(
+    (item) => normalizeCommandText(item) === normalized,
+  );
+  if (pendingIndex >= 0) {
+    tab.pendingCommands.splice(pendingIndex, 1);
+    return;
+  }
+  const queuedIndex = tab.queued.findIndex(
+    (message) =>
+      isSlashCommandInput(message.text) && normalizeCommandText(message.text) === normalized,
+  );
+  if (queuedIndex >= 0) tab.queued.splice(queuedIndex, 1);
+  tab.messages.push({
+    id: `command-${Date.now()}-${tab.messages.length}`,
+    kind: "command",
+    text: label,
+  });
+}
+
+function finalizeThinking(tab: SessionTab): void {
+  if (!tab.streamingThinking) return;
+  const streaming = tab.streamingThinking;
+  tab.streamingThinking = null;
+  if (streaming.text.trim()) {
+    const now = Date.now();
+    tab.messages.push({
+      id: streaming.id,
+      kind: "thinking",
+      text: streaming.text,
+      timestampMs: now,
+      durationMs: Math.max(0, now - streaming.startedAt),
+    });
+  }
+}
+
+function finalizeText(tab: SessionTab): void {
+  if (!tab.streamingText) return;
+  const streaming = tab.streamingText;
+  tab.streamingText = null;
+  if (streaming.text.trim()) {
+    tab.messages.push({
+      id: streaming.id,
+      kind: "assistant",
+      text: streaming.text,
+      timestampMs: Date.now(),
+      isError: isApiErrorMessage(streaming.text) || undefined,
+    });
+  }
+}

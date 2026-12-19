@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- WKWebView просит микрофон у системы: без этой строки macOS отклонит запрос. -->
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Onto записывает голос с микрофона для распознавания речи на устройстве.</string>
+</dict>
+</plist>

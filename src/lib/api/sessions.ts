@@ -1,0 +1,119 @@
+import { call } from "./call";
+import type { HistoryItem, SessionMeta } from "../types";
+
+/** Последние сессии из хранилища Claude Code, от новых к старым. */
+export function listSessions(limit: number): Promise<SessionMeta[]> {
+  return call<SessionMeta[]>("list_sessions", { limit });
+}
+
+/** История сессии и контекст последнего вызова модели (для сессий с диска). */
+export interface SessionHistory {
+  items: HistoryItem[];
+  contextUsed?: number;
+  contextModel?: string;
+}
+
+/** История сессии для показа в чате при возобновлении. */
+export function sessionHistory(sessionId: string): Promise<SessionHistory> {
+  return call<SessionHistory>("session_history", { sessionId });
+}
+
+/** Удаляет транскрипт сессии с диска. */
+export function deleteSession(sessionId: string): Promise<void> {
+  return call<void>("delete_session", { sessionId });
+}
+
+/** Запускает процесс Claude для новой сессии либо возобновляет старую. */
+export function startSession(request: {
+  sessionId: string;
+  cwd: string;
+  resume: boolean;
+  /** Значение --model (из каталога моделей); не передается для default. */
+  model?: string;
+}): Promise<void> {
+  return call<void>("start_session", { request });
+}
+
+/** Останавливает процесс сессии вместе с его дочерними процессами. */
+export function stopSession(sessionId: string): Promise<void> {
+  return call<void>("stop_session", { sessionId });
+}
+
+/** Изображение для отправки: base64 без префикса data URL. */
+export interface WireImage {
+  mediaType: string;
+  data: string;
+}
+
+/** Отправляет сообщение пользователя (текст и/или изображения) в процесс сессии. */
+export function sendUserMessage(
+  sessionId: string,
+  uuid: string,
+  text: string,
+  images: WireImage[] = [],
+): Promise<void> {
+  return call<void>("send_user_message", { sessionId, uuid, text, images });
+}
+
+/** Отвечает на запрос разрешения: allow или deny с прерыванием хода нет. */
+export function answerPermission(sessionId: string, allow: boolean): Promise<void> {
+  return call<void>("answer_permission", { sessionId, allow });
+}
+
+/**
+ * Отвечает на вопросы Claude (AskUserQuestion): карта { текст вопроса:
+ * выбранный вариант; для нескольких - "A, B"; свой ответ - как есть }.
+ */
+export function answerUserQuestion(
+  sessionId: string,
+  answers: Record<string, string>,
+): Promise<void> {
+  return call<void>("answer_user_question", { sessionId, answers });
+}
+
+/** Прерывает текущий ход Claude; сессия остается живой. */
+export function interruptSession(sessionId: string): Promise<void> {
+  return call<void>("interrupt_session", { sessionId });
+}
+
+/** Переключает режим разрешений, как Shift+Tab в терминале. */
+export function setPermissionMode(sessionId: string, mode: string): Promise<void> {
+  return call<void>("set_permission_mode", { sessionId, mode });
+}
+
+/** Переключает модель сессии (аналог команды /model). */
+export function setModel(sessionId: string, model: string): Promise<void> {
+  return call<void>("set_model", { sessionId, model });
+}
+
+/** Останавливает фоновый процесс задачи (control_request stop_task). */
+export function stopBackgroundTask(sessionId: string, taskId: string): Promise<void> {
+  return call<void>("stop_background_task", { sessionId, taskId });
+}
+
+/** Последние килобайты лог-файла фонового процесса. */
+export function readTaskOutput(path: string): Promise<string> {
+  return call<string>("read_task_output", { path });
+}
+
+/** Локальная команда: скилл из ~/.claude/skills или команда из команд. */
+export interface LocalCommandInfo {
+  name: string;
+  description: string;
+  argumentHint: string;
+}
+
+/** Скиллы и команды из ~/.claude и .claude проекта (для подсказок при вводе). */
+export function listLocalCommands(cwd?: string): Promise<LocalCommandInfo[]> {
+  return call<LocalCommandInfo[]>("list_local_commands", { cwd: cwd ?? null });
+}
+
+/** Файлы проекта под @-подсказку: относительные пути, каталоги со слэшем. */
+export function searchPaths(cwd: string, query: string): Promise<string[]> {
+  return call<string[]>("search_paths", { cwd, query });
+}
+
+/** Домашний каталог пользователя: запасной cwd для сессий без каталога. */
+export function homeDir(): Promise<string> {
+  return call<string>("home_dir");
+}

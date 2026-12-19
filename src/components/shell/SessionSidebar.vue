@@ -1,0 +1,492 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
+import type { ComponentPublicInstance } from "vue";
+
+import { sidebarFocusRequest } from "../../lib/composables/useSidebarVisibility";
+import { groupSessionsByFolder } from "../../lib/modules/session-groups";
+import { focusComposer } from "../../lib/modules/ui-focus";
+import {
+  openSession,
+  recentSessions,
+  refreshRecentSessions,
+  renameSession,
+  tabs,
+} from "../../lib/modules/session-manager";
+import { sessionDisplayTitle } from "../../lib/modules/session-titles";
+import type { SessionMeta } from "../../lib/types";
+import Icon from "../ui/Icon.vue";
+import DeleteSessionDialog from "./DeleteSessionDialog.vue";
+
+/** Сессии, сгруппированные по папке; внутри и между группами - по времени. */
+const groups = computed(() => groupSessionsByFolder(recentSessions.value));
+// Группы по умолчанию свернуты: раскрывается только то, что нужно сейчас.
+const expandedGroups = reactive<Record<string, boolean>>({});
+const pendingDelete = ref<SessionMeta | null>(null);
+
+// Ручное переименование прямо в списке: Enter/blur сохраняют, Esc отменяет.
+const editingId = ref<string | null>(null);
+const draftTitle = ref("");
+
+let renameSelectPending = false;
+let renameSelectJustSet = false;
+
+function beginRename(session: SessionMeta): void {
+  editingId.value = session.id;
+  draftTitle.value = sessionDisplayTitle(session.id, session.title);
+  renameSelectPending = true;
+}
+
+function captureRenameInput(element: Element | ComponentPublicInstance | null): void {
+  if (!(element instanceof HTMLInputElement)) return;
+  element.focus();
+  // Выделяем текст только в момент появления поля: ref-колбэк вызывается
+  // на каждый ререндер, и повторный select() съедал бы ввод по букве.
+  if (renameSelectPending) {
+    renameSelectPending = false;
+    // На следующем кадре: хвост двойного клика может попасть уже по полю
+    // и поставить каретку, сняв выделение.
+    requestAnimationFrame(() => {
+      element.select();
+      renameSelectJustSet = true;
+    });
+  }
+}
+
+/** Первый mousedown по полю - хвост двойного клика по строке: выделение
+ *  сохраняем; следующий клик уже ставит каретку как обычно. */
+function onRenameMouseDown(event: MouseEvent): void {
+  if (!renameSelectJustSet) return;
+  renameSelectJustSet = false;
+  event.preventDefault();
+}
+
+function commitRename(): void {
+  const sessionId = editingId.value;
+  editingId.value = null;
+  if (sessionId) renameSession(sessionId, draftTitle.value);
+}
+
+function cancelRename(): void {
+  editingId.value = null;
+}
+
+function isExpanded(cwd: string): boolean {
+  return expandedGroups[cwd] === true;
+}
+
+function toggleGroup(cwd: string): void {
+  expandedGroups[cwd] = !isExpanded(cwd);
+}
+
+/** Дата без деталей: сегодня - время, иначе день и месяц. */
+function formattedDate(timestampMs: number): string {
+  const date = new Date(timestampMs);
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  }
+  return date.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit", year: "2-digit" });
+}
+
+function isOpen(session: SessionMeta): boolean {
+  return tabs.some((tab) => tab.id === session.id);
+}
+
+// Клавиатурная навигация: Ctrl+Shift+E переводит фокус на панель, стрелки
+// ходят по видимым строкам (заголовки групп и сессии раскрытых групп).
+const panelElement = ref<HTMLElement | null>(null);
+
+function visibleRows(): HTMLElement[] {
+  const panel = panelElement.value;
+  if (!panel) return [];
+  return Array.from(panel.querySelectorAll<HTMLElement>(".group-header, .session-open"));
+}
+
+function focusRow(row: HTMLElement | undefined): void {
+  if (!row) return;
+  row.focus();
+  row.scrollIntoView({ block: "nearest" });
+}
+
+function focusPanel(): void {
+  const panel = panelElement.value;
+  if (!panel) return;
+  const active = document.activeElement;
+  if (
+    active instanceof HTMLElement &&
+    panel.contains(active) &&
+    active.matches(".group-header, .session-open")
+  ) {
+    return;
+  }
+  focusRow(visibleRows()[0]);
+}
+
+watch(sidebarFocusRequest, async () => {
+  await nextTick();
+  focusPanel();
+});
+
+onMounted(() => {
+  // Панель могла только что смонтироваться из скрытого состояния по хоткею.
+  if (sidebarFocusRequest.value > 0) void nextTick().then(focusPanel);
+});
+
+/** Стрелки: ход по строкам, вправо/влево - раскрыть/свернуть группу. */
+function onKeydown(event: KeyboardEvent): void {
+  if (event.ctrlKey || event.altKey || event.metaKey) return;
+  const target = event.target;
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return;
+  const rows = visibleRows();
+  if (rows.length === 0) return;
+  const currentIndex = rows.findIndex((row) => row === document.activeElement);
+  const current = currentIndex >= 0 ? rows[currentIndex] : undefined;
+  const moveTo = (index: number): void => {
+    event.preventDefault();
+    focusRow(rows[Math.min(rows.length - 1, Math.max(0, index))]);
+  };
+
+  if (event.key === "ArrowDown") {
+    moveTo(currentIndex < 0 ? 0 : currentIndex + 1);
+    return;
+  }
+  if (event.key === "ArrowUp") {
+    moveTo(currentIndex < 0 ? rows.length - 1 : currentIndex - 1);
+    return;
+  }
+  if (event.key === "Home") {
+    moveTo(0);
+    return;
+  }
+  if (event.key === "End") {
+    moveTo(rows.length - 1);
+    return;
+  }
+  if (!current) return;
+  if (event.key === "Enter" && current.classList.contains("session-open")) {
+    // Клавиатурное открытие сессии переводит фокус в поле ввода сообщения,
+    // чтобы сразу можно было писать запрос.
+    event.preventDefault();
+    current.click();
+    focusComposer();
+    return;
+  }
+  if (event.key === "ArrowRight") {
+    if (!current.classList.contains("group-header")) return;
+    event.preventDefault();
+    if (current.getAttribute("aria-expanded") !== "true") {
+      current.click();
+      return;
+    }
+    focusRow(current.closest(".group")?.querySelector<HTMLElement>(".session-open") ?? undefined);
+    return;
+  }
+  if (event.key === "ArrowLeft") {
+    if (current.classList.contains("group-header")) {
+      if (current.getAttribute("aria-expanded") === "true") {
+        event.preventDefault();
+        current.click();
+      }
+      return;
+    }
+    event.preventDefault();
+    focusRow(current.closest(".group")?.querySelector<HTMLElement>(".group-header") ?? undefined);
+  }
+}
+</script>
+
+<template>
+  <aside ref="panelElement" class="sidebar" @keydown="onKeydown">
+    <div class="sidebar-header">
+      <span class="sidebar-title">Сессии</span>
+      <button class="refresh" title="Обновить список" @click="refreshRecentSessions">
+        <Icon name="refresh" :size="14" />
+      </button>
+    </div>
+    <div class="session-list">
+      <section v-for="group in groups" :key="group.cwd" class="group">
+        <button
+          class="group-header"
+          :title="group.cwd"
+          :aria-expanded="isExpanded(group.cwd)"
+          @click="toggleGroup(group.cwd)"
+        >
+          <Icon
+            class="group-chevron row-icon"
+            name="chevron"
+            :size="12"
+            :rotate="isExpanded(group.cwd) ? 90 : 0"
+          />
+          <span class="group-folder">{{ group.folder }}</span>
+          <span class="group-count">{{ group.sessions.length }}</span>
+        </button>
+        <template v-if="isExpanded(group.cwd)">
+          <div
+            v-for="session in group.sessions"
+            :key="session.id"
+            class="session-item"
+            :class="{ open: isOpen(session) }"
+          >
+            <input
+              v-if="editingId === session.id"
+              :ref="captureRenameInput"
+              v-model="draftTitle"
+              class="session-rename-input"
+              @keydown.enter.prevent="commitRename"
+              @keydown.esc.prevent="cancelRename"
+              @mousedown="onRenameMouseDown"
+              @blur="commitRename"
+            />
+            <template v-else>
+              <button
+                class="session-open"
+                title="Открыть сессию (двойной клик - переименовать)"
+                @click="openSession(session)"
+                @dblclick="beginRename(session)"
+              >
+                <span class="session-title">{{ sessionDisplayTitle(session.id, session.title) }}</span>
+                <span class="session-meta">{{ formattedDate(session.lastUpdatedMs) }}</span>
+              </button>
+              <button
+                class="session-rename"
+                title="Переименовать сессию"
+                @click.stop="beginRename(session)"
+              >
+                <Icon name="pencil" :size="14" />
+              </button>
+              <button
+                class="session-delete"
+                title="Удалить сессию с диска"
+                @click.stop="pendingDelete = session"
+              >
+                <Icon name="trash" :size="14" />
+              </button>
+            </template>
+          </div>
+        </template>
+      </section>
+      <p v-if="groups.length === 0" class="sidebar-empty">
+        Последних сессий пока нет: создайте новую кнопкой «+».
+      </p>
+    </div>
+    <DeleteSessionDialog v-if="pendingDelete" :session="pendingDelete" @close="pendingDelete = null" />
+  </aside>
+</template>
+
+<style scoped>
+.sidebar {
+  flex-shrink: 0;
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  border-radius: 20px;
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* Тихая подпись панели: не синяя, чтобы не выглядеть кликабельной. */
+.sidebar-title {
+  font-weight: 500;
+  color: var(--text-faint);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.refresh {
+  display: inline-flex;
+  background: transparent;
+  border: none;
+  color: var(--text-faint);
+}
+
+.refresh:hover {
+  color: var(--text);
+}
+
+.session-list {
+  overflow-y: auto;
+  flex: 1;
+  padding: 6px;
+}
+
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.group + .group {
+  margin-top: 6px;
+}
+
+.group-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 6px;
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 600;
+  /* Запас по высоте строки: при line-height 1 overflow: hidden у подписи
+     обрезал нижние выносные элементы букв (p, g, y). */
+  line-height: 1.4;
+  text-align: left;
+}
+
+.group-header:hover {
+  color: var(--text);
+}
+
+/* Фокус с клавиатуры: строка выглядит выбранной, а не обведенной рамкой. */
+.group-header:focus-visible,
+.session-open:focus-visible {
+  outline: none;
+}
+
+.group-header:focus-visible {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.session-item:has(.session-open:focus-visible) {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.group-chevron {
+  color: var(--text-faint);
+}
+
+/* Строчные буквы визуально сидят ниже центра строки: поднимаем подпись
+   к центру шеврона (иконка уже опущена на пиксель классом row-icon). */
+.group-folder {
+  position: relative;
+  top: -1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Цифры по центру капсулы: line-height равен высоте, а не flex-центровка
+   (иначе цифры съезжают ниже середины кружка). */
+.group-count {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--surface-high);
+  color: var(--text-faint);
+  font-weight: 400;
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.session-item {
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+}
+
+.session-item:hover {
+  background: var(--hover);
+}
+
+.session-item.open {
+  background: var(--accent-soft);
+}
+
+.session-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 4px 7px 22px;
+  background: transparent;
+  border: none;
+  text-align: left;
+}
+
+.session-rename,
+.session-delete {
+  display: inline-flex;
+  padding: 6px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  color: var(--text-faint);
+  opacity: 0;
+}
+
+.session-item:hover .session-rename,
+.session-item:hover .session-delete {
+  opacity: 1;
+}
+
+.session-rename:hover {
+  color: var(--text);
+  background: var(--hover-strong);
+}
+
+.session-rename-input {
+  flex: 1;
+  min-width: 0;
+  margin: 3px 4px 3px 18px;
+  padding: 5px 8px;
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  outline: none;
+  font-size: 13px;
+}
+
+.session-delete {
+  margin-right: 4px;
+}
+
+.session-delete:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.session-title {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-meta {
+  color: var(--text-faint);
+  font-size: 12px;
+}
+
+.sidebar-empty {
+  color: var(--text-faint);
+  font-size: 13px;
+  padding: 10px 14px;
+  margin: 0;
+}
+</style>

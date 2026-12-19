@@ -1,0 +1,161 @@
+/** Краткая сводка сессии из хранилища Claude Code. */
+export interface SessionMeta {
+  id: string;
+  cwd: string;
+  title: string;
+  lastUpdatedMs: number;
+}
+
+interface HistoryTimestamps {
+  /** Метка времени строки транскрипта (мс UNIX-эпохи). */
+  timestampMs?: number | null;
+}
+
+/** Один элемент истории сессии, пришедший из бэкенда. */
+export type HistoryItem =
+  | ({ kind: "user"; text: string; images?: string[] } & HistoryTimestamps)
+  | ({ kind: "assistant"; text: string } & HistoryTimestamps)
+  | ({ kind: "thinking"; text: string } & HistoryTimestamps)
+  | ({ kind: "tool_use"; name: string; input: unknown; toolUseId?: string | null } & HistoryTimestamps)
+  | ({ kind: "tool_result"; text: string; isError: boolean; toolUseId?: string | null } & HistoryTimestamps);
+
+/** Запрос разрешения, ждущий решения пользователя. */
+export interface PermissionRequest {
+  requestId: string;
+  toolName: string;
+  /** Ввод инструмента как pretty-JSON для показа. */
+  input: string;
+  /** Структурированный ввод: нужен карточкам вопросов и плана. */
+  inputData?: unknown;
+}
+
+/** Задача из TaskCreate/TaskUpdate (статусная панель как в терминале). */
+export interface TaskItem {
+  id: string;
+  subject: string;
+  status: "pending" | "in_progress" | "completed";
+}
+
+/** Итоги последнего хода из result-события. */
+export interface TurnStats {
+  costUsd?: number;
+  durationMs?: number;
+}
+
+/** Отображаемое сообщение в чате. */
+export interface DisplayMessage {
+  id: string;
+  kind: "user" | "assistant" | "thinking" | "tool_use" | "tool_result" | "notification" | "command";
+  text: string;
+  /** Изображения пользовательского сообщения как data URL. */
+  images?: string[];
+  toolName?: string;
+  /** Структурированный ввод инструмента; undefined, пока стримится. */
+  input?: unknown;
+  /** Сырой частичный JSON ввода, пока инструмент стримится. */
+  inputPartial?: string;
+  isError?: boolean;
+  streaming?: boolean;
+  toolUseId?: string;
+  /** Когда сообщение появилось в чате (мс UNIX-эпохи). */
+  timestampMs?: number;
+  /** Длительность: размышления, выполнение инструмента. */
+  durationMs?: number;
+}
+
+/** Сообщение, отправленное пока Claude занят: ждет своей очереди. */
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  images?: string[];
+}
+
+/** Стримящийся блок: начало нужно для замера длительности. */
+export interface StreamingBlock {
+  id: string;
+  text: string;
+  startedAt: number;
+}
+
+/** Итог последнего завершенного хода: для точки статуса вкладки. */
+export type SessionOutcome = "done" | "error" | null;
+
+/** Состояние фонового процесса, запущенного Bash с run_in_background. */
+export type BackgroundTaskStatus = "running" | "completed" | "failed" | "stopped";
+
+/** Фоновый процесс сессии: живет, пока не завершится или его не остановят. */
+export interface BackgroundTask {
+  id: string;
+  toolUseId?: string;
+  description: string;
+  command?: string;
+  outputFile?: string;
+  status: BackgroundTaskStatus;
+  startedAt: number;
+  finishedAt?: number;
+  summary?: string;
+}
+
+/** Состояние вкладки сессии. */
+export interface SessionTab {
+  id: string;
+  cwd: string;
+  title: string;
+  /** Вкладка закреплена: ее хранит localStorage и восстанавливает при запуске. */
+  pinned: boolean;
+  /** У сессии есть транскрипт на диске: процесс стартует с --resume. */
+  hasTranscript: boolean;
+  running: boolean;
+  busy: boolean;
+  messages: DisplayMessage[];
+  /** Отправленные во время хода сообщения: CLI обработает их после текущего. */
+  queued: QueuedMessage[];
+  /** Слеш-команды, уже показанные чипом; CLI-эхо не должно дублировать их. */
+  pendingCommands: string[];
+  /** Живой ответ Claude: дельты идут в него, полное сообщение финализирует. */
+  streamingText: StreamingBlock | null;
+  /** Живые размышления модели (thinking-блок). */
+  streamingThinking: StreamingBlock | null;
+  tasks: TaskItem[];
+  /** Фоновые процессы сессии (Bash run_in_background). */
+  backgroundTasks: BackgroundTask[];
+  /** Живые id задач текущего хода (в т.ч. обычных долгих Bash): кнопка
+   *  стоп шлет по ним stop_task, чтобы ход остановился сразу. */
+  toolTaskIds: string[];
+  pendingPermission: PermissionRequest | null;
+  /** Чем закончился последний ход: точка статуса в табах. */
+  outcome: SessionOutcome;
+  model?: string;
+  /** Значение из каталога моделей, выбранное для сессии ("sonnet", "default"). */
+  modelChoice?: string;
+  permissionMode?: string;
+  statusLine?: string;
+  thinkingTokens?: number;
+  /** Размер контекста по последнему вызову модели (input плюс кэш). */
+  contextUsed?: number;
+  /** Модель последнего вызова: по ней определяется размер окна контекста. */
+  contextModel?: string;
+  /** Окно контекста из result.modelUsage, если уже приходил. */
+  contextWindow?: number;
+  /** Когда начался текущий ход (мс UNIX-эпохи); undefined, когда хода нет. */
+  turnStartedAt?: number;
+  lastTurn?: TurnStats;
+}
+
+/** Событие от процесса Claude: конверт {kind, data}. */
+export interface SessionEventPayload {
+  kind:
+    | "system"
+    | "assistant"
+    | "user"
+    | "stream_event"
+    | "result"
+    | "control_request"
+    | "control_response"
+    | "session_exited"
+    | "stderr"
+    | "other";
+  data?: unknown;
+  text?: string;
+  code?: number;
+}
