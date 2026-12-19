@@ -9,6 +9,8 @@ import AssistantMessage from "./AssistantMessage.vue";
 import ChatMinimap from "./ChatMinimap.vue";
 import CommandMessage from "./CommandMessage.vue";
 import NotificationCard from "./NotificationCard.vue";
+import ShellCommandCard from "./ShellCommandCard.vue";
+import ShellOutputCard from "./ShellOutputCard.vue";
 import StreamingMessage from "./StreamingMessage.vue";
 import ThinkingBlock from "./ThinkingBlock.vue";
 import ToolGroupCard from "./ToolGroupCard.vue";
@@ -167,6 +169,16 @@ watch(
             />
             <CommandMessage
               v-else-if="entry.message.kind === 'command'"
+              :id="`chat-msg-${entry.message.id}`"
+              :message="entry.message"
+            />
+            <ShellCommandCard
+              v-else-if="entry.message.kind === 'shell_command'"
+              :id="`chat-msg-${entry.message.id}`"
+              :message="entry.message"
+            />
+            <ShellOutputCard
+              v-else-if="entry.message.kind === 'shell'"
               :id="`chat-msg-${entry.message.id}`"
               :message="entry.message"
             />

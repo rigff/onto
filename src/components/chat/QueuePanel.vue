@@ -1,17 +1,22 @@
 <script setup lang="ts">
+import { computed } from "vue";
+
 import type { QueuedMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 
-defineProps<{ items: QueuedMessage[] }>();
+const props = defineProps<{ items: QueuedMessage[] }>();
+
+/** Скрытый контекст (shell-команды) в панели очереди не показываем. */
+const visibleItems = computed(() => props.items.filter((item) => !item.hidden));
 </script>
 
 <template>
-  <div class="queue-panel">
+  <div v-if="visibleItems.length > 0" class="queue-panel">
     <div class="queue-title">
       <Icon name="clock" :size="12" />
-      <span>В очереди · {{ items.length }}</span>
+      <span>В очереди · {{ visibleItems.length }}</span>
     </div>
-    <div v-for="item in items" :key="item.id" class="queue-item">
+    <div v-for="item in visibleItems" :key="item.id" class="queue-item">
       <span class="queue-text">{{ item.text || "(изображение)" }}</span>
       <span v-if="item.images?.length" class="queue-images">+{{ item.images.length }} фото</span>
     </div>

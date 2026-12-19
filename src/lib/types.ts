@@ -45,7 +45,16 @@ export interface TurnStats {
 /** Отображаемое сообщение в чате. */
 export interface DisplayMessage {
   id: string;
-  kind: "user" | "assistant" | "thinking" | "tool_use" | "tool_result" | "notification" | "command";
+  kind:
+    | "user"
+    | "assistant"
+    | "thinking"
+    | "tool_use"
+    | "tool_result"
+    | "notification"
+    | "command"
+    | "shell_command"
+    | "shell";
   text: string;
   /** Изображения пользовательского сообщения как data URL. */
   images?: string[];
@@ -61,6 +70,8 @@ export interface DisplayMessage {
   timestampMs?: number;
   /** Длительность: размышления, выполнение инструмента. */
   durationMs?: number;
+  /** Код возврата локальной shell-команды (ненулевой - ошибка). */
+  exitCode?: number;
 }
 
 /** Сообщение, отправленное пока Claude занят: ждет своей очереди. */
@@ -68,6 +79,8 @@ export interface QueuedMessage {
   id: string;
   text: string;
   images?: string[];
+  /** Служебный контекст (shell-команда): в панели очереди не показывается. */
+  hidden?: boolean;
 }
 
 /** Стримящийся блок: начало нужно для замера длительности. */
@@ -129,6 +142,10 @@ export interface SessionTab {
   /** Значение из каталога моделей, выбранное для сессии ("sonnet", "default"). */
   modelChoice?: string;
   permissionMode?: string;
+  /** Процесс запущен с флагом, разрешающим режим "без подтверждений". */
+  allowBypassPermissions?: boolean;
+  /** Отправленный CLI запрос смены режима: нужен для отката при ошибке. */
+  pendingPermissionMode?: { mode: string; previous?: string };
   statusLine?: string;
   thinkingTokens?: number;
   /** Размер контекста по последнему вызову модели (input плюс кэш). */

@@ -6,6 +6,7 @@ import {
   answerUserQuestion,
   deleteSession as requestDeleteSession,
   interruptSession,
+  liveSessions,
   listLocalCommands,
   listSessions,
   sendUserMessage,
@@ -18,6 +19,7 @@ import {
   type WireImage,
 } from "../api/sessions";
 import { describeError } from "../api/call";
+import { runShellCommand as requestShellCommand, type ShellCommandResult } from "../api/shell";
 import {
   DEFAULT_MODEL_VALUE,
   findModelOption,
@@ -59,6 +61,13 @@ import {
 } from "./slash-commands";
 import { applyTaskToolResult, applyTaskToolUse } from "./task-tracker";
 import { loadHomeDir } from "./home-dir";
+import { isShellCommandInput, shellCommandOf, formatShellContext, parseBashHistoryMessage, type BashHistoryEntry } from "./shell-commands";
+import {
+  activateSettingsTab,
+  deactivateSettingsTab,
+  settingsTabActive,
+  settingsTabOpen,
+} from "./settings-tab";
 
 const TABS_STORAGE_KEY = "onto.open-tabs";
 const MAX_RECENT_SESSIONS = 50;
@@ -72,6 +81,8 @@ export const newSessionDialogOpen = ref(false);
 export const activeTab = computed(
   () => tabs.find((tab) => tab.id === activeTabId.value) ?? null,
 );
+/** Вкладка, ждущая подтверждения включения режима "без подтверждений". */
+export const bypassConfirmTabId = ref<string | null>(null);
 
 let unlisten: UnlistenFn | null = null;
 
@@ -89,6 +100,7 @@ export async function initSessionManager(): Promise<void> {
   );
   await refreshRecentSessions();
   await restoreTabs();
+  await restoreLiveSessions();
   void loadLocalCommands();
   // Каталог моделей приходит с первым initialize: вкладки, открытые до него,
   // сразу получают модель по умолчанию, чтобы шапка не показывала прочерк.
@@ -178,6 +190,7 @@ export async function createSession(cwd: string): Promise<void> {
 
 /** Переключает активную вкладку; брошенный просмотр закрывается. */
 export function activateTab(id: string): void {
+  deactivateSettingsTab();
   // Зеленую/красную точку «ход завершен» снимаем, как только вкладку увидели.
   const previous = tabs.find((candidate) => candidate.id === activeTabId.value);
   if (previous?.outcome) previous.outcome = null;
@@ -187,13 +200,18 @@ export function activateTab(id: string): void {
   void closePreviewTabs(id);
 }
 
-/** Переключает на соседнюю по кругу вкладку (Alt+Стрелки). */
+/** Переключает на соседнюю по кругу вкладку (Alt+Стрелки), включая настройки. */
 export function activateAdjacentTab(step: number): void {
-  if (tabs.length < 2) return;
-  const currentIndex = tabs.findIndex((tab) => tab.id === activeTabId.value);
+  // null - вкладка настроек: она всегда последняя в полосе вкладок.
+  const slots: (string | null)[] = tabs.map((tab) => tab.id);
+  if (settingsTabOpen.value) slots.push(null);
+  if (slots.length < 2) return;
+  const currentId = settingsTabActive.value ? null : activeTabId.value;
+  const currentIndex = slots.indexOf(currentId);
   if (currentIndex < 0) return;
-  const next = tabs[(currentIndex + step + tabs.length) % tabs.length];
-  if (next) activateTab(next.id);
+  const next = slots[(currentIndex + step + slots.length) % slots.length];
+  if (next === null) activateSettingsTab();
+  else if (next !== undefined) activateTab(next);
 }
 
 /** Ручное переименование сессии: сайдбар, вкладка и шапка обновляются разом. */
@@ -296,6 +314,10 @@ export async function sendMessage(tabId: string, text: string, images: string[] 
     await clearToNewSession(tab);
     return;
   }
+  if (images.length === 0 && isShellCommandInput(text)) {
+    await runShellCommandInTab(tab, shellCommandOf(text));
+    return;
+  }
   const uuid = crypto.randomUUID();
   const messageImages = images.length > 0 ? images : undefined;
   const isCommand = images.length === 0 && isSlashCommandInput(text);
@@ -338,6 +360,80 @@ export async function sendMessage(tabId: string, text: string, images: string[] 
       isError: true,
       timestampMs: Date.now(),
     });
+  }
+}
+
+/**
+ * Shell-команда из строки ввода с "!": выполняется локально в каталоге
+ * сессии, команда и вывод показываются в ленте, а затем уходят в контекст
+ * сессии - Claude видит их и отвечает, как в shell-режиме терминала.
+ */
+async function runShellCommandInTab(tab: SessionTab, command: string): Promise<void> {
+  tab.messages.push({
+    id: `shell-cmd-${crypto.randomUUID()}`,
+    kind: "shell_command",
+    text: command,
+    timestampMs: Date.now(),
+  });
+  tab.messages.push({
+    id: `shell-out-${crypto.randomUUID()}`,
+    kind: "shell",
+    text: "",
+    streaming: true,
+    timestampMs: Date.now(),
+  });
+  const output = tab.messages[tab.messages.length - 1];
+  if (!output) return;
+  let result: ShellCommandResult;
+  try {
+    result = await requestShellCommand(tab.cwd, command);
+  } catch (error) {
+    output.text = describeError(error);
+    output.isError = true;
+    output.streaming = false;
+    return;
+  }
+  output.text = formatShellOutput(result);
+  output.exitCode = result.exitCode ?? undefined;
+  output.isError = result.exitCode !== 0;
+  output.streaming = false;
+  await sendShellContextToClaude(tab, command, result);
+}
+
+/** stdout и stderr подряд; пустые потоки не добавляют лишних строк. */
+function formatShellOutput(result: ShellCommandResult): string {
+  return [result.stdout.trimEnd(), result.stderr.trimEnd()]
+    .filter((part) => part.length > 0)
+    .join("\n");
+}
+
+/**
+ * Отправляет команду и вывод в процесс Claude. Пользовательского пузыря
+ * нет: команда и вывод уже показаны в ленте. Если ход уже идет, запись
+ * скрыто встает в очередь, чтобы статус не гас между ходами.
+ */
+async function sendShellContextToClaude(
+  tab: SessionTab,
+  command: string,
+  result: ShellCommandResult,
+): Promise<void> {
+  const uuid = crypto.randomUUID();
+  const wasBusy = tab.busy;
+  tab.outcome = null;
+  tab.busy = true;
+  tab.turnStartedAt = Date.now();
+  if (wasBusy) tab.queued.push({ id: uuid, text: "", hidden: true });
+  try {
+    await ensureProcess(tab);
+    await sendUserMessage(tab.id, uuid, formatShellContext(command, result), []);
+    tab.hasTranscript = true;
+    applyDerivedTitle(tab, command);
+    pinTab(tab);
+  } catch (error) {
+    tab.busy = false;
+    tab.turnStartedAt = undefined;
+    tab.queued = tab.queued.filter((message) => message.id !== uuid);
+    pushError(tab, describeError(error));
   }
 }
 
@@ -436,6 +532,7 @@ export async function warmUpSession(tabId: string): Promise<void> {
     cwd: tab.cwd,
     resume: tab.hasTranscript,
     model: startModelFlag(tab),
+    allowBypassPermissions: tab.allowBypassPermissions === true,
   });
 }
 
@@ -470,13 +567,78 @@ export async function changeModel(tabId: string, value: string): Promise<void> {
 export async function setPermissionMode(tabId: string, mode: string): Promise<void> {
   const tab = tabs.find((candidate) => candidate.id === tabId);
   if (!tab) return;
+  if (mode === "bypassPermissions" && !tab.allowBypassPermissions) {
+    // CLI отклонит переключение, если процесс не запущен с флагом
+    // --allow-dangerously-skip-permissions: сначала спрашиваем пользователя.
+    if (tab.busy && tab.running) {
+      pushError(
+        tab,
+        "Режим без подтверждений нельзя включить во время ответа: дождитесь завершения хода",
+      );
+      return;
+    }
+    bypassConfirmTabId.value = tab.id;
+    return;
+  }
   const previous = tab.permissionMode;
   try {
     await ensureProcess(tab);
+    tab.pendingPermissionMode = { mode, previous };
     tab.permissionMode = mode;
     await requestPermissionMode(tabId, mode);
   } catch (error) {
     tab.permissionMode = previous;
+    tab.pendingPermissionMode = undefined;
+    pushError(tab, describeError(error));
+  }
+}
+
+export function cancelBypassConfirm(): void {
+  bypassConfirmTabId.value = null;
+}
+
+/**
+ * Пользователь подтвердил режим "без подтверждений": флаг CLI задается
+ * только при старте процесса, поэтому сессию перезапускаем с resume и
+ * сразу просим CLI включить режим. Диалог сессии сохраняется в транскрипте.
+ */
+export async function confirmBypassMode(): Promise<void> {
+  const tabId = bypassConfirmTabId.value;
+  bypassConfirmTabId.value = null;
+  if (!tabId) return;
+  const tab = tabs.find((candidate) => candidate.id === tabId);
+  if (!tab) return;
+  if (tab.busy && tab.running) {
+    pushError(
+      tab,
+      "Режим без подтверждений нельзя включить во время ответа: дождитесь завершения хода",
+    );
+    return;
+  }
+  if (tab.running) {
+    try {
+      await stopSession(tab.id);
+    } catch {
+      // Процесса уже нет: новый запуск все равно поднимет сессию.
+    }
+    tab.running = false;
+  }
+  tab.allowBypassPermissions = true;
+  try {
+    await ensureProcess(tab);
+  } catch (error) {
+    tab.allowBypassPermissions = false;
+    pushError(tab, describeError(error));
+    return;
+  }
+  const previous = tab.permissionMode;
+  tab.pendingPermissionMode = { mode: "bypassPermissions", previous };
+  tab.permissionMode = "bypassPermissions";
+  try {
+    await requestPermissionMode(tab.id, "bypassPermissions");
+  } catch (error) {
+    tab.permissionMode = previous;
+    tab.pendingPermissionMode = undefined;
     pushError(tab, describeError(error));
   }
 }
@@ -523,6 +685,7 @@ function createTab(init: {
   });
   tabs.push(tab);
   activeTabId.value = tab.id;
+  deactivateSettingsTab();
   return tab;
 }
 
@@ -543,6 +706,7 @@ async function ensureProcess(tab: SessionTab): Promise<void> {
       cwd: tab.cwd,
       resume: tab.hasTranscript,
       model,
+      allowBypassPermissions: tab.allowBypassPermissions === true,
     });
     // --resume поднимает CLI с его собственной запомненной моделью и может
     // проигнорировать --model: явно ставим модель сессии, пока первое
@@ -580,7 +744,7 @@ function pushError(tab: SessionTab, text: string): void {
 async function loadHistory(tab: SessionTab): Promise<void> {
   try {
     const history = await sessionHistory(tab.id);
-    tab.messages = history.items.map(toDisplayMessage);
+    tab.messages = history.items.flatMap(toDisplayMessages);
     applyHistoryTimings(tab.messages);
     // Контекст последнего вызова модели с диска: виден сразу при открытии.
     if (history.contextUsed) {
@@ -664,6 +828,45 @@ function toWireImage(dataUrl: string): WireImage {
   return match
     ? { mediaType: match[1] ?? "image/png", data: match[2] ?? "" }
     : { mediaType: "image/png", data: dataUrl };
+}
+
+/** История: обычная запись - одно сообщение, bash-режим - чип и вывод. */
+function toDisplayMessages(item: HistoryItem, index: number): DisplayMessage[] {
+  if (item.kind === "user") {
+    const bash = parseBashHistoryMessage(item.text);
+    if (bash) return bashEntryToMessages(bash, item.timestampMs ?? undefined, index);
+  }
+  return [toDisplayMessage(item, index)];
+}
+
+function bashEntryToMessages(
+  entry: BashHistoryEntry,
+  timestampMs: number | undefined,
+  index: number,
+): DisplayMessage[] {
+  const messages: DisplayMessage[] = [];
+  if (entry.command !== undefined) {
+    messages.push({
+      id: `history-${index}-bash-command`,
+      kind: "shell_command",
+      text: entry.command,
+      timestampMs,
+    });
+  }
+  if (entry.hasOutput) {
+    const text = [entry.stdout.trimEnd(), entry.stderr.trimEnd()]
+      .filter((part) => part.length > 0)
+      .join("\n");
+    messages.push({
+      id: `history-${index}-bash-output`,
+      kind: "shell",
+      text,
+      exitCode: entry.exitCode,
+      isError: entry.exitCode !== undefined && entry.exitCode !== 0,
+      timestampMs,
+    });
+  }
+  return messages;
 }
 
 function toDisplayMessage(item: HistoryItem, index: number): DisplayMessage {
@@ -775,4 +978,29 @@ async function restoreTabs(): Promise<void> {
     await loadHistory(tab);
   }
   activeTabId.value = tabs[0]?.id ?? null;
+}
+
+/**
+ * После перезагрузки окна (например, возврат кнопкой "назад") процессы
+ * Claude в бэкенде живы: возвращаем вкладкам признак запущенного процесса
+ * и статус идущего хода, иначе вкладка выглядит серой, хотя ответ идет.
+ */
+async function restoreLiveSessions(): Promise<void> {
+  let live: Awaited<ReturnType<typeof liveSessions>>;
+  try {
+    live = await liveSessions();
+  } catch {
+    return;
+  }
+  for (const info of live) {
+    const tab = tabs.find((candidate) => candidate.id === info.sessionId);
+    if (!tab) continue;
+    tab.running = true;
+    tab.allowBypassPermissions = info.allowBypassPermissions;
+    if (info.busySinceMs !== null) {
+      tab.busy = true;
+      tab.turnStartedAt = info.busySinceMs;
+      tab.outcome = null;
+    }
+  }
 }

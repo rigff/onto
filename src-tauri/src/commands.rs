@@ -4,7 +4,7 @@ use tauri::{AppHandle, State};
 
 use crate::claude::{session_process::SessionProcessManager, session_store};
 use crate::local_commands::{self, LocalCommand};
-use crate::models::{ImageAttachment, SessionHistory, SessionMeta, SessionStartRequest};
+use crate::models::{ImageAttachment, LiveSessionInfo, SessionHistory, SessionMeta, SessionStartRequest};
 use crate::path_search;
 use crate::task_output;
 
@@ -76,12 +76,20 @@ pub fn start_session(
         &request.cwd,
         request.resume,
         request.model.as_deref(),
+        request.allow_bypass_permissions,
     )
 }
 
 #[tauri::command]
 pub fn stop_session(state: State<'_, SessionProcessManager>, session_id: String) -> Result<(), String> {
     state.stop(&session_id)
+}
+
+/// Живые процессы сессий: после перезагрузки окна фронтенд возвращает
+/// вкладкам статус "идет ответ" и снова слушает их события.
+#[tauri::command]
+pub fn live_sessions(state: State<'_, SessionProcessManager>) -> Vec<LiveSessionInfo> {
+    state.live_sessions()
 }
 
 #[tauri::command]

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from "vue";
 
+import { openInExplorer } from "../../lib/api/files";
 import { reloadSession } from "../../lib/modules/session-manager";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
@@ -19,6 +20,13 @@ const props = defineProps<{ tab: SessionTab }>();
 
 const reloading = ref(false);
 
+/** Открывает рабочий каталог сессии в системном проводнике. */
+function openFolder(): void {
+  void openInExplorer(props.tab.cwd).catch((error: unknown) => {
+    console.error("[onto] Не удалось открыть папку:", error);
+  });
+}
+
 /** Перечитывает историю с диска: подхватывает параллельные изменения из терминала. */
 async function reload(): Promise<void> {
   if (reloading.value) return;
@@ -36,7 +44,12 @@ async function reload(): Promise<void> {
     <header class="session-header">
       <div class="session-info">
         <SessionTitle :tab="tab" />
-        <span class="session-cwd" :title="tab.cwd">{{ tab.cwd }}</span>
+        <div class="cwd-row">
+          <span class="session-cwd" :title="tab.cwd">{{ tab.cwd }}</span>
+          <button class="open-cwd" title="Открыть папку в проводнике" @click="openFolder">
+            <Icon name="folderOpen" :size="12" />
+          </button>
+        </div>
       </div>
       <div class="session-actions">
         <ModelSwitcher :tab="tab" />
@@ -98,12 +111,42 @@ async function reload(): Promise<void> {
   min-width: 0;
 }
 
+.cwd-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
 .session-cwd {
   font-size: 12px;
   color: var(--text-faint);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Иконка проводника у пути: видна только при наведении на строку пути. */
+.open-cwd {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 3px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-faint);
+  opacity: 0;
+}
+
+.cwd-row:hover .open-cwd,
+.open-cwd:focus-visible {
+  opacity: 1;
+}
+
+.open-cwd:hover {
+  color: var(--text);
+  background: var(--hover-strong);
 }
 
 .session-actions {

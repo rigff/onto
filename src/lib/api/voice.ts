@@ -1,23 +1,41 @@
 import { call } from "./call";
 
-/** Готовность моделей распознавания речи на диске. */
-export interface ModelStatus {
+/** Готовность голосовых моделей на диске. */
+export interface VoiceModelStatus {
   modelsDir: string;
-  modelReady: boolean;
   vadReady: boolean;
+  /** Коды скачанных моделей (файлы <код>.tzf). */
+  installed: string[];
 }
 
-/** Есть ли файлы моделей tinyasr локально. */
-export function modelStatus(): Promise<ModelStatus> {
-  return call<ModelStatus>("model_status");
+/** Модель tinyasr из каталога Hugging Face. */
+export interface VoiceModelEntry {
+  code: string;
+  /** Размер архива для скачивания в байтах. */
+  sizeBytes: number;
 }
 
-/** Скачивает отсутствующие модели с Hugging Face. */
-export function downloadModels(): Promise<ModelStatus> {
-  return call<ModelStatus>("download_models");
+/** Какие голосовые модели и Silero VAD уже лежат на диске. */
+export function voiceModelStatus(): Promise<VoiceModelStatus> {
+  return call<VoiceModelStatus>("voice_model_status");
 }
 
-/** Байты файла модели; Tauri отдает результат как ArrayBuffer. */
+/** Каталог tinyasr; refresh - перечитать список с Hugging Face. */
+export function voiceModelsCatalog(refresh = false): Promise<VoiceModelEntry[]> {
+  return call<VoiceModelEntry[]>("voice_models_catalog", { refresh });
+}
+
+/** Скачивает модель и Silero VAD, если их еще нет; возвращает новое состояние. */
+export function downloadVoiceModel(code: string): Promise<VoiceModelStatus> {
+  return call<VoiceModelStatus>("download_voice_model", { code });
+}
+
+/** Удаляет скачанный файл модели; возвращает новое состояние. */
+export function deleteVoiceModel(code: string): Promise<VoiceModelStatus> {
+  return call<VoiceModelStatus>("delete_voice_model", { code });
+}
+
+/** Байты файла модели или VAD; Tauri отдает результат как ArrayBuffer. */
 export function loadModelBytes(name: string): Promise<ArrayBuffer> {
   return call<ArrayBuffer>("load_model_bytes", { name });
 }

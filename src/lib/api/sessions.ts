@@ -30,6 +30,8 @@ export function startSession(request: {
   resume: boolean;
   /** Значение --model (из каталога моделей); не передается для default. */
   model?: string;
+  /** Разрешить режим "без подтверждений" (только после согласия пользователя). */
+  allowBypassPermissions?: boolean;
 }): Promise<void> {
   return call<void>("start_session", { request });
 }
@@ -37,6 +39,20 @@ export function startSession(request: {
 /** Останавливает процесс сессии вместе с его дочерними процессами. */
 export function stopSession(sessionId: string): Promise<void> {
   return call<void>("stop_session", { sessionId });
+}
+
+/** Живой процесс сессии: переживает перезагрузку окна приложения. */
+export interface LiveSessionInfo {
+  sessionId: string;
+  /** Когда отправлен первый незавершенный ход (мс UNIX); null - хода нет. */
+  busySinceMs: number | null;
+  /** Процесс запущен с --allow-dangerously-skip-permissions. */
+  allowBypassPermissions: boolean;
+}
+
+/** Живые процессы сессий: восстановление статуса вкладок после перезагрузки. */
+export function liveSessions(): Promise<LiveSessionInfo[]> {
+  return call<LiveSessionInfo[]>("live_sessions");
 }
 
 /** Изображение для отправки: base64 без префикса data URL. */

@@ -54,6 +54,8 @@ const fileVisible = computed(
     fileSuggestions.value.length > 0,
 );
 const hasSuggestions = computed(() => slashVisible.value || fileVisible.value);
+/** Ввод начинается с "!": это shell-команда, а не сообщение модели. */
+const shellMode = computed(() => text.value.trim().startsWith("!"));
 const mentionQuery = computed(() => {
   const match = /(?:^|\s)@([^\s@]*)$/.exec(text.value);
   return match ? (match[1] ?? "") : null;
@@ -111,8 +113,13 @@ watch(
 
 async function send(): Promise<void> {
   const message = text.value.trim();
+  // Одинокий "!" - только вход в shell-режим, команды еще нет.
+  if (message === "!") return;
   const images = attachments.value.map((item) => item.dataUrl);
   if (!message && images.length === 0) return;
+  // Отправка завершает диктовку: иначе распознавание продолжит дописывать
+  // старый транскрипт в уже очищенное поле.
+  if (recording.value) await stopVoice();
   text.value = "";
   clearAttachments();
   await sendMessage(props.tab.id, message, images);
@@ -347,6 +354,10 @@ async function restoreCaretAfterRecording(): Promise<void> {
         </button>
       </div>
     </div>
+    <div v-if="shellMode" class="shell-hint">
+      <Icon class="row-icon" name="terminal" :size="13" />
+      <span>Shell-команда: выполнится локально в каталоге сессии, вывод увидит Claude</span>
+    </div>
     <div class="composer-row">
       <button class="attach" title="Прикрепить изображение" @click="addFromDialog">
         <Icon name="image" :size="18" />
@@ -366,7 +377,7 @@ async function restoreCaretAfterRecording(): Promise<void> {
           <Icon v-else-if="!preparing" key="mic" name="mic" :size="18" />
         </Transition>
       </button>
-      <div class="input-wrap">
+      <div class="input-wrap" :class="{ 'shell-mode': shellMode }">
         <textarea
           ref="input"
           v-model="text"
@@ -422,6 +433,20 @@ async function restoreCaretAfterRecording(): Promise<void> {
 
 .composer-error {
   color: var(--danger);
+  font-size: 12px;
+}
+
+/* Shell-режим ("!"): строка ввода как в консоли, с явной подсказкой. */
+.shell-hint {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  padding: 3px 9px;
+  border: 1px solid var(--warning);
+  border-radius: 8px;
+  background: var(--warning-soft);
+  color: var(--warning);
   font-size: 12px;
 }
 
@@ -640,6 +665,14 @@ async function restoreCaretAfterRecording(): Promise<void> {
 
 .input:focus {
   border-color: var(--accent);
+}
+
+.input-wrap.shell-mode .input,
+.input-wrap.shell-mode .input:focus {
+  border-color: var(--warning);
+  background: var(--warning-soft);
+  font-family: var(--mono);
+  font-size: 13px;
 }
 
 .send,

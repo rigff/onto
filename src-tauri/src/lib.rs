@@ -1,10 +1,14 @@
 mod claude;
 mod commands;
+mod external_url;
+mod file_manager;
 mod local_commands;
 mod model_download;
 mod models;
 mod path_search;
+mod shell_command;
 mod task_output;
+mod voice_models;
 
 use claude::session_process::SessionProcessManager;
 use tauri::Manager;
@@ -38,9 +42,15 @@ pub fn run() {
             commands::list_local_commands,
             commands::search_paths,
             commands::home_dir,
-            model_download::model_status,
-            model_download::download_models,
+            commands::live_sessions,
+            external_url::open_external_url,
+            file_manager::open_in_explorer,
+            shell_command::run_shell_command,
+            model_download::voice_model_status,
+            model_download::download_voice_model,
+            model_download::delete_voice_model,
             model_download::load_model_bytes,
+            voice_models::voice_models_catalog,
         ])
         .build(tauri::generate_context!())
         .expect("Не удалось собрать приложение Onto")

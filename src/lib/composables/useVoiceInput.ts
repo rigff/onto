@@ -75,6 +75,8 @@ export function useVoiceInput() {
   async function start(onDone: (text: string) => void): Promise<void> {
     if (recording.value || preparing.value) return;
     errorMessage.value = null;
+    // Прошлый транскрипт не должен мелькать или вернуться в поле ввода.
+    transcript.value = "";
     preparing.value = true;
     try {
       await ensureAsrReady();
@@ -104,7 +106,6 @@ export function useVoiceInput() {
 
       const recognition = await startRecognition();
       recognizer = recognition.session;
-      transcript.value = "";
       stopCallback = onDone;
       // Живой транскрипт - склейка финального текста и частичного хвоста.
       transcriptWatcher = watch(

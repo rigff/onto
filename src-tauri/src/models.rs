@@ -95,6 +95,22 @@ pub struct SessionStartRequest {
     /// Значение флага --model (из каталога моделей); None - модель CLI по умолчанию.
     #[serde(default)]
     pub model: Option<String>,
+    /// Разрешить режим bypassPermissions в этой сессии: флаг CLI ставится
+    /// только после явного подтверждения пользователя.
+    #[serde(default)]
+    pub allow_bypass_permissions: bool,
+}
+
+/// Живой процесс сессии: по нему фронтенд после перезагрузки окна
+/// восстанавливает статус вкладки и снова подхватывает события.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSessionInfo {
+    pub session_id: String,
+    /// Когда отправлен первый незавершенный ход (мс UNIX-эпохи); null - хода нет.
+    pub busy_since_ms: Option<i64>,
+    /// Процесс запущен с --allow-dangerously-skip-permissions.
+    pub allow_bypass_permissions: bool,
 }
 
 /// Событие сессии, уходящее во frontend через emit.

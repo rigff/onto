@@ -4,20 +4,32 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::process::Child;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::permissions::PendingPermissions;
 use super::{process, protocol, stream_reader};
-use crate::models::{ImageAttachment, SessionEvent};
+use crate::models::{ImageAttachment, LiveSessionInfo, SessionEvent};
 
 /// Живой процесс сессии: для управления хватает stdin и pid.
 struct RunningSession {
     stdin: std::process::ChildStdin,
     pid: u32,
+    /// Сколько ходов отправлено, но еще не завершено результатом: по нему
+    /// фронтенд после перезагрузки окна понимает, что ответ еще идет.
+    pending_turns: usize,
+    /// Когда отправлен первый незавершенный ход (мс UNIX-эпохи); None - хода нет.
+    busy_since_ms: Option<i64>,
+    /// Процесс запущен с --allow-dangerously-skip-permissions.
+    allow_bypass_permissions: bool,
+    /// Остановка запрошена приложением (перезапуск/закрытие вкладки):
+    /// watcher выхода не шлет session_exited, чтобы не сбить новый процесс.
+    stop_requested: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -35,6 +47,7 @@ impl SessionProcessManager {
         cwd: &str,
         resume: bool,
         model: Option<&str>,
+        allow_bypass_permissions: bool,
     ) -> Result<(), String> {
         if self.sessions.lock().unwrap().contains_key(session_id) {
             // Процесс уже запущен (например, окно перезагрузилось): повторяем
@@ -61,6 +74,11 @@ impl SessionProcessManager {
             if resume { "--resume".into() } else { "--session-id".into() },
             session_id.into(),
         ];
+        // Режим "без подтверждений" пользователь включил осознанно для этой
+        // сессии: флаг делает bypassPermissions доступным для set_permission_mode.
+        if allow_bypass_permissions {
+            args.push("--allow-dangerously-skip-permissions".into());
+        }
         // Модель, выбранная до старта сессии: CLI поднимется сразу с ней.
         if let Some(model) = model {
             args.push("--model".into());
@@ -75,7 +93,18 @@ impl SessionProcessManager {
         let stdout = child.stdout.take().ok_or("Не удалось получить stdout процесса")?;
         let stderr = child.stderr.take().ok_or("Не удалось получить stderr процесса")?;
 
-        self.sessions.lock().unwrap().insert(session_id.to_string(), RunningSession { stdin, pid });
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        self.sessions.lock().unwrap().insert(
+            session_id.to_string(),
+            RunningSession {
+                stdin,
+                pid,
+                pending_turns: 0,
+                busy_since_ms: None,
+                allow_bypass_permissions,
+                stop_requested: stop_requested.clone(),
+            },
+        );
 
         // Стартовый handshake: ответ принесет каталог команд с описаниями.
         let initialize = protocol::initialize(&format!("initialize-{session_id}"));
@@ -83,7 +112,7 @@ impl SessionProcessManager {
 
         stream_reader::spawn_stdout_reader(app.clone(), session_id.to_string(), stdout);
         stream_reader::spawn_stderr_reader(app.clone(), session_id.to_string(), stderr);
-        spawn_exit_watcher(app.clone(), session_id.to_string(), child);
+        spawn_exit_watcher(app.clone(), session_id.to_string(), child, stop_requested);
         Ok(())
     }
 
@@ -94,7 +123,48 @@ impl SessionProcessManager {
         text: &str,
         images: &[ImageAttachment],
     ) -> Result<(), String> {
-        self.write_frame(session_id, &protocol::user_message(uuid, text, images))
+        self.write_frame(session_id, &protocol::user_message(uuid, text, images))?;
+        self.mark_turn_sent(session_id);
+        Ok(())
+    }
+
+    /// Отмечает отправленный ход: результат придет отдельным событием.
+    fn mark_turn_sent(&self, session_id: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.get_mut(session_id) {
+            if session.pending_turns == 0 {
+                session.busy_since_ms = Some(now_millis());
+            }
+            session.pending_turns += 1;
+        }
+    }
+
+    /// Результат хода пришел из потока: ход завершен (очередной, если их несколько).
+    pub fn mark_turn_finished(&self, session_id: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.pending_turns = session.pending_turns.saturating_sub(1);
+            if session.pending_turns == 0 {
+                session.busy_since_ms = None;
+            }
+        }
+    }
+
+    /// Живые процессы с их ходами: переживают перезагрузку окна приложения.
+    pub fn live_sessions(&self) -> Vec<LiveSessionInfo> {
+        let mut live: Vec<LiveSessionInfo> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(session_id, session)| LiveSessionInfo {
+                session_id: session_id.clone(),
+                busy_since_ms: session.busy_since_ms,
+                allow_bypass_permissions: session.allow_bypass_permissions,
+            })
+            .collect();
+        live.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+        live
     }
 
     /// Allow передает исходный ввод инструмента; Deny не прерывает ход.
@@ -120,9 +190,16 @@ impl SessionProcessManager {
 
     /// Останавливает сессию вместе с деревом процессов (claude держит bash).
     pub fn stop(&self, session_id: &str) -> Result<(), String> {
-        let session = self.sessions.lock().unwrap().remove(session_id);
-        let Some(session) = session else {
-            return Err("Сессия не запущена".to_string());
+        let session = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(session) = sessions.remove(session_id) else {
+                return Err("Сессия не запущена".to_string());
+            };
+            // Пометка до kill: watcher выхода не должен прислать session_exited,
+            // иначе перезапуск сессии (режим без подтверждений) получит событие
+            // выхода уже после старта нового процесса и сбросит его состояние.
+            session.stop_requested.store(true, Ordering::Release);
+            session
         };
         process::kill_process_tree(session.pid);
         Ok(())
@@ -167,18 +244,27 @@ impl SessionProcessManager {
     }
 }
 
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Ждет завершения процесса и убирает сессию из реестра; фронтенд узнает
-/// об этом из события session_exited.
-fn spawn_exit_watcher(app: AppHandle, session_id: String, mut child: Child) {
+/// об этом из события session_exited (кроме намеренной остановки приложением).
+fn spawn_exit_watcher(app: AppHandle, session_id: String, mut child: Child, stop_requested: Arc<AtomicBool>) {
     thread::spawn(move || {
         let code = child.wait().ok().and_then(|status| status.code());
-        let _ = app.emit(
-            "session-event",
-            SessionEvent {
-                session_id: session_id.clone(),
-                payload: serde_json::json!({ "kind": "session_exited", "code": code }),
-            },
-        );
+        if !stop_requested.load(Ordering::Acquire) {
+            let _ = app.emit(
+                "session-event",
+                SessionEvent {
+                    session_id: session_id.clone(),
+                    payload: serde_json::json!({ "kind": "session_exited", "code": code }),
+                },
+            );
+        }
         let manager = app.state::<SessionProcessManager>();
         manager.sessions.lock().unwrap().remove(&session_id);
         manager.permissions.forget(&session_id);

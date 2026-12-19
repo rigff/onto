@@ -18,13 +18,14 @@ function applyTheme(): void {
 // Тема применяется при первой загрузке модуля (TabsBar импортирован всегда).
 applyTheme();
 
-/** Светлая и тёмная темы интерфейса: переключение и запоминание выбора. */
+/** Светлая и темная темы интерфейса: выбор и запоминание. */
 export function useTheme() {
-  function toggle(): void {
-    theme.value = theme.value === "light" ? "dark" : "light";
-    localStorage.setItem(THEME_STORAGE_KEY, theme.value);
+  function setTheme(next: ThemeName): void {
+    if (theme.value === next) return;
+    theme.value = next;
+    localStorage.setItem(THEME_STORAGE_KEY, next);
     applyTheme();
   }
 
-  return { theme, toggle };
+  return { theme, setTheme };
 }

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { useSidebarVisibility } from "../../lib/composables/useSidebarVisibility";
-import { useTheme } from "../../lib/composables/useTheme";
 import {
   activateTab,
   activeTabId,
@@ -8,10 +7,15 @@ import {
   newSessionDialogOpen,
   tabs,
 } from "../../lib/modules/session-manager";
+import {
+  openSettingsTab,
+  settingsTabActive,
+  settingsTabOpen,
+} from "../../lib/modules/settings-tab";
 import Icon from "../ui/Icon.vue";
+import SettingsTabItem from "./SettingsTabItem.vue";
 import TabItem from "./TabItem.vue";
 
-const { theme, toggle } = useTheme();
 const { sidebarVisible, toggle: toggleSidebar } = useSidebarVisibility();
 </script>
 
@@ -29,10 +33,11 @@ const { sidebarVisible, toggle: toggleSidebar } = useSidebarVisibility();
         v-for="tab in tabs"
         :key="tab.id"
         :tab="tab"
-        :active="tab.id === activeTabId"
+        :active="tab.id === activeTabId && !settingsTabActive"
         @activate="activateTab(tab.id)"
         @close="closeTab(tab.id)"
       />
+      <SettingsTabItem v-if="settingsTabOpen" />
     </div>
     <button
       class="new-tab"
@@ -42,11 +47,12 @@ const { sidebarVisible, toggle: toggleSidebar } = useSidebarVisibility();
       <Icon name="plus" :size="16" />
     </button>
     <button
-      class="theme-toggle"
-      :title="theme === 'dark' ? 'Светлая тема' : 'Тёмная тема'"
-      @click="toggle"
+      class="settings-toggle"
+      :class="{ active: settingsTabActive }"
+      title="Настройки (Ctrl+,)"
+      @click="openSettingsTab"
     >
-      <Icon :name="theme === 'dark' ? 'sun' : 'moon'" :size="15" />
+      <Icon name="settings" :size="15" />
     </button>
   </header>
 </template>
@@ -103,7 +109,7 @@ const { sidebarVisible, toggle: toggleSidebar } = useSidebarVisibility();
   color: var(--text);
 }
 
-.theme-toggle {
+.settings-toggle {
   display: inline-flex;
   align-items: center;
   margin-left: auto;
@@ -114,7 +120,8 @@ const { sidebarVisible, toggle: toggleSidebar } = useSidebarVisibility();
   padding: 6px 10px;
 }
 
-.theme-toggle:hover {
+.settings-toggle:hover,
+.settings-toggle.active {
   background: var(--hover-strong);
   color: var(--text);
 }

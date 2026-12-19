@@ -27,8 +27,14 @@ pub fn spawn_stdout_reader(app: AppHandle, session_id: String, stdout: ChildStdo
                 json!({ "type": "raw", "text": line })
             });
             handle_control_requests(&app, &session_id, &parsed);
-            let envelope = envelope(parsed);
-            let _ = app.emit("session-event", SessionEvent { session_id: session_id.clone(), payload: envelope });
+            let kind = envelope_kind(&parsed);
+            // Результат закрывает один отправленный ход: состояние нужно
+            // бэкенду, чтобы восстановить статус после перезагрузки окна.
+            if kind == "result" {
+                app.state::<SessionProcessManager>().mark_turn_finished(&session_id);
+            }
+            let payload = json!({ "kind": kind, "data": parsed });
+            let _ = app.emit("session-event", SessionEvent { session_id: session_id.clone(), payload });
         }
     })
 }
@@ -71,8 +77,8 @@ fn handle_control_requests(app: &AppHandle, session_id: &str, line: &Value) {
     }
 }
 
-fn envelope(data: Value) -> Value {
-    let kind = match data.get("type").and_then(Value::as_str) {
+fn envelope_kind(data: &Value) -> &'static str {
+    match data.get("type").and_then(Value::as_str) {
         Some("system") => "system",
         Some("assistant") => "assistant",
         Some("user") => "user",
@@ -81,6 +87,5 @@ fn envelope(data: Value) -> Value {
         Some("control_request") => "control_request",
         Some("control_response") => "control_response",
         _ => "other",
-    };
-    json!({ "kind": kind, "data": data })
+    }
 }

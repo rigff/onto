@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted } from "vue";
 
+import BypassConfirmDialog from "./components/chat/BypassConfirmDialog.vue";
 import SessionView from "./components/chat/SessionView.vue";
 import NewSessionPopover from "./components/shell/NewSessionPopover.vue";
 import SessionSidebar from "./components/shell/SessionSidebar.vue";
 import TabsBar from "./components/shell/TabsBar.vue";
+import SettingsView from "./components/settings/SettingsView.vue";
 import { useSidebarVisibility } from "./lib/composables/useSidebarVisibility";
 import { useSidebarWidth } from "./lib/composables/useSidebarWidth";
 import { useUiScale } from "./lib/composables/useUiScale";
 import { prewarmAsr } from "./lib/modules/asr";
 import { installBrowserShortcutGuard } from "./lib/modules/browser-shortcuts";
+import { installExternalLinkGuard } from "./lib/modules/external-links";
+import { openSettingsTab, settingsTabActive, settingsTabOpen } from "./lib/modules/settings-tab";
 import { focusComposer } from "./lib/modules/ui-focus";
 import {
   activateAdjacentTab,
@@ -30,6 +34,7 @@ const {
 } = useSidebarVisibility();
 const { scale, indicatorVisible, init: initUiScale } = useUiScale();
 let disposeBrowserGuard: (() => void) | null = null;
+let disposeLinkGuard: (() => void) | null = null;
 
 /** Поле ввода: там Alt+Стрелки не переключают вкладки, а редактируют текст. */
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -51,10 +56,16 @@ function isNavigationTarget(target: EventTarget | null): boolean {
 /**
  * Глобальные сочетания как в VS Code: Ctrl+B - панель сессий, Ctrl+Shift+E -
  * фокус на нее (Explorer), Ctrl+I - фокус на поле ввода, Ctrl+Shift+M -
- * режим разрешений, Alt+Стрелки - соседние вкладки, Escape - стоп хода из
- * самой сессии (в сайдбаре и вкладках Esc ход не прерывает).
+ * режим разрешений, Ctrl+, - настройки, Alt+Стрелки - соседние вкладки,
+ * Escape - стоп хода из самой сессии (в сайдбаре и вкладках Esc ход не
+ * прерывает).
  */
 function onGlobalKeydown(event: KeyboardEvent): void {
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.code === "Comma") {
+    event.preventDefault();
+    openSettingsTab();
+    return;
+  }
   if (event.ctrlKey && !event.altKey && !event.shiftKey && event.code === "KeyB") {
     event.preventDefault();
     toggleSidebar();
@@ -66,15 +77,16 @@ function onGlobalKeydown(event: KeyboardEvent): void {
     return;
   }
   if (event.ctrlKey && !event.altKey && !event.shiftKey && event.code === "KeyI") {
-    // В полях ввода (например, при переименовании) фокус не забираем.
-    if (isEditableTarget(event.target)) return;
+    // В полях ввода (например, при переименовании) фокус не забираем; в
+    // настройках поля ввода сессии скрыты, туда фокус тоже не увести.
+    if (isEditableTarget(event.target) || settingsTabActive.value) return;
     event.preventDefault();
     focusComposer();
     return;
   }
   if (event.ctrlKey && event.shiftKey && !event.altKey && event.code === "KeyM") {
     event.preventDefault();
-    const tab = activeTab.value;
+    const tab = settingsTabActive.value ? null : activeTab.value;
     if (tab) void cyclePermissionMode(tab.id);
     return;
   }
@@ -91,8 +103,8 @@ function onGlobalKeydown(event: KeyboardEvent): void {
     return;
   }
   if (event.key !== "Escape" || event.defaultPrevented) return;
-  // Не вырубаем ход случайным Esc из навигации по сессиям и вкладкам.
-  if (isNavigationTarget(event.target)) return;
+  // Не вырубаем ход случайным Esc из навигации по сессиям, вкладкам и настройкам.
+  if (isNavigationTarget(event.target) || settingsTabActive.value) return;
   const tab = activeTab.value;
   if (tab && tab.busy && tab.running) {
     void interrupt(tab.id);
@@ -101,6 +113,7 @@ function onGlobalKeydown(event: KeyboardEvent): void {
 
 onMounted(() => {
   disposeBrowserGuard = installBrowserShortcutGuard();
+  disposeLinkGuard = installExternalLinkGuard();
   initUiScale();
   void initSessionManager();
   window.addEventListener("keydown", onGlobalKeydown);
@@ -111,6 +124,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   disposeBrowserGuard?.();
   disposeBrowserGuard = null;
+  disposeLinkGuard?.();
+  disposeLinkGuard = null;
   window.removeEventListener("keydown", onGlobalKeydown);
 });
 </script>
@@ -137,14 +152,18 @@ onBeforeUnmount(() => {
         @pointerdown.prevent="startDrag"
       />
       <main class="session-area">
-        <SessionView v-if="activeTab" :tab="activeTab" />
-        <div v-else class="empty-state">
+        <!-- Сессия остается смонтированной, пока открыты настройки: черновик
+             в поле ввода и запись голоса не теряются при переходе. -->
+        <SettingsView v-if="settingsTabOpen" v-show="settingsTabActive" />
+        <SessionView v-if="activeTab" v-show="!settingsTabActive" :tab="activeTab" />
+        <div v-if="!activeTab && !settingsTabActive" class="empty-state">
           <p class="empty-title">Нет открытых сессий</p>
           <p class="empty-hint">Создайте новую сессию кнопкой «+» или выберите последнюю слева.</p>
         </div>
       </main>
     </div>
     <NewSessionPopover v-if="newSessionDialogOpen" />
+    <BypassConfirmDialog />
     <Transition name="fade">
       <div v-if="indicatorVisible" class="zoom-indicator">{{ Math.round(scale * 100) }}%</div>
     </Transition>

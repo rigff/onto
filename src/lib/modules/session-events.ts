@@ -63,6 +63,8 @@ export function applySessionEvent(tab: SessionTab, event: SessionEventPayload): 
       tab.running = false;
       tab.busy = false;
       tab.turnStartedAt = undefined;
+      tab.allowBypassPermissions = false;
+      tab.pendingPermissionMode = undefined;
       // Процесс умер: недоставленные сообщения очереди уже не обработаются.
       tab.queued = [];
       tab.pendingCommands = [];
@@ -191,7 +193,11 @@ function applySystemEvent(tab: SessionTab, system: SystemMessage): void {
     // сессии: не перезаписываем уже известную модель, иначе шапка сбивается
     // с выбранного пользователем варианта (например, флеша на про).
     if (!tab.model) tab.model = system.model;
-    tab.permissionMode = system.permissionMode;
+    // Режим из init - стартовый снимок CLI; более поздний выбор пользователя
+    // (ожидающий ответа или уже примененный) не перезаписываем.
+    if (!tab.permissionMode && !tab.pendingPermissionMode) {
+      tab.permissionMode = system.permissionMode;
+    }
   }
   if (system.subtype === "status" && system.status) {
     tab.statusLine = system.status;
@@ -375,6 +381,8 @@ function releaseQueuedMessage(tab: SessionTab, uuid: string): boolean {
   const [queued] = tab.queued.splice(index, 1);
   if (queued) {
     tab.turnStartedAt = Date.now();
+    // Скрытый контекст shell-команды: команда и вывод уже показаны в ленте.
+    if (queued.hidden) return true;
     tab.messages.push({
       id: queued.id,
       kind: "user",
@@ -583,7 +591,12 @@ function applyControlRequest(tab: SessionTab, request: ControlRequest): void {
 }
 
 interface ControlResponseEnvelope {
-  response?: { subtype?: string; request_id?: string; response?: unknown };
+  response?: {
+    subtype?: string;
+    request_id?: string;
+    response?: unknown;
+    error?: unknown;
+  };
 }
 
 /**
@@ -595,20 +608,36 @@ function applyControlResponse(tab: SessionTab, envelope: ControlResponseEnvelope
   if (!response) return;
   if (response.subtype === "success") {
     applyInitializeResponse(response.request_id, response.response);
+    if (tab.pendingPermissionMode && response.request_id === `set-mode-${tab.id}`) {
+      tab.permissionMode = tab.pendingPermissionMode.mode;
+      tab.pendingPermissionMode = undefined;
+    }
     return;
   }
   if (response.subtype !== "error") return;
-  const payload = response.response;
-  const detail =
-    typeof payload === "object" && payload !== null && "error" in payload
-      ? String((payload as { error?: unknown }).error)
-      : "запрос отклонен";
+  // CLI отклонил смену режима: возвращаем вкладке прежний режим.
+  if (tab.pendingPermissionMode && response.request_id === `set-mode-${tab.id}`) {
+    tab.permissionMode = tab.pendingPermissionMode.previous;
+    tab.pendingPermissionMode = undefined;
+  }
   tab.messages.push({
     id: `control-error-${Date.now()}`,
     kind: "assistant",
-    text: `Ошибка управления: ${detail}`,
+    text: `Ошибка управления: ${controlErrorDetail(response)}`,
     isError: true,
   });
+}
+
+/** Текст ошибки control-запроса: CLI кладет его в response.error или response.response.error. */
+function controlErrorDetail(response: { response?: unknown; error?: unknown }): string {
+  const payload = response.response;
+  if (typeof payload === "string" && payload.trim()) return payload;
+  if (typeof payload === "object" && payload !== null && "error" in payload) {
+    const nested = (payload as { error?: unknown }).error;
+    if (typeof nested === "string" && nested.trim()) return nested;
+  }
+  if (typeof response.error === "string" && response.error.trim()) return response.error;
+  return "запрос отклонен";
 }
 
 /** Живой результат инструмента храним не длиннее, чем историю с диска. */

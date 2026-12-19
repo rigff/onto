@@ -106,13 +106,13 @@ fn is_executable(path: &std::path::Path) -> bool {
 /// консоли не имеет, поэтому cmd без флага открыл бы новое окно терминала
 /// на каждый запуск.
 #[cfg(windows)]
-fn hide_console(command: &mut Command) -> &mut Command {
+pub(crate) fn hide_console(command: &mut Command) -> &mut Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     command.creation_flags(CREATE_NO_WINDOW)
 }
 
 #[cfg(not(windows))]
-fn hide_console(command: &mut Command) -> &mut Command {
+pub(crate) fn hide_console(command: &mut Command) -> &mut Command {
     command
 }

@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
 import type { ComponentPublicInstance } from "vue";
 
+import { openInExplorer } from "../../lib/api/files";
 import { sidebarFocusRequest } from "../../lib/composables/useSidebarVisibility";
 import { groupSessionsByFolder } from "../../lib/modules/session-groups";
 import { focusComposer } from "../../lib/modules/ui-focus";
@@ -76,6 +77,13 @@ function isExpanded(cwd: string): boolean {
 
 function toggleGroup(cwd: string): void {
   expandedGroups[cwd] = !isExpanded(cwd);
+}
+
+/** Открывает папку группы в системном проводнике. */
+function openGroupFolder(cwd: string): void {
+  void openInExplorer(cwd).catch((error: unknown) => {
+    console.error("[onto] Не удалось открыть папку:", error);
+  });
 }
 
 /** Дата без деталей: сегодня - время, иначе день и месяц. */
@@ -205,21 +213,30 @@ function onKeydown(event: KeyboardEvent): void {
     </div>
     <div class="session-list">
       <section v-for="group in groups" :key="group.cwd" class="group">
-        <button
-          class="group-header"
-          :title="group.cwd"
-          :aria-expanded="isExpanded(group.cwd)"
-          @click="toggleGroup(group.cwd)"
-        >
-          <Icon
-            class="group-chevron row-icon"
-            name="chevron"
-            :size="12"
-            :rotate="isExpanded(group.cwd) ? 90 : 0"
-          />
-          <span class="group-folder">{{ group.folder }}</span>
-          <span class="group-count">{{ group.sessions.length }}</span>
-        </button>
+        <div class="group-row">
+          <button
+            class="group-header"
+            :title="group.cwd"
+            :aria-expanded="isExpanded(group.cwd)"
+            @click="toggleGroup(group.cwd)"
+          >
+            <Icon
+              class="group-chevron row-icon"
+              name="chevron"
+              :size="12"
+              :rotate="isExpanded(group.cwd) ? 90 : 0"
+            />
+            <span class="group-folder">{{ group.folder }}</span>
+            <span class="group-count">{{ group.sessions.length }}</span>
+          </button>
+          <button
+            class="group-open"
+            title="Открыть папку в проводнике"
+            @click.stop="openGroupFolder(group.cwd)"
+          >
+            <Icon name="folderOpen" :size="14" />
+          </button>
+        </div>
         <template v-if="isExpanded(group.cwd)">
           <div
             v-for="session in group.sessions"
@@ -297,13 +314,25 @@ function onKeydown(event: KeyboardEvent): void {
   border-bottom: 1px solid var(--border);
 }
 
-/* Тихая подпись панели: не синяя, чтобы не выглядеть кликабельной. */
+/* Подпись панели: спокойный обычный регистр, но с акцентной точкой-маркером
+   и чуть плотнее, чтобы шапка не выглядела пустой. */
 .sidebar-title {
-  font-weight: 500;
-  color: var(--text-faint);
-  font-size: 11px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  color: var(--text-dim);
+  font-size: 12px;
+  letter-spacing: 0.01em;
+}
+
+.sidebar-title::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent-glow);
 }
 
 .refresh {
@@ -333,11 +362,19 @@ function onKeydown(event: KeyboardEvent): void {
   margin-top: 6px;
 }
 
+.group-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
 .group-header {
   display: flex;
   align-items: center;
+  flex: 1;
+  min-width: 0;
   gap: 6px;
-  width: 100%;
   padding: 5px 6px;
   background: transparent;
   border: none;
@@ -348,6 +385,42 @@ function onKeydown(event: KeyboardEvent): void {
      обрезал нижние выносные элементы букв (p, g, y). */
   line-height: 1.4;
   text-align: left;
+}
+
+/* При наведении на папку шарик со счетчиком отъезжает влево, а на его
+   месте у правого края выплывает иконка открытия проводника. */
+.group-open {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  padding: 5px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  color: var(--text-faint);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%) scale(0.85);
+  transition: opacity 0.15s ease, transform 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.group-row:hover .group-open,
+.group-row:has(.group-open:focus-visible) .group-open {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(-50%) scale(1);
+}
+
+.group-row:hover .group-count,
+.group-row:has(.group-open:focus-visible) .group-count {
+  transform: translateX(-24px);
+}
+
+.group-open:hover {
+  color: var(--text);
+  background: var(--hover-strong);
 }
 
 .group-header:hover {
@@ -401,6 +474,7 @@ function onKeydown(event: KeyboardEvent): void {
   font-size: 11px;
   line-height: 16px;
   font-variant-numeric: tabular-nums;
+  transition: transform 0.15s ease;
 }
 
 .session-item {
