@@ -78,8 +78,8 @@ async function reload(): Promise<void> {
       :tab="tab"
     />
     <PermissionCard v-else-if="tab.pendingPermission" :tab="tab" />
-    <TasksPanel v-if="tab.tasks.length > 0" :tasks="tab.tasks" />
-    <QueuePanel v-if="tab.queued.length > 0" :items="tab.queued" />
+    <TasksPanel :tasks="tab.tasks" />
+    <QueuePanel :items="tab.queued" />
     <Composer :tab="tab" />
     <StatusBar :tab="tab" />
   </section>

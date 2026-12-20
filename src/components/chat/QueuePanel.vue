@@ -3,6 +3,7 @@ import { computed } from "vue";
 
 import type { QueuedMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import RollingCount from "../ui/RollingCount.vue";
 
 const props = defineProps<{ items: QueuedMessage[] }>();
 
@@ -11,16 +12,18 @@ const visibleItems = computed(() => props.items.filter((item) => !item.hidden));
 </script>
 
 <template>
-  <div v-if="visibleItems.length > 0" class="queue-panel">
-    <div class="queue-title">
-      <Icon name="clock" :size="12" />
-      <span>В очереди · {{ visibleItems.length }}</span>
+  <Transition name="panel-slide">
+    <div v-if="visibleItems.length > 0" class="queue-panel">
+      <div class="queue-title">
+        <Icon name="clock" :size="12" />
+        <span>В очереди · <RollingCount :value="visibleItems.length" /></span>
+      </div>
+      <div v-for="item in visibleItems" :key="item.id" class="queue-item">
+        <span class="queue-text">{{ item.text || "(изображение)" }}</span>
+        <span v-if="item.images?.length" class="queue-images">+{{ item.images.length }} фото</span>
+      </div>
     </div>
-    <div v-for="item in visibleItems" :key="item.id" class="queue-item">
-      <span class="queue-text">{{ item.text || "(изображение)" }}</span>
-      <span v-if="item.images?.length" class="queue-images">+{{ item.images.length }} фото</span>
-    </div>
-  </div>
+  </Transition>
 </template>
 
 <style scoped>
@@ -62,5 +65,16 @@ const visibleItems = computed(() => props.items.filter((item) => !item.hidden));
   color: var(--text-faint);
   font-size: 12px;
   flex-shrink: 0;
+}
+
+.panel-slide-enter-active,
+.panel-slide-leave-active {
+  transition: opacity 0.16s ease, transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.panel-slide-enter-from,
+.panel-slide-leave-to {
+  opacity: 0;
+  transform: translateY(8px);
 }
 </style>

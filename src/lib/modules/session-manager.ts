@@ -58,8 +58,11 @@ import {
   formatSlashCommand,
   isSlashCommandInput,
   normalizeCommandText,
+  parseLocalSlashCommand,
   parseSlashCommandMessage,
+  type LocalSlashCommand,
 } from "./slash-commands";
+import { formatContextReport, formatModelReport } from "./local-command-replies";
 import { applyTaskToolResult, applyTaskToolUse } from "./task-tracker";
 import { loadHomeDir } from "./home-dir";
 import { isShellCommandInput, shellCommandOf, formatShellContext, parseBashHistoryMessage, type BashHistoryEntry } from "./shell-commands";
@@ -71,6 +74,8 @@ import {
 } from "./settings-tab";
 
 const TABS_STORAGE_KEY = "onto.open-tabs";
+/** Последний каталог новой сессии: им предзаполняется окно создания. */
+export const LAST_NEW_SESSION_CWD_KEY = "onto.last-cwd";
 const MAX_RECENT_SESSIONS = 50;
 
 /** Открытые вкладки, активная вкладка и список последних сессий. */
@@ -111,18 +116,21 @@ export async function initSessionManager(): Promise<void> {
   await restoreLiveSessions();
   void loadLocalCommands();
   // Каталог моделей приходит с первым initialize: вкладки, открытые до него,
-  // сразу получают модель по умолчанию, чтобы шапка не показывала прочерк.
-  watch(modelCatalog, applyPresetToTabsWithoutModel);
+  // получают выбор по истории или модель по умолчанию, чтобы шапка не врала.
+  watch(modelCatalog, applyModelPresetsWhenCatalogLoads);
 }
 
-/** Подставляет модель по умолчанию вкладкам, у которых ее еще нет. */
-function applyPresetToTabsWithoutModel(): void {
-  const preset = modelPresetForNewSession();
-  if (!preset) return;
+/** Каталог догрузился: вкладки без выбора восстанавливают его по истории,
+ *  а известному выбору достраивается имя модели для шапки. */
+function applyModelPresetsWhenCatalogLoads(): void {
   for (const tab of tabs) {
+    if (!tab.modelChoice) {
+      restoreModelChoice(tab);
+      continue;
+    }
     if (tab.model) continue;
-    tab.model = preset.resolvedModel;
-    if (!tab.hasTranscript && !tab.modelChoice) tab.modelChoice = preset.value;
+    const chosen = findModelOption(tab.modelChoice);
+    if (chosen?.resolvedModel) tab.model = chosen.resolvedModel;
   }
 }
 
@@ -200,6 +208,11 @@ export async function openSession(meta: SessionMeta): Promise<void> {
 /** Создает вкладку новой сессии; процесс стартует при первом сообщении. */
 export async function createSession(cwd: string): Promise<void> {
   await closePreviewTabs();
+  try {
+    localStorage.setItem(LAST_NEW_SESSION_CWD_KEY, cwd);
+  } catch {
+    // Переполнение хранилища не критично: каталог не запомнится.
+  }
   const preset = modelPresetForNewSession();
   createTab({
     id: crypto.randomUUID(),
@@ -342,6 +355,13 @@ export async function sendMessage(tabId: string, text: string, images: string[] 
     await runShellCommandInTab(tab, shellCommandOf(text));
     return;
   }
+  if (images.length === 0) {
+    const localCommand = parseLocalSlashCommand(text);
+    if (localCommand && shouldRunSlashCommandLocally(localCommand, tab)) {
+      await runLocalSlashCommandInTab(tab, localCommand);
+      return;
+    }
+  }
   const uuid = crypto.randomUUID();
   const messageImages = images.length > 0 ? images : undefined;
   const isCommand = images.length === 0 && isSlashCommandInput(text);
@@ -384,6 +404,64 @@ export async function sendMessage(tabId: string, text: string, images: string[] 
       isError: true,
       timestampMs: Date.now(),
     });
+  }
+}
+
+/**
+ * Локальные слеш-команды Onto выполняет сама, как "!"-шелл: без очереди и
+ * без ожидания конца хода. /context на холостом ходу отдаем CLI - там
+ * подробная разбивка по категориям, а сводка нужна, пока ход идет.
+ */
+function shouldRunSlashCommandLocally(command: LocalSlashCommand, tab: SessionTab): boolean {
+  if (command.name === "/context") return tab.busy;
+  return true;
+}
+
+async function runLocalSlashCommandInTab(tab: SessionTab, command: LocalSlashCommand): Promise<void> {
+  const pushChip = (): void => {
+    tab.messages.push({
+      id: `local-command-${crypto.randomUUID()}`,
+      kind: "command",
+      text: normalizeCommandText(command.raw),
+      timestampMs: Date.now(),
+    });
+  };
+  const pushAnswer = (text: string): void => {
+    tab.messages.push({
+      id: `local-answer-${crypto.randomUUID()}`,
+      kind: "assistant",
+      text,
+      timestampMs: Date.now(),
+    });
+  };
+  if (command.name === "/context") {
+    pushChip();
+    pushAnswer(formatContextReport(tab));
+    return;
+  }
+  if (command.name === "/model") {
+    pushChip();
+    if (!command.args) {
+      pushAnswer(formatModelReport(tab));
+      return;
+    }
+    const wasRunning = tab.running;
+    await changeModel(tab.id, command.args);
+    // Пока процесс жив, CLI сам пришлет "Модель сессии: ..." после set_model;
+    // если сессия еще не запущена, подтверждаем выбор сами.
+    if (!wasRunning && tab.model) {
+      pushAnswer(`Модель сессии: ${tab.model}`);
+    }
+    return;
+  }
+  if (command.name === "/rename") {
+    pushChip();
+    if (!command.args) {
+      pushAnswer(`Текущее имя сессии: **${tab.title}**. Новое: \`/rename <имя>\`.`);
+      return;
+    }
+    renameSession(tab.id, command.args);
+    pushAnswer(`Сессия переименована: **${command.args}**.`);
   }
 }
 
@@ -571,8 +649,11 @@ export async function changeModel(tabId: string, value: string): Promise<void> {
   const option = findModelOption(value);
   const previousModel = tab.model;
   const previousChoice = tab.modelChoice;
+  const previousSwitch = tab.modelSwitchWhileBusy;
   tab.modelChoice = value;
   if (option?.resolvedModel) tab.model = option.resolvedModel;
+  // CLI применяет смену со следующего хода: текущий доиграет на старой модели.
+  if (tab.busy) tab.modelSwitchWhileBusy = true;
   if (option) setDefaultModel(option);
   rememberSessionModel(tabId, value);
   if (!tab.running) return;
@@ -581,6 +662,7 @@ export async function changeModel(tabId: string, value: string): Promise<void> {
   } catch (error) {
     tab.model = previousModel;
     tab.modelChoice = previousChoice;
+    tab.modelSwitchWhileBusy = previousSwitch;
     if (previousChoice) rememberSessionModel(tabId, previousChoice);
     else forgetSessionModel(tabId);
     pushError(tab, describeError(error));
@@ -684,8 +766,12 @@ function createTab(init: {
 }): SessionTab {
   const preset = modelPresetForNewSession();
   const saved = init.modelChoice ? null : rememberedSessionModel(init.id);
-  const chosenValue = init.modelChoice ?? saved?.value;
+  const chosenValue =
+    init.modelChoice ?? saved?.value ?? (init.hasTranscript ? undefined : preset?.value);
   const chosen = chosenValue ? findModelOption(chosenValue) : undefined;
+  // Новая сессия запоминает выбор сразу: иначе после перезапуска вкладка
+  // поднимется без модели, и CLI возьмет свою модель по умолчанию.
+  if (chosenValue && !saved) rememberSessionModel(init.id, chosenValue);
   const tab: SessionTab = reactive({
     id: init.id,
     cwd: init.cwd,
@@ -722,6 +808,9 @@ function startModelFlag(tab: SessionTab): string | undefined {
 async function ensureProcess(tab: SessionTab): Promise<void> {
   if (tab.running) return;
   tab.running = true;
+  // Процесс без --model поднимется с моделью CLI по умолчанию (не с той,
+  // что в шапке), поэтому выбор модели обязан быть восстановлен до старта.
+  if (!tab.modelChoice) restoreModelChoice(tab);
   // "default" - это модель CLI по умолчанию, флаг --model ей не нужен.
   const model = startModelFlag(tab);
   try {
@@ -774,9 +863,20 @@ async function loadHistory(tab: SessionTab): Promise<void> {
     if (history.contextUsed) {
       tab.contextUsed = history.contextUsed;
       tab.contextModel = history.contextModel;
+      if (
+        history.contextInput !== undefined ||
+        history.contextCacheRead !== undefined ||
+        history.contextCacheCreation !== undefined
+      ) {
+        tab.contextBreakdown = {
+          input: history.contextInput ?? 0,
+          cacheRead: history.contextCacheRead ?? 0,
+          cacheCreation: history.contextCacheCreation ?? 0,
+        };
+      }
     }
-    // Сессия без сохраненного выбора: берем последнюю модель из /model в истории.
-    if (!tab.modelChoice) applyHistoryModel(tab);
+    // Сессия без сохраненного выбора: восстанавливаем модель по истории.
+    if (!tab.modelChoice) restoreModelChoice(tab, history.contextModel);
     // Фоновые процессы живут только в рамках живого процесса CLI: из
     // истории старые задачи не тянем, чтобы не копить мертвый груз.
     tab.tasks = [];
@@ -794,11 +894,11 @@ async function loadHistory(tab: SessionTab): Promise<void> {
   }
 }
 
-/** Последняя смена модели командой /model в истории - в выбор сессии. */
-function applyHistoryModel(tab: SessionTab): void {
-  let found: { value: string; resolvedModel: string } | null = null;
+/** Последняя смена модели командой /model в истории, если она есть. */
+function historyModelChoice(tab: SessionTab): { value: string; resolvedModel: string } | undefined {
+  let found: { value: string; resolvedModel: string } | undefined;
   for (const message of tab.messages) {
-    if (message.kind !== "notification") continue;
+    if (message.kind !== "notification" && message.kind !== "command_output") continue;
     const notice = parseSetModelOutput(message.text);
     if (!notice) continue;
     const option =
@@ -806,10 +906,25 @@ function applyHistoryModel(tab: SessionTab): void {
       findModelOptionByResolved(notice.resolved ?? notice.value ?? "");
     if (option) found = { value: option.value, resolvedModel: option.resolvedModel };
   }
-  if (!found) return;
-  tab.modelChoice = found.value;
-  tab.model = found.resolvedModel;
-  rememberSessionModel(tab.id, found.value);
+  return found;
+}
+
+/**
+ * Восстанавливает выбор модели сессии, когда его нет в localStorage:
+ * по последней команде /model в истории, затем по модели последнего вызова
+ * с диска, затем по модели по умолчанию. Выбор запоминается, чтобы следующее
+ * открытие подняло сессию с той же моделью, а не с моделью CLI по умолчанию.
+ */
+function restoreModelChoice(tab: SessionTab, actualModel = tab.contextModel): void {
+  if (tab.modelChoice) return;
+  const choice =
+    historyModelChoice(tab) ??
+    (actualModel ? findModelOptionByResolved(actualModel) : undefined) ??
+    modelPresetForNewSession();
+  if (!choice) return;
+  tab.modelChoice = choice.value;
+  tab.model = choice.resolvedModel;
+  rememberSessionModel(tab.id, choice.value);
 }
 
 /**
@@ -917,7 +1032,7 @@ function toDisplayMessage(item: HistoryItem, index: number): DisplayMessage {
       }
       const localOutput = parseLocalCommandOutput(item.text);
       if (localOutput !== null) {
-        return { id: `history-${index}`, kind: "notification", text: localOutput, timestampMs };
+        return { id: `history-${index}`, kind: "command_output", text: localOutput, timestampMs };
       }
       const interrupted = parseInterruptMessage(item.text);
       if (interrupted) {
@@ -945,6 +1060,8 @@ function toDisplayMessage(item: HistoryItem, index: number): DisplayMessage {
         isError: isApiErrorMessage(item.text) || undefined,
         timestampMs,
       };
+    case "command_output":
+      return { id: `history-${index}`, kind: "command_output", text: item.text, timestampMs };
     case "thinking":
       return { id: `history-${index}`, kind: "thinking", text: item.text, timestampMs };
     case "tool_use":

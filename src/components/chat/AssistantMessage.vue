@@ -4,7 +4,8 @@ import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from
 import { enhanceCodeBlocks } from "../../lib/modules/code-copy";
 import { renderMarkdown, renderMarkdownFresh, renderStreamingMarkdownBlocks } from "../../lib/modules/markdown-render";
 import { splitMermaidFences } from "../../lib/modules/mermaid";
-import { formatClock } from "../../lib/modules/timestamps";
+import { showTurnCost } from "../../lib/modules/status-bar-settings";
+import { formatClock, formatDuration } from "../../lib/modules/timestamps";
 import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import ImageViewer from "./ImageViewer.vue";
@@ -13,6 +14,18 @@ import MermaidBlock from "./MermaidBlock.vue";
 const props = defineProps<{ message: DisplayMessage }>();
 const contentElement = useTemplateRef<HTMLDivElement>("contentElement");
 const openedImage = ref<string | null>(null);
+
+/** Подпись под ответом: время, длительность хода и (по настройке) цена. */
+const metaLabel = computed(() => {
+  if (props.message.streaming) return "";
+  const parts: string[] = [];
+  if (props.message.timestampMs) parts.push(formatClock(props.message.timestampMs));
+  if (props.message.durationMs !== undefined) parts.push(formatDuration(props.message.durationMs));
+  if (showTurnCost.value && props.message.costUsd !== undefined) {
+    parts.push(`$${props.message.costUsd.toFixed(2)}`);
+  }
+  return parts.join(" · ");
+});
 // Во время стрима текст для markdown обновляется с троттлингом: полный
 // разбор и санитайз на каждую дельту съедают CPU и тормозят ленту.
 const STREAM_RENDER_INTERVAL_MS = 100;
@@ -127,9 +140,7 @@ onMounted(attachCopyButtons);
         </template>
       </div>
       <span v-if="message.streaming" class="cursor" />
-      <span v-if="!message.streaming && message.timestampMs" class="message-time">
-        {{ formatClock(message.timestampMs) }}
-      </span>
+      <span v-if="metaLabel" class="message-time">{{ metaLabel }}</span>
     </div>
     <ImageViewer v-if="openedImage" :src="openedImage" @close="openedImage = null" />
   </div>
@@ -297,12 +308,23 @@ onMounted(attachCopyButtons);
   margin-left: 2px;
   background: var(--accent);
   vertical-align: text-bottom;
-  animation: blink 1s step-end infinite;
+  animation: blink 1.2s ease-in-out infinite;
 }
 
 @keyframes blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
   50% {
-    opacity: 0;
+    opacity: 0.15;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cursor {
+    animation: none;
+    opacity: 0.7;
   }
 }
 </style>

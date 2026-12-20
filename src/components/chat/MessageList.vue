@@ -2,12 +2,16 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { autoScrollEnabled } from "../../lib/composables/useAutoScroll";
+import { activityCollapseMode } from "../../lib/modules/chat-activity";
+import { buildChatEntries, type ChatEntry } from "../../lib/modules/chat-entries";
 import { buildChatTurns } from "../../lib/modules/chat-minimap";
 import type { DisplayMessage, SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import ActivityGroupCard from "./ActivityGroupCard.vue";
 import AssistantMessage from "./AssistantMessage.vue";
 import ChatMinimap from "./ChatMinimap.vue";
 import CommandMessage from "./CommandMessage.vue";
+import CommandOutputCard from "./CommandOutputCard.vue";
 import NotificationCard from "./NotificationCard.vue";
 import ShellCommandCard from "./ShellCommandCard.vue";
 import ShellOutputCard from "./ShellOutputCard.vue";
@@ -38,43 +42,36 @@ let prepending = false;
 const windowStart = ref(0);
 const windowEnd = ref<number | null>(null);
 
-type ChatEntry =
-  | { kind: "message"; key: string; message: DisplayMessage }
-  | { kind: "toolGroup"; key: string; items: DisplayMessage[] };
+/** Живые размышления как элемент ленты: текст читается лениво, в самом
+ *  ThinkingBlock, поэтому дельты стрима не пересобирают записи и не
+ *  перерисовывают всю ленту, а свернутая группа сразу учитывает блок. */
+const streamingThinkingMessage = computed<DisplayMessage | null>(() => {
+  const block = props.tab.streamingThinking;
+  if (!block) return null;
+  return {
+    id: block.id,
+    kind: "thinking",
+    streaming: true,
+    get text() {
+      return block.text;
+    },
+    get thinkingTokens() {
+      return props.tab.thinkingTokens;
+    },
+  };
+});
 
 /**
- * Строки чата: подряд идущие вызовы инструментов с результатами склеиваются
- * в одну сворачиваемую карточку (как в терминале). Одиночный вызов и любой
- * другой элемент (текст, размышления) разрывают цепочку.
+ * Строки чата: активность между текстовыми ответами сворачивается в одну
+ * группу, а подряд идущие вызовы инструментов склеиваются в карточку.
  */
-const entries = computed<ChatEntry[]>(() => {
-  const result: ChatEntry[] = [];
-  let chain: DisplayMessage[] = [];
-
-  const flushChain = (): void => {
-    if (chain.length === 0) return;
-    const toolUses = chain.filter((item) => item.kind === "tool_use").length;
-    if (toolUses >= 2) {
-      result.push({ kind: "toolGroup", key: `group-${chain[0]?.id ?? ""}`, items: chain });
-    } else {
-      for (const message of chain) {
-        result.push({ kind: "message", key: message.id, message });
-      }
-    }
-    chain = [];
-  };
-
-  for (const message of props.tab.messages) {
-    if (message.kind === "tool_use" || message.kind === "tool_result") {
-      chain.push(message);
-      continue;
-    }
-    flushChain();
-    result.push({ kind: "message", key: message.id, message });
-  }
-  flushChain();
-  return result;
-});
+const entries = computed<ChatEntry[]>(() =>
+  buildChatEntries(props.tab.messages, {
+    collapseMode: activityCollapseMode.value,
+    liveTurn: props.tab.busy,
+    streamingThinking: streamingThinkingMessage.value,
+  }),
+);
 
 /** Маркеры ходов для мини-карты справа. */
 const turnMarkers = computed(() => buildChatTurns(props.tab.messages));
@@ -144,7 +141,7 @@ async function revealAnchor(anchorId: string): Promise<HTMLElement | null> {
     : anchorId;
   const all = entries.value;
   const entryIndex = all.findIndex((entry) =>
-    entry.kind === "toolGroup"
+    entry.kind === "toolGroup" || entry.kind === "activityGroup"
       ? entry.items.some((item) => item.id === messageId)
       : entry.message.id === messageId,
   );
@@ -258,6 +255,7 @@ watch(
             :id="`chat-msg-${entry.items[0]?.id ?? entry.key}`"
             :items="entry.items"
           />
+          <ActivityGroupCard v-else-if="entry.kind === 'activityGroup'" :items="entry.items" />
           <template v-else>
             <UserMessage
               v-if="entry.message.kind === 'user'"
@@ -294,6 +292,11 @@ watch(
               :id="`chat-msg-${entry.message.id}`"
               :message="entry.message"
             />
+            <CommandOutputCard
+              v-else-if="entry.message.kind === 'command_output'"
+              :id="`chat-msg-${entry.message.id}`"
+              :message="entry.message"
+            />
             <ShellCommandCard
               v-else-if="entry.message.kind === 'shell_command'"
               :id="`chat-msg-${entry.message.id}`"
@@ -306,8 +309,7 @@ watch(
             />
           </template>
         </template>
-        <StreamingMessage v-if="tab.streamingThinking" kind="thinking" :block="tab.streamingThinking" />
-        <StreamingMessage v-if="tab.streamingText" kind="assistant" :block="tab.streamingText" />
+        <StreamingMessage v-if="tab.streamingText" :block="tab.streamingText" />
       </div>
     </div>
     <!-- Кнопка живет в правой полке, между контентом и рейкой мини-карты,

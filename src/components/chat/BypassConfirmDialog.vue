@@ -12,9 +12,10 @@ const tab = computed(
   () => tabs.find((candidate) => candidate.id === bypassConfirmTabId.value) ?? null,
 );
 
-/** Esc закрывает диалог раньше общей обработки клавиш приложения. */
+/** Esc закрывает диалог раньше общей обработки клавиш приложения; при
+ *  закрытом диалоге событие не трогаем, иначе Esc глохнет во всем окне. */
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape") return;
+  if (event.key !== "Escape" || !bypassConfirmTabId.value) return;
   event.preventDefault();
   event.stopPropagation();
   cancelBypassConfirm();

@@ -43,6 +43,19 @@
   --selection: rgba(37, 99, 235, 0.18);
   --font: "Segoe UI", system-ui, sans-serif;
   --mono: "Cascadia Code", "Consolas", monospace;
+  /* Палитра подсветки кода (светлая тема). */
+  --code-keyword: #cf222e;
+  --code-string: #0a3069;
+  --code-number: #0550ae;
+  --code-comment: #6e7781;
+  --code-function: #8250df;
+  --code-type: #953800;
+  --code-variable: #953800;
+  --code-tag: #116329;
+  --code-attr: #0550ae;
+  --code-meta: #6e7781;
+  --code-added: #116329;
+  --code-deleted: #82071e;
 }
 
 :root[data-theme="dark"] {
@@ -85,6 +98,19 @@
   --scrollbar: #3f3f46;
   --scrollbar-hover: #52525b;
   --selection: rgba(59, 130, 246, 0.3);
+  /* Палитра подсветки кода (темная тема). */
+  --code-keyword: #ff7b72;
+  --code-string: #a5d6ff;
+  --code-number: #79c0ff;
+  --code-comment: #8b949e;
+  --code-function: #d2a8ff;
+  --code-type: #ffa657;
+  --code-variable: #ffa657;
+  --code-tag: #7ee787;
+  --code-attr: #79c0ff;
+  --code-meta: #8b949e;
+  --code-added: #7ee787;
+  --code-deleted: #ffa198;
 }
 
 * {
@@ -174,6 +200,88 @@ textarea {
   background: transparent;
 }
 
+/* Подсветка синтаксиса highlight.js в цветах темы. */
+.hljs-comment,
+.hljs-quote {
+  color: var(--code-comment);
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-doctag,
+.hljs-meta .hljs-keyword {
+  color: var(--code-keyword);
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-meta .hljs-string,
+.hljs-char.escape_ {
+  color: var(--code-string);
+}
+
+.hljs-number,
+.hljs-literal,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-link {
+  color: var(--code-number);
+}
+
+.hljs-title,
+.hljs-title.function_,
+.hljs-section {
+  color: var(--code-function);
+}
+
+.hljs-title.class_,
+.hljs-type,
+.hljs-class .hljs-title,
+.hljs-built_in,
+.hljs-builtin-name {
+  color: var(--code-type);
+}
+
+.hljs-variable,
+.hljs-template-variable,
+.hljs-params {
+  color: var(--code-variable);
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-property {
+  color: var(--code-attr);
+}
+
+.hljs-tag,
+.hljs-name,
+.hljs-selector-id,
+.hljs-selector-class {
+  color: var(--code-tag);
+}
+
+.hljs-meta {
+  color: var(--code-meta);
+}
+
+.hljs-addition {
+  color: var(--code-added);
+}
+
+.hljs-deletion {
+  color: var(--code-deleted);
+}
+
+.hljs-emphasis {
+  font-style: italic;
+}
+
+.hljs-strong {
+  font-weight: 600;
+}
+
 /* Блоки кода в чате: кнопка «Копировать» в правом верхнем углу. */
 .code-wrap {
   position: relative;
@@ -193,6 +301,19 @@ textarea {
   background: var(--surface-high);
   color: var(--text-dim);
   cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 0.15s ease,
+    background-color 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease;
+}
+
+/* Кнопка копирования появляется при наведении на блок кода (и с клавиатуры). */
+.code-wrap:hover .code-copy,
+.code-copy:focus-visible,
+.code-copy.copied {
+  opacity: 1;
 }
 
 .code-copy:hover {

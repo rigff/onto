@@ -81,11 +81,30 @@ export function useVoiceInput() {
   let chunkBuffer = new Float32Array(0);
   let transcriptWatcher: WatchStopHandle | null = null;
   let stopCallback: ((text: string) => void) | null = null;
+  // В поле ввода транскрипт применяется не чаще ~10 раз в секунду: частичные
+  // слова не дребезжат, хотя распознавание по-прежнему идет чанками по 40 мс.
+  let transcriptTimer: number | undefined;
+  let latestTranscript = "";
+  const TRANSCRIPT_UI_INTERVAL_MS = 90;
+
+  function clearTranscriptTimer(): void {
+    if (transcriptTimer === undefined) return;
+    window.clearTimeout(transcriptTimer);
+    transcriptTimer = undefined;
+  }
+
+  function flushPendingTranscript(): void {
+    if (transcriptTimer === undefined) return;
+    clearTranscriptTimer();
+    transcript.value = latestTranscript.trim();
+  }
 
   async function start(onDone: (text: string) => void): Promise<void> {
     if (recording.value || preparing.value) return;
     errorMessage.value = null;
     // Прошлый транскрипт не должен мелькать или вернуться в поле ввода.
+    clearTranscriptTimer();
+    latestTranscript = "";
     transcript.value = "";
     preparing.value = true;
     try {
@@ -121,7 +140,13 @@ export function useVoiceInput() {
       transcriptWatcher = watch(
         recognition.transcript.full,
         (value) => {
+          latestTranscript = value;
+          if (transcriptTimer !== undefined) return;
           transcript.value = value.trim();
+          transcriptTimer = window.setTimeout(() => {
+            transcriptTimer = undefined;
+            transcript.value = latestTranscript.trim();
+          }, TRANSCRIPT_UI_INTERVAL_MS);
         },
         { flush: "sync" },
       );
@@ -168,6 +193,8 @@ export function useVoiceInput() {
     transcriptWatcher = null;
     recognizer?.finish();
     recognizer = null;
+    // Забираем последнее (возможно, отложенное троттлингом) обновление текста.
+    flushPendingTranscript();
     const finalText = transcript.value.trim();
     const onDone = stopCallback;
     cleanup();
@@ -190,6 +217,8 @@ export function useVoiceInput() {
 
   function cleanup(): void {
     cancelAnimationFrame(levelRaf);
+    clearTranscriptTimer();
+    latestTranscript = "";
     transcriptWatcher?.();
     transcriptWatcher = null;
     level.current = 0;

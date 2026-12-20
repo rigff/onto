@@ -55,7 +55,7 @@ export function buildChatTurns(messages: DisplayMessage[]): ChatTurnMarker[] {
     // Уведомления о фоновых задачах ход не открывают и не описывают.
     if (message.kind === "notification") continue;
     const bucket = current ?? startBucket(message, implicitTitle(message));
-    if (message.kind === "assistant") {
+    if (message.kind === "assistant" || message.kind === "command_output") {
       if (!bucket.reply && message.text.trim()) bucket.reply = replyPreview(message);
     } else if (message.kind === "thinking") {
       bucket.thinkingCount++;

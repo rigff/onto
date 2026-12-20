@@ -1,12 +1,156 @@
-// Разбор markdown для чата: marked + DOMPurify с небольшим LRU-кэшем.
+// Разбор markdown для чата: marked + highlight.js + DOMPurify с LRU-кэшем.
 // Переключение вкладок и повторный монтаж ленты не пересобирают одни и те же
 // сообщения заново; стримящийся текст идет мимо кэша (он каждый раз новый).
 
 import DOMPurify from "dompurify";
-import { marked } from "marked";
+import hljs from "highlight.js/lib/core";
+import bash from "highlight.js/lib/languages/bash";
+import c from "highlight.js/lib/languages/c";
+import cpp from "highlight.js/lib/languages/cpp";
+import csharp from "highlight.js/lib/languages/csharp";
+import css from "highlight.js/lib/languages/css";
+import diff from "highlight.js/lib/languages/diff";
+import dockerfile from "highlight.js/lib/languages/dockerfile";
+import go from "highlight.js/lib/languages/go";
+import ini from "highlight.js/lib/languages/ini";
+import java from "highlight.js/lib/languages/java";
+import javascript from "highlight.js/lib/languages/javascript";
+import json from "highlight.js/lib/languages/json";
+import kotlin from "highlight.js/lib/languages/kotlin";
+import lua from "highlight.js/lib/languages/lua";
+import makefile from "highlight.js/lib/languages/makefile";
+import markdown from "highlight.js/lib/languages/markdown";
+import php from "highlight.js/lib/languages/php";
+import powershell from "highlight.js/lib/languages/powershell";
+import python from "highlight.js/lib/languages/python";
+import ruby from "highlight.js/lib/languages/ruby";
+import rust from "highlight.js/lib/languages/rust";
+import scss from "highlight.js/lib/languages/scss";
+import sql from "highlight.js/lib/languages/sql";
+import swift from "highlight.js/lib/languages/swift";
+import typescript from "highlight.js/lib/languages/typescript";
+import xml from "highlight.js/lib/languages/xml";
+import yaml from "highlight.js/lib/languages/yaml";
+import { marked, type Tokens } from "marked";
 
 const CACHE_LIMIT = 256;
 const CACHE_MAX_TEXT_CHARS = 50_000;
+// Огромные куски кода не подсвечиваем: разбор на главном потоке того не стоит.
+const MAX_HIGHLIGHT_CHARS = 20_000;
+const AUTO_HIGHLIGHT_MAX_CHARS = 4_000;
+const AUTO_LANGUAGES = [
+  "javascript",
+  "typescript",
+  "python",
+  "bash",
+  "json",
+  "xml",
+  "css",
+  "sql",
+  "yaml",
+];
+
+const REGISTERED_LANGUAGES = {
+  bash,
+  c,
+  cpp,
+  csharp,
+  css,
+  diff,
+  dockerfile,
+  go,
+  ini,
+  java,
+  javascript,
+  json,
+  kotlin,
+  lua,
+  makefile,
+  markdown,
+  php,
+  powershell,
+  python,
+  ruby,
+  rust,
+  scss,
+  sql,
+  swift,
+  typescript,
+  xml,
+  yaml,
+};
+for (const [name, language] of Object.entries(REGISTERED_LANGUAGES)) {
+  hljs.registerLanguage(name, language);
+}
+
+const LANGUAGE_ALIASES: Record<string, string> = {
+  html: "xml",
+  htm: "xml",
+  svg: "xml",
+  vue: "xml",
+  svelte: "xml",
+  console: "bash",
+  shellsession: "bash",
+  pwsh: "powershell",
+  jsonc: "json",
+  json5: "json",
+  toml: "ini",
+  yml: "yaml",
+  text: "",
+  plaintext: "",
+  plain: "",
+  txt: "",
+  output: "",
+  log: "",
+};
+
+function resolveLanguage(raw: string): string | null {
+  const alias = LANGUAGE_ALIASES[raw];
+  const candidate = alias === undefined ? raw : alias;
+  if (!candidate) return null;
+  return hljs.getLanguage(candidate) ? candidate : null;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderCodeBlock(token: Tokens.Code): string {
+  const rawLang = (token.lang ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+  const language = resolveLanguage(rawLang);
+  const code = token.text;
+  let highlighted: string;
+  if (language && code.length <= MAX_HIGHLIGHT_CHARS) {
+    try {
+      highlighted = hljs.highlight(code, { language, ignoreIllegals: true }).value;
+    } catch {
+      highlighted = escapeHtml(code);
+    }
+  } else if (!rawLang && code.length <= AUTO_HIGHLIGHT_MAX_CHARS) {
+    try {
+      highlighted = hljs.highlightAuto(code, AUTO_LANGUAGES).value;
+    } catch {
+      highlighted = escapeHtml(code);
+    }
+  } else {
+    highlighted = escapeHtml(code);
+  }
+  const languageName = language ?? rawLang.replace(/[^a-z0-9_+#.-]/g, "");
+  const languageClass = languageName ? ` language-${languageName}` : "";
+  return `<pre><code class="hljs${languageClass}">${highlighted}</code></pre>\n`;
+}
+
+marked.use({
+  renderer: {
+    code(token: Tokens.Code): string {
+      return renderCodeBlock(token);
+    },
+  },
+});
 
 const cache = new Map<string, string>();
 

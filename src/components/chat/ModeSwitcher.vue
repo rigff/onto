@@ -34,21 +34,23 @@ async function choose(mode: PermissionMode): Promise<void> {
       <Icon name="chevron" :size="12" :rotate="90" />
     </button>
     <div v-if="open" class="mode-backdrop" @click="open = false" />
-    <div v-if="open" class="mode-menu">
-      <button
-        v-for="mode in PERMISSION_MODES"
-        :key="mode.value"
-        class="mode-item"
-        :class="[`mode-${mode.value}`, { active: mode.value === current }]"
-        @click="choose(mode.value)"
-      >
-        <span class="mode-dot" />
-        <span class="mode-text">
-          <span class="mode-name">{{ mode.label }}</span>
-          <span class="mode-hint">{{ mode.hint }}</span>
-        </span>
-      </button>
-    </div>
+    <Transition name="mode-pop">
+      <div v-if="open" class="mode-menu">
+        <button
+          v-for="mode in PERMISSION_MODES"
+          :key="mode.value"
+          class="mode-item"
+          :class="[`mode-${mode.value}`, { active: mode.value === current }]"
+          @click="choose(mode.value)"
+        >
+          <span class="mode-dot" />
+          <span class="mode-text">
+            <span class="mode-name">{{ mode.label }}</span>
+            <span class="mode-hint">{{ mode.hint }}</span>
+          </span>
+        </button>
+      </div>
+    </Transition>
   </div>
 </template>
 
@@ -112,9 +114,11 @@ async function choose(mode: PermissionMode): Promise<void> {
 
 .mode-menu {
   position: absolute;
+  /* Кнопка режима живет у правого края статус-бара: меню раскрываем
+     влево от нее, иначе правый край обрезается overflow области сессии. */
   bottom: calc(100% + 6px);
-  left: 0;
-  width: 300px;
+  right: 0;
+  width: min(300px, calc(100vw - 32px));
   padding: 6px;
   background: var(--glass-panel);
   border: 1px solid var(--border);
@@ -124,6 +128,18 @@ async function choose(mode: PermissionMode): Promise<void> {
   flex-direction: column;
   gap: 2px;
   z-index: 31;
+  transform-origin: bottom right;
+}
+
+.mode-pop-enter-active,
+.mode-pop-leave-active {
+  transition: opacity 0.16s ease, transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.mode-pop-enter-from,
+.mode-pop-leave-to {
+  opacity: 0;
+  transform: translateY(6px) scale(0.98);
 }
 
 .mode-item {

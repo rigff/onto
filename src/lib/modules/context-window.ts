@@ -23,3 +23,14 @@ export function contextWindowForModel(modelName?: string): number | undefined {
   const option = findModelOptionByResolved(modelName);
   return parseContextWindowSuffix(option?.resolvedModel);
 }
+
+/** Компактная запись числа токенов: 950, 25.2k, 1M. */
+export function formatTokenCount(count: number): string {
+  if (count >= 1_000_000) return `${trimTrailingZero((count / 1_000_000).toFixed(1))}M`;
+  if (count >= 1000) return `${trimTrailingZero((count / 1000).toFixed(1))}k`;
+  return String(count);
+}
+
+function trimTrailingZero(value: string): string {
+  return value.endsWith(".0") ? value.slice(0, -2) : value;
+}

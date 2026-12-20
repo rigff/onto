@@ -34,6 +34,13 @@ pub enum HistoryItem {
         #[serde(rename = "timestampMs")]
         timestamp_ms: Option<i64>,
     },
+    /// Вывод локальной слеш-команды CLI (system/local_command): это не ответ
+    /// модели, а stdout команды, поэтому фронтенд показывает его как есть.
+    CommandOutput {
+        text: String,
+        #[serde(rename = "timestampMs")]
+        timestamp_ms: Option<i64>,
+    },
     Thinking {
         text: String,
         #[serde(rename = "timestampMs")]
@@ -65,6 +72,7 @@ impl HistoryItem {
         match self {
             HistoryItem::User { timestamp_ms: slot, .. }
             | HistoryItem::Assistant { timestamp_ms: slot, .. }
+            | HistoryItem::CommandOutput { timestamp_ms: slot, .. }
             | HistoryItem::Thinking { timestamp_ms: slot, .. }
             | HistoryItem::ToolUse { timestamp_ms: slot, .. }
             | HistoryItem::ToolResult { timestamp_ms: slot, .. } => *slot = timestamp_ms,
@@ -83,6 +91,15 @@ pub struct SessionHistory {
     /// Имя модели последнего вызова: по нему фронтенд узнает размер окна.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_model: Option<String>,
+    /// Разбивка последнего вызова: некэшированный вход.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_input: Option<u64>,
+    /// Токены, прочитанные из кэша.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_cache_read: Option<u64>,
+    /// Токены, записанные в кэш.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_cache_creation: Option<u64>,
 }
 
 /// Параметры запуска процесса Claude для сессии.

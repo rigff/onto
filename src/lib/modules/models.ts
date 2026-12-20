@@ -66,12 +66,15 @@ export function findModelOption(value: string): ModelOption | undefined {
   );
 }
 
-/** Опция каталога по реальному имени модели; суффикс контекста не важен. */
+/** Опция каталога по реальному имени модели; суффикс контекста не важен.
+ *  Если имя совпало у нескольких опций, берем явный алиас, а не "default":
+ *  "default" следует за настройками CLI, а сессии нужна закрепленная модель. */
 export function findModelOptionByResolved(resolvedModel: string): ModelOption | undefined {
   const base = (name: string): string => name.replace(/\[[^\]]*\]\s*$/, "").trim().toLowerCase();
   const target = base(resolvedModel);
   if (!target) return undefined;
-  return modelCatalog.value.find((model) => base(model.resolvedModel) === target);
+  const matches = modelCatalog.value.filter((model) => base(model.resolvedModel) === target);
+  return matches.find((model) => model.value !== DEFAULT_MODEL_VALUE) ?? matches[0];
 }
 
 function toOption(item: Record<string, unknown>): ModelOption {

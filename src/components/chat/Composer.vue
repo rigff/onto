@@ -340,8 +340,9 @@ async function restoreCaretAfterRecording(): Promise<void> {
 <template>
   <div class="composer">
     <div v-if="errorMessage" class="composer-error">{{ errorMessage }}</div>
-    <div v-if="hasSuggestions" ref="suggestions" class="suggestions">
-      <template v-if="slashVisible">
+    <Transition name="panel-pop">
+      <div v-if="hasSuggestions" ref="suggestions" class="suggestions">
+        <template v-if="slashVisible">
         <button
           v-for="(command, index) in slashSuggestions"
           :key="command.name"
@@ -375,7 +376,8 @@ async function restoreCaretAfterRecording(): Promise<void> {
           <span class="suggestion-name">{{ path }}</span>
         </button>
       </template>
-    </div>
+      </div>
+    </Transition>
     <div v-if="attachments.length > 0" class="attachments">
       <div v-for="image in attachments" :key="image.id" class="attachment">
         <img :src="image.dataUrl" class="attachment-image" />
@@ -384,10 +386,12 @@ async function restoreCaretAfterRecording(): Promise<void> {
         </button>
       </div>
     </div>
-    <div v-if="shellMode" class="shell-hint">
-      <Icon class="row-icon" name="terminal" :size="13" />
-      <span>Shell-команда: выполнится локально в каталоге сессии, вывод увидит Claude</span>
-    </div>
+    <Transition name="panel-pop">
+      <div v-if="shellMode" class="shell-hint">
+        <Icon class="row-icon" name="terminal" :size="13" />
+        <span>Shell-команда: выполнится локально в каталоге сессии, вывод увидит Claude</span>
+      </div>
+    </Transition>
     <div class="composer-row">
       <button class="attach" title="Прикрепить изображение" @click="addFromDialog">
         <Icon name="image" :size="18" />
@@ -748,5 +752,17 @@ async function restoreCaretAfterRecording(): Promise<void> {
   to {
     transform: rotate(360deg);
   }
+}
+
+/* Подсказки и плашка shell-режима появляются мягко, а не рывком. */
+.panel-pop-enter-active,
+.panel-pop-leave-active {
+  transition: opacity 0.16s ease, transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.panel-pop-enter-from,
+.panel-pop-leave-to {
+  opacity: 0;
+  transform: translateY(6px);
 }
 </style>

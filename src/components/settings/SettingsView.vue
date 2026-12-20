@@ -3,6 +3,8 @@ import { onMounted, ref } from "vue";
 import { getVersion } from "@tauri-apps/api/app";
 
 import ThemeSection from "./ThemeSection.vue";
+import ActivitySection from "./ActivitySection.vue";
+import StatusBarSection from "./StatusBarSection.vue";
 import VoiceModelsDialog from "./VoiceModelsDialog.vue";
 import VoiceModelsSetting from "./VoiceModelsSetting.vue";
 
@@ -29,6 +31,8 @@ onMounted(() => {
     <div class="settings-body">
       <div class="settings-content">
         <ThemeSection />
+        <ActivitySection />
+        <StatusBarSection />
         <VoiceModelsSetting @open="voiceModelsDialogOpen = true" />
       </div>
     </div>

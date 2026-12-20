@@ -71,6 +71,26 @@ export function normalizeCommandText(text: string): string {
   return text.trim().replace(/\s+/g, " ");
 }
 
+export interface LocalSlashCommand {
+  /** Имя со слэшем: "/model". */
+  name: string;
+  args: string;
+  raw: string;
+}
+
+// Команды, которые Onto выполняет сама, не ставя в очередь CLI.
+const LOCAL_COMMAND_NAMES: ReadonlySet<string> = new Set(["/model", "/context", "/rename"]);
+
+/** Разбор ввода локальной слеш-команды; null для всего остального. */
+export function parseLocalSlashCommand(text: string): LocalSlashCommand | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/") || trimmed.includes("\n")) return null;
+  const match = /^(\/\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+  const name = match?.[1];
+  if (!name || !LOCAL_COMMAND_NAMES.has(name)) return null;
+  return { name, args: (match?.[2] ?? "").trim(), raw: trimmed };
+}
+
 /** Ответ на initialize несет авторитетный каталог команд с описаниями. */
 export function applyInitializeResponse(requestId: string | undefined, payload: unknown): void {
   if (!requestId?.startsWith("initialize-")) return;

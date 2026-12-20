@@ -80,13 +80,17 @@ const tooltip = computed(() => {
 
 .tab-dot.working {
   background: var(--accent);
-  animation: pulse 1.2s ease-in-out infinite;
 }
 
-/* Сессия ждет ответа на вопрос или разрешение. */
+/* Мягко пульсирует только активная вкладка; у остальных точка статична. */
+.tab.active .tab-dot.working {
+  animation: pulse 2.2s ease-in-out infinite;
+}
+
+/* Сессия ждет ответа на вопрос или разрешение: спокойный заметный пульс. */
 .tab-dot.question {
   background: var(--warning);
-  animation: pulse 1.6s ease-in-out infinite;
+  animation: pulse 2.4s ease-in-out infinite;
 }
 
 .tab-dot.done {
@@ -117,7 +121,7 @@ const tooltip = computed(() => {
 
 @keyframes pulse {
   50% {
-    opacity: 0.3;
+    opacity: 0.35;
   }
 }
 </style>

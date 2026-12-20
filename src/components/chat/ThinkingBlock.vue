@@ -18,6 +18,13 @@ const expanded = ref(false);
       <span v-if="message.durationMs !== undefined" class="thinking-duration">
         {{ formatDuration(message.durationMs) }}
       </span>
+      <span
+        v-if="message.thinkingTokens"
+        class="thinking-tokens"
+        title="Оценка токенов размышлений"
+      >
+        {{ message.thinkingTokens }} ток.
+      </span>
       <span class="thinking-size">{{ message.text.length }} симв.</span>
       <span v-if="message.timestampMs && !message.streaming" class="message-time">
         {{ formatClock(message.timestampMs) }}
@@ -50,8 +57,14 @@ const expanded = ref(false);
   font-variant-numeric: tabular-nums;
 }
 
+.thinking-tokens {
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
 .thinking-size {
   color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
 }
 
 .message-time {

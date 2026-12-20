@@ -15,6 +15,7 @@ interface HistoryTimestamps {
 export type HistoryItem =
   | ({ kind: "user"; text: string; images?: string[] } & HistoryTimestamps)
   | ({ kind: "assistant"; text: string } & HistoryTimestamps)
+  | ({ kind: "command_output"; text: string } & HistoryTimestamps)
   | ({ kind: "thinking"; text: string } & HistoryTimestamps)
   | ({ kind: "tool_use"; name: string; input: unknown; toolUseId?: string | null } & HistoryTimestamps)
   | ({ kind: "tool_result"; text: string; isError: boolean; toolUseId?: string | null } & HistoryTimestamps);
@@ -42,6 +43,16 @@ export interface TurnStats {
   durationMs?: number;
 }
 
+/** Разбивка контекста последнего вызова модели по видам токенов. */
+export interface ContextBreakdown {
+  /** Некэшированный вход. */
+  input: number;
+  /** Токены, прочитанные из кэша. */
+  cacheRead: number;
+  /** Токены, записанные в кэш. */
+  cacheCreation: number;
+}
+
 /** Отображаемое сообщение в чате. */
 export interface DisplayMessage {
   id: string;
@@ -53,6 +64,7 @@ export interface DisplayMessage {
     | "tool_result"
     | "notification"
     | "command"
+    | "command_output"
     | "shell_command"
     | "shell";
   text: string;
@@ -68,8 +80,12 @@ export interface DisplayMessage {
   toolUseId?: string;
   /** Когда сообщение появилось в чате (мс UNIX-эпохи). */
   timestampMs?: number;
-  /** Длительность: размышления, выполнение инструмента. */
+  /** Длительность: размышления, выполнение инструмента, ответ хода. */
   durationMs?: number;
+  /** Стоимость ответа из result (показывается при включенной настройке). */
+  costUsd?: number;
+  /** Оценка токенов размышлений из потока CLI. */
+  thinkingTokens?: number;
   /** Код возврата локальной shell-команды (ненулевой - ошибка). */
   exitCode?: number;
 }
@@ -141,6 +157,9 @@ export interface SessionTab {
   model?: string;
   /** Значение из каталога моделей, выбранное для сессии ("sonnet", "default"). */
   modelChoice?: string;
+  /** Модель сменили посреди хода: CLI применит выбор со следующего хода,
+   *  поэтому старая модель в message_start текущего - не расхождение. */
+  modelSwitchWhileBusy?: boolean;
   permissionMode?: string;
   /** Процесс запущен с флагом, разрешающим режим "без подтверждений". */
   allowBypassPermissions?: boolean;
@@ -150,6 +169,8 @@ export interface SessionTab {
   thinkingTokens?: number;
   /** Размер контекста по последнему вызову модели (input плюс кэш). */
   contextUsed?: number;
+  /** Разбивка контекста последнего вызова по видам токенов. */
+  contextBreakdown?: ContextBreakdown;
   /** Модель последнего вызова: по ней определяется размер окна контекста. */
   contextModel?: string;
   /** Окно контекста из result.modelUsage, если уже приходил. */

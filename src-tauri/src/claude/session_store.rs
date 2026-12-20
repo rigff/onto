@@ -142,6 +142,9 @@ fn parse_session_history_file_with_chunk(path: &Path, chunk_bytes: usize) -> std
     let mut collected = 0usize;
     let mut context_used: Option<u64> = None;
     let mut context_model: Option<String> = None;
+    let mut context_input: Option<u64> = None;
+    let mut context_cache_read: Option<u64> = None;
+    let mut context_cache_creation: Option<u64> = None;
     read_tail_lines(path, chunk_bytes, |line| {
         // Служебные строки (progress, snapshot) пропускаем без разбора JSON.
         let Some(line_type) = declared_line_type(line) else { return true };
@@ -150,10 +153,15 @@ fn parse_session_history_file_with_chunk(path: &Path, chunk_bytes: usize) -> std
         }
         let Ok(value) = serde_json::from_slice::<Value>(line) else { return true };
         // Идем от новых строк к старым: первый найденный usage - последний вызов.
-        if let Some((used, model)) = context_usage_from_line(&value) {
-            context_used.get_or_insert(used);
+        if let Some(usage) = context_usage_from_line(&value) {
+            if context_used.is_none() {
+                context_input = Some(usage.input);
+                context_cache_read = Some(usage.cache_read);
+                context_cache_creation = Some(usage.cache_creation);
+            }
+            context_used.get_or_insert(usage.used);
             if context_model.is_none() {
-                context_model = model;
+                context_model = usage.model;
             }
         }
         let timestamp_ms = value.get("timestamp").and_then(Value::as_str).and_then(parse_timestamp_ms);
@@ -176,7 +184,14 @@ fn parse_session_history_file_with_chunk(path: &Path, chunk_bytes: usize) -> std
         let excess = items.len() - HISTORY_ITEM_MAX;
         items.drain(..excess);
     }
-    Ok(SessionHistory { items, context_used, context_model })
+    Ok(SessionHistory {
+        items,
+        context_used,
+        context_model,
+        context_input,
+        context_cache_read,
+        context_cache_creation,
+    })
 }
 
 /// Отдает непустые строки файла от конца к началу; false из visit - стоп.
@@ -276,9 +291,19 @@ fn read_type_value(line: &[u8], mut index: usize) -> Option<&str> {
     std::str::from_utf8(&line[start..end]).ok()
 }
 
+/// Usage последнего вызова модели в основном потоке: суммарный контекст,
+/// разбивка по видам токенов и имя модели.
+struct ContextUsage {
+    used: u64,
+    model: Option<String>,
+    input: u64,
+    cache_read: u64,
+    cache_creation: u64,
+}
+
 /// Токены последнего вызова модели в основном потоке (input плюс кэш):
 /// sidechain-строки субагентов и синтетические сообщения без usage не в счет.
-fn context_usage_from_line(line: &Value) -> Option<(u64, Option<String>)> {
+fn context_usage_from_line(line: &Value) -> Option<ContextUsage> {
     if line.get("type").and_then(Value::as_str) != Some("assistant") {
         return None;
     }
@@ -292,13 +317,20 @@ fn context_usage_from_line(line: &Value) -> Option<(u64, Option<String>)> {
     }
     let usage = message.get("usage")?;
     let tokens = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-    let used = tokens("input_tokens")
-        + tokens("cache_read_input_tokens")
-        + tokens("cache_creation_input_tokens");
+    let input = tokens("input_tokens");
+    let cache_read = tokens("cache_read_input_tokens");
+    let cache_creation = tokens("cache_creation_input_tokens");
+    let used = input + cache_read + cache_creation;
     if used == 0 {
         return None;
     }
-    Some((used, model.map(str::to_string)))
+    Some(ContextUsage {
+        used,
+        model: model.map(str::to_string),
+        input,
+        cache_read,
+        cache_creation,
+    })
 }
 
 /// Удаляет транскрипт сессии и её служебную папку (субагенты) с диска.
@@ -437,8 +469,9 @@ fn history_items_from_line(line: &Value) -> Vec<HistoryItem> {
     }
 }
 
-/// system-строка local_command несет вывод слеш-команды (/context, /model):
-/// отдаем его текстом ассистента, чтобы история совпадала с живым чатом.
+/// system-строка local_command несет вывод слеш-команды (/config, /model):
+/// отдаем его отдельным видом "вывод команды", а не ответом модели, иначе
+/// markdown схлопывает переносы строк и съедает угловые скобки вроде <value>.
 fn history_items_from_system(line: &Value) -> Vec<HistoryItem> {
     if line.get("subtype").and_then(Value::as_str) != Some("local_command") {
         return Vec::new();
@@ -452,7 +485,7 @@ fn history_items_from_system(line: &Value) -> Vec<HistoryItem> {
     if output.trim().is_empty() {
         return Vec::new();
     }
-    vec![HistoryItem::Assistant {
+    vec![HistoryItem::CommandOutput {
         text: output.trim().to_string(),
         timestamp_ms: None,
     }]
@@ -675,15 +708,38 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert_eq!(history.context_used, Some(250));
         assert_eq!(history.context_model.as_deref(), Some("m"));
+        assert_eq!(history.context_input, Some(250));
+        assert_eq!(history.context_cache_read, Some(0));
+        assert_eq!(history.context_cache_creation, Some(0));
         assert_eq!(history.items.len(), 4);
         assert_eq!(user_text(&history.items[0]), Some("привет"));
         assert!(history.items.iter().all(|item| match item {
             HistoryItem::User { timestamp_ms, .. }
             | HistoryItem::Assistant { timestamp_ms, .. }
+            | HistoryItem::CommandOutput { timestamp_ms, .. }
             | HistoryItem::Thinking { timestamp_ms, .. }
             | HistoryItem::ToolUse { timestamp_ms, .. }
             | HistoryItem::ToolResult { timestamp_ms, .. } => timestamp_ms.is_some(),
         }));
+    }
+
+    #[test]
+    fn history_local_command_output_keeps_its_own_kind_and_lines() {
+        let path = temp_history_path("local-command");
+        let line = r#"{"type":"system","subtype":"local_command","timestamp":"2026-12-19T23:50:31.561Z","content":"<local-command-stdout>Usage: /config key=value\n  language=<value>\n</local-command-stdout>"}"#;
+        fs::write(&path, line).unwrap();
+        let history = parse_session_history_file(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(history.items.len(), 1);
+        let serialized = serde_json::to_value(&history.items[0]).unwrap();
+        assert_eq!(serialized["kind"], "command_output");
+        match &history.items[0] {
+            HistoryItem::CommandOutput { text, timestamp_ms } => {
+                assert_eq!(text, "Usage: /config key=value\n  language=<value>");
+                assert!(timestamp_ms.is_some());
+            }
+            other => panic!("ожидался CommandOutput, получено {other:?}"),
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ import { sidebarFocusRequest } from "../../lib/composables/useSidebarVisibility"
 import { groupSessionsByFolder } from "../../lib/modules/session-groups";
 import { focusComposer } from "../../lib/modules/ui-focus";
 import {
+  createSession,
   openSession,
   recentSessions,
   refreshRecentSessions,
@@ -84,6 +85,11 @@ function openGroupFolder(cwd: string): void {
   void openInExplorer(cwd).catch((error: unknown) => {
     console.error("[onto] Не удалось открыть папку:", error);
   });
+}
+
+/** Создает новую сессию в папке группы и ставит фокус в поле ввода. */
+function createGroupSession(cwd: string): void {
+  void createSession(cwd).then(() => focusComposer());
 }
 
 const clockFormatter = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" });
@@ -231,6 +237,13 @@ function onKeydown(event: KeyboardEvent): void {
             />
             <span class="group-folder">{{ group.folder }}</span>
             <span class="group-count">{{ group.sessions.length }}</span>
+          </button>
+          <button
+            class="group-new"
+            title="Новая сессия в этой папке"
+            @click.stop="createGroupSession(group.cwd)"
+          >
+            <Icon name="plus" :size="14" />
           </button>
           <button
             class="group-open"
@@ -391,11 +404,11 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 /* При наведении на папку шарик со счетчиком отъезжает влево, а на его
-   месте у правого края выплывает иконка открытия проводника. */
+   месте у правого края выплывают кнопки новой сессии и открытия проводника. */
+.group-new,
 .group-open {
   position: absolute;
   top: 50%;
-  right: 4px;
   display: inline-flex;
   align-items: center;
   padding: 5px;
@@ -409,7 +422,17 @@ function onKeydown(event: KeyboardEvent): void {
   transition: opacity 0.15s ease, transform 0.15s ease, color 0.15s ease, background 0.15s ease;
 }
 
+.group-open {
+  right: 4px;
+}
+
+.group-new {
+  right: 32px;
+}
+
+.group-row:hover .group-new,
 .group-row:hover .group-open,
+.group-row:has(.group-new:focus-visible) .group-new,
 .group-row:has(.group-open:focus-visible) .group-open {
   opacity: 1;
   pointer-events: auto;
@@ -417,10 +440,12 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 .group-row:hover .group-count,
+.group-row:has(.group-new:focus-visible) .group-count,
 .group-row:has(.group-open:focus-visible) .group-count {
-  transform: translateX(-24px);
+  transform: translateX(-52px);
 }
 
+.group-new:hover,
 .group-open:hover {
   color: var(--text);
   background: var(--hover-strong);

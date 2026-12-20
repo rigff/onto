@@ -3,11 +3,13 @@ import { onMounted, ref } from "vue";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import { loadHomeDir } from "../../lib/modules/home-dir";
-import { createSession, newSessionDialogOpen } from "../../lib/modules/session-manager";
+import {
+  createSession,
+  LAST_NEW_SESSION_CWD_KEY,
+  newSessionDialogOpen,
+} from "../../lib/modules/session-manager";
 
-const LAST_CWD_KEY = "onto.last-cwd";
-
-const cwd = ref(localStorage.getItem(LAST_CWD_KEY) ?? "");
+const cwd = ref(localStorage.getItem(LAST_NEW_SESSION_CWD_KEY) ?? "");
 
 onMounted(async () => {
   // Без сохраненного каталога подставляем домашний: подходит для обеих ОС.
@@ -24,7 +26,6 @@ async function pickFolder(): Promise<void> {
 async function create(): Promise<void> {
   const trimmed = cwd.value.trim();
   if (!trimmed) return;
-  localStorage.setItem(LAST_CWD_KEY, trimmed);
   await createSession(trimmed);
 }
 </script>

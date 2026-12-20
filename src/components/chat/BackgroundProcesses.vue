@@ -4,6 +4,7 @@ import { computed, ref } from "vue";
 import { clearFinishedBackgroundTasks } from "../../lib/modules/session-manager";
 import type { BackgroundTask, SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import RollingCount from "../ui/RollingCount.vue";
 import BackgroundTaskItem from "./BackgroundTaskItem.vue";
 
 const props = defineProps<{ tab: SessionTab }>();
@@ -62,43 +63,47 @@ function emptyLabel(): string {
     >
       <span v-if="activeCount > 0" class="bg-live-dot" />
       <Icon name="terminal" :size="13" />
-      <span class="bg-count">{{ tab.backgroundTasks.length }}</span>
+      <span class="bg-count"><RollingCount :value="tab.backgroundTasks.length" /></span>
     </button>
-    <div v-if="open" class="bg-backdrop" @click="open = false" />
-    <div v-if="open" class="bg-popover">
-      <div class="popover-header">
-        <span class="popover-title">Фоновые процессы</span>
-        <button
-          v-if="finishedCount > 0"
-          class="clear-finished"
-          title="Убрать завершенные из списка"
-          @click="clearFinishedBackgroundTasks(tab.id)"
-        >
-          Очистить завершенные
-        </button>
+    <Transition name="bg-fade">
+      <div v-if="open" class="bg-backdrop" @click="open = false" />
+    </Transition>
+    <Transition name="bg-pop">
+      <div v-if="open" class="bg-popover">
+        <div class="popover-header">
+          <span class="popover-title">Фоновые процессы</span>
+          <button
+            v-if="finishedCount > 0"
+            class="clear-finished"
+            title="Убрать завершенные из списка"
+            @click="clearFinishedBackgroundTasks(tab.id)"
+          >
+            Очистить завершенные
+          </button>
+        </div>
+        <div class="filter-row">
+          <button
+            v-for="item in FILTERS"
+            :key="item.value"
+            class="filter-chip"
+            :class="{ active: filter === item.value }"
+            @click="filter = item.value"
+          >
+            {{ item.label }} {{ countFor(item.value) }}
+          </button>
+        </div>
+        <div class="popover-list">
+          <BackgroundTaskItem
+            v-for="task in visibleTasks"
+            :key="task.id"
+            :tab-id="tab.id"
+            :task="task"
+            :process-alive="tab.running"
+          />
+          <p v-if="visibleTasks.length === 0" class="popover-empty">{{ emptyLabel() }}</p>
+        </div>
       </div>
-      <div class="filter-row">
-        <button
-          v-for="item in FILTERS"
-          :key="item.value"
-          class="filter-chip"
-          :class="{ active: filter === item.value }"
-          @click="filter = item.value"
-        >
-          {{ item.label }} {{ countFor(item.value) }}
-        </button>
-      </div>
-      <div class="popover-list">
-        <BackgroundTaskItem
-          v-for="task in visibleTasks"
-          :key="task.id"
-          :tab-id="tab.id"
-          :task="task"
-          :process-alive="tab.running"
-        />
-        <p v-if="visibleTasks.length === 0" class="popover-empty">{{ emptyLabel() }}</p>
-      </div>
-    </div>
+    </Transition>
   </div>
 </template>
 
@@ -139,7 +144,7 @@ function emptyLabel(): string {
   height: 6px;
   border-radius: 50%;
   background: var(--accent);
-  animation: pulse 1.2s ease-in-out infinite;
+  animation: pulse 2.4s ease-in-out infinite;
 }
 
 .bg-count {
@@ -165,6 +170,28 @@ function emptyLabel(): string {
   border: 1px solid var(--border);
   border-radius: 12px;
   box-shadow: var(--shadow);
+  transform-origin: bottom right;
+}
+
+.bg-pop-enter-active,
+.bg-pop-leave-active {
+  transition: opacity 0.16s ease, transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.bg-pop-enter-from,
+.bg-pop-leave-to {
+  opacity: 0;
+  transform: translateY(6px) scale(0.98);
+}
+
+.bg-fade-enter-active,
+.bg-fade-leave-active {
+  transition: opacity 0.15s ease;
+}
+
+.bg-fade-enter-from,
+.bg-fade-leave-to {
+  opacity: 0;
 }
 
 .popover-header {
@@ -242,7 +269,7 @@ function emptyLabel(): string {
 
 @keyframes pulse {
   50% {
-    opacity: 0.3;
+    opacity: 0.35;
   }
 }
 </style>

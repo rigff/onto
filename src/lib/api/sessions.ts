@@ -19,6 +19,9 @@ export interface SessionHistory {
   items: HistoryItem[];
   contextUsed?: number;
   contextModel?: string;
+  contextInput?: number;
+  contextCacheRead?: number;
+  contextCacheCreation?: number;
 }
 
 /** История сессии для показа в чате при возобновлении. */

@@ -77,6 +77,15 @@ function unresolvedToolName(tab: SessionTab): string | null {
 }
 
 export function formatElapsed(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  const total = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes}m ${total % 60}s`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ${minutes % 60}m`;
+  const days = Math.floor(hours / 24);
+  if (days < 365) return `${days}d ${hours % 24}h`;
+  const years = Math.floor(days / 365);
+  if (years > 9999) return ">9999y";
+  return `${years}y ${days - years * 365}d`;
 }

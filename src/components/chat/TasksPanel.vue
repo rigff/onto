@@ -5,6 +5,7 @@ import type { IconName } from "../../lib/modules/icons";
 import { countTasks } from "../../lib/modules/task-tracker";
 import type { TaskItem } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import RollingCount from "../ui/RollingCount.vue";
 
 const props = defineProps<{ tasks: TaskItem[] }>();
 
@@ -19,21 +20,29 @@ function statusIcon(status: TaskItem["status"]): IconName {
 </script>
 
 <template>
-  <div class="tasks-panel">
-    <button class="tasks-header" @click="collapsed = !collapsed">
-      <Icon name="chevron" :size="12" :rotate="collapsed ? 0 : 90" />
-      <span>
-        {{ counts.total }} задач · {{ counts.completed }} готово ·
-        {{ counts.inProgress }} в работе · {{ counts.pending }} открыто
-      </span>
-    </button>
-    <div v-if="!collapsed" class="tasks-list">
-      <div v-for="task in tasks" :key="task.id" class="task-row" :class="task.status">
-        <span class="task-icon"><Icon :name="statusIcon(task.status)" :size="14" /></span>
-        <span class="task-subject">{{ task.subject }}</span>
+  <Transition name="panel-slide">
+    <div v-if="tasks.length > 0" class="tasks-panel">
+      <button class="tasks-header" :aria-expanded="!collapsed" @click="collapsed = !collapsed">
+        <Icon class="tasks-chevron" name="chevron" :size="12" :rotate="collapsed ? 0 : 90" />
+        <span>
+          <RollingCount :value="counts.total" /> задач ·
+          <RollingCount :value="counts.completed" /> готово ·
+          <RollingCount :value="counts.inProgress" /> в работе ·
+          <RollingCount :value="counts.pending" /> открыто
+        </span>
+      </button>
+      <div class="tasks-collapse" :class="{ open: !collapsed }">
+        <div class="tasks-collapse-inner">
+          <div class="tasks-list">
+            <div v-for="task in tasks" :key="task.id" class="task-row" :class="task.status">
+              <span class="task-icon"><Icon :name="statusIcon(task.status)" :size="14" /></span>
+              <span class="task-subject">{{ task.subject }}</span>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
-  </div>
+  </Transition>
 </template>
 
 <style scoped>
@@ -56,6 +65,37 @@ function statusIcon(status: TaskItem["status"]): IconName {
 
 .tasks-header:hover {
   color: var(--text);
+}
+
+.tasks-chevron {
+  transition: transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+/* Разворот списка: строка сетки едет от 0fr к высоте содержимого, поэтому
+   панель раскрывается плавно, без рывка layout-ом. */
+.tasks-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 0.22s cubic-bezier(0.2, 0.9, 0.3, 1),
+    opacity 0.18s ease;
+}
+
+.tasks-collapse.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.tasks-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+  transform: translateY(-4px);
+  transition: transform 0.22s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.tasks-collapse.open .tasks-collapse-inner {
+  transform: translateY(0);
 }
 
 .tasks-list {
@@ -108,5 +148,16 @@ function statusIcon(status: TaskItem["status"]): IconName {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.panel-slide-enter-active,
+.panel-slide-leave-active {
+  transition: opacity 0.16s ease, transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.panel-slide-enter-from,
+.panel-slide-leave-to {
+  opacity: 0;
+  transform: translateY(8px);
 }
 </style>

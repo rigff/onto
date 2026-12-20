@@ -95,6 +95,7 @@ export function applySessionEvent(tab: SessionTab, event: SessionEventPayload): 
       tab.turnStartedAt = undefined;
       tab.allowBypassPermissions = false;
       tab.pendingPermissionMode = undefined;
+      tab.modelSwitchWhileBusy = false;
       // Процесс умер: недоставленные сообщения очереди уже не обработаются.
       tab.queued = [];
       tab.pendingCommands = [];
@@ -200,6 +201,8 @@ interface ResultMessage {
   result?: string;
   total_cost_usd?: number;
   duration_ms?: number;
+  /** Число шагов модели в ходе: 0 у локальных команд без вызова модели. */
+  num_turns?: number;
   modelUsage?: Record<string, { contextWindow?: number }>;
 }
 
@@ -300,6 +303,10 @@ function applyStreamEvent(tab: SessionTab, streamEvent: StreamEvent): void {
 
 /** Полное сообщение приходит после стрима: финализируем блоки по порядку. */
 function applyAssistantMessage(tab: SessionTab, message: AssistantMessage): void {
+  if (message.model === "<synthetic>") {
+    applyLocalCommandOutputMessage(tab, message);
+    return;
+  }
   applyContextUsage(tab, message);
   for (const block of message.content ?? []) {
     if (block.type === "thinking") {
@@ -356,18 +363,39 @@ function applyAssistantMessage(tab: SessionTab, message: AssistantMessage): void
 }
 
 /**
+ * Вывод локальной слеш-команды (/config, /cost, ...) CLI в stream-json
+ * присылает assistant-событием с моделью "<synthetic>": это stdout команды,
+ * а не ответ модели, поэтому не пускаем его в markdown и телеметрию хода.
+ */
+function applyLocalCommandOutputMessage(tab: SessionTab, message: AssistantMessage): void {
+  const text = (message.content ?? [])
+    .filter((block) => block.type === "text" && block.text)
+    .map((block) => block.text ?? "")
+    .join("\n");
+  if (!text.trim()) return;
+  // "/model sonnet" из такого вывода тоже переключает выбор модели сессии.
+  applySetModelOutput(tab, text);
+  tab.messages.push({
+    id: `command-output-${message.id}`,
+    kind: "command_output",
+    text,
+  });
+}
+
+/**
  * Заполнение контекста - это usage одного вызова модели (input плюс кэш).
  * usage из result накапливается за все вызовы хода и для окна не годится.
  */
 function applyContextUsage(tab: SessionTab, message: AssistantMessage): void {
   const usage = message.usage;
   if (!usage) return;
-  const used =
-    (usage.input_tokens ?? 0) +
-    (usage.cache_read_input_tokens ?? 0) +
-    (usage.cache_creation_input_tokens ?? 0);
+  const input = usage.input_tokens ?? 0;
+  const cacheRead = usage.cache_read_input_tokens ?? 0;
+  const cacheCreation = usage.cache_creation_input_tokens ?? 0;
+  const used = input + cacheRead + cacheCreation;
   if (used <= 0) return;
   tab.contextUsed = used;
+  tab.contextBreakdown = { input, cacheRead, cacheCreation };
   if (message.model) tab.contextModel = message.model;
 }
 
@@ -444,6 +472,9 @@ function applySetModelOutput(tab: SessionTab, output: string): boolean {
     if (notice.resolved) tab.model = notice.resolved;
     return false;
   }
+  // Выбор не из changeModel (например, /model в самом CLI) во время хода
+  // тоже вступит в силу только со следующего.
+  if (tab.modelChoice !== option.value && tab.busy) tab.modelSwitchWhileBusy = true;
   tab.modelChoice = option.value;
   tab.model = option.resolvedModel;
   rememberSessionModel(tab.id, option.value);
@@ -461,6 +492,7 @@ function syncStreamModel(tab: SessionTab, actualModel: string): void {
   const chosen = tab.modelChoice ? findModelOption(tab.modelChoice) : undefined;
   if (chosen?.resolvedModel && sameModelName(chosen.resolvedModel, actualModel)) {
     tab.model = chosen.resolvedModel;
+    tab.modelSwitchWhileBusy = false;
     divergedModels.delete(tab);
     return;
   }
@@ -474,6 +506,9 @@ function syncStreamModel(tab: SessionTab, actualModel: string): void {
       return;
     }
   }
+  // CLI применяет set_model со следующего хода: пока идет прежний, его
+  // message_start закономерно несет старую модель, это не расхождение.
+  if (chosen && tab.modelSwitchWhileBusy) return;
   tab.model = actualModel;
   noteModelDivergence(tab, actualModel, chosen?.resolvedModel);
 }
@@ -513,7 +548,7 @@ function pushNotification(tab: SessionTab, text: string): void {
     const modelChanged = applySetModelOutput(tab, localOutput);
     tab.messages.push({
       id: `command-output-${Date.now()}-${tab.messages.length}`,
-      kind: "notification",
+      kind: "command_output",
       text: modelChanged && tab.model ? `Модель сессии: ${tab.model}` : localOutput,
     });
     return;
@@ -553,14 +588,17 @@ function applyResult(tab: SessionTab, result: ResultMessage): void {
   tab.turnStartedAt = tab.busy ? Date.now() : undefined;
   tab.outcome = result.is_error && result.subtype !== "error_during_execution" ? "error" : "done";
   tab.pendingCommands = [];
+  // Ход завершен: отложенная смена модели должна была примениться к новому.
+  tab.modelSwitchWhileBusy = false;
   // Ход завершен: неотвеченный запрос (например, после прерывания) уже неактуален.
   tab.pendingPermission = null;
   // Задачи хода закончились вместе с ним; стоп следующего хода их не тронет.
   clearToolTaskIds(tab);
-  tab.thinkingTokens = 0;
   finalizeThinking(tab);
+  tab.thinkingTokens = 0;
   finalizeText(tab);
   tab.lastTurn = extractTurnStats(result);
+  annotateTurnResult(tab, result);
   // Окно контекста приходит в modelUsage: оно переживает смену хода.
   tab.contextWindow = extractContextWindow(result.modelUsage) ?? tab.contextWindow;
   if (result.is_error) {
@@ -598,6 +636,21 @@ function extractTurnStats(result: ResultMessage): TurnStats {
     costUsd: result.total_cost_usd,
     durationMs: result.duration_ms,
   };
+}
+
+/** Итог хода (время и стоимость) подшивается к финальному ответу ассистента:
+ *  на самом сообщении это нагляднее, чем отдельным чипом в статус-баре. */
+function annotateTurnResult(tab: SessionTab, result: ResultMessage): void {
+  // У локальных команд (num_turns = 0) нет ответа модели: не помечаем чужое сообщение.
+  if (result.is_error || result.num_turns === 0) return;
+  if (result.duration_ms === undefined && result.total_cost_usd === undefined) return;
+  for (let index = tab.messages.length - 1; index >= 0; index--) {
+    const message = tab.messages[index];
+    if (!message || message.kind !== "assistant" || message.isError) continue;
+    message.durationMs = result.duration_ms;
+    message.costUsd = result.total_cost_usd;
+    return;
+  }
 }
 
 function extractContextWindow(
@@ -720,7 +773,9 @@ function handleCommandEcho(tab: SessionTab, label: string): void {
 function finalizeThinking(tab: SessionTab): void {
   if (!tab.streamingThinking) return;
   const streaming = tab.streamingThinking;
+  const tokens = tab.thinkingTokens ?? 0;
   tab.streamingThinking = null;
+  tab.thinkingTokens = 0;
   if (streaming.text.trim()) {
     const now = Date.now();
     tab.messages.push({
@@ -729,6 +784,7 @@ function finalizeThinking(tab: SessionTab): void {
       text: streaming.text,
       timestampMs: now,
       durationMs: Math.max(0, now - streaming.startedAt),
+      thinkingTokens: tokens > 0 ? tokens : undefined,
     });
   }
 }

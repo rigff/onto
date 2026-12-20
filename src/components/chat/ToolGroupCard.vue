@@ -1,22 +1,18 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 
+import { actionsLabel, errorsLabel, summarizeActivity } from "../../lib/modules/activity-summary";
 import { displayToolName } from "../../lib/modules/tool-format";
 import { formatDuration } from "../../lib/modules/timestamps";
 import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import RollingCount from "../ui/RollingCount.vue";
 import ToolResultCard from "./ToolResultCard.vue";
 import ToolUseCard from "./ToolUseCard.vue";
 
 const props = defineProps<{ items: DisplayMessage[] }>();
 
 const expanded = ref(false);
-
-interface ToolCount {
-  name: string;
-  count: number;
-  tone: string;
-}
 
 interface ToolPair {
   key: string;
@@ -50,72 +46,33 @@ const chain = computed<{ pairs: ToolPair[]; orphans: DisplayMessage[] }>(() => {
   return { pairs, orphans };
 });
 
-/** Сводка цепочки: какие инструменты и сколько раз вызывались. */
-const toolCounts = computed<ToolCount[]>(() => {
-  const counts = new Map<string, number>();
-  for (const item of props.items) {
-    if (item.kind !== "tool_use") continue;
-    const name = item.toolName ?? "tool";
-    counts.set(name, (counts.get(name) ?? 0) + 1);
-  }
-  return [...counts.entries()].map(([name, count]) => ({ name, count, tone: toneClass(name) }));
-});
-
-const actionCount = computed(() => toolCounts.value.reduce((sum, tool) => sum + tool.count, 0));
-
-/** Сколько результатов цепочки завершилось ошибкой: видно даже в свернутой группе. */
-const errorCount = computed(
-  () => props.items.filter((item) => item.kind === "tool_result" && item.isError).length,
-);
-
-/** Суммарное время инструментов цепочки (по замерам каждого вызова). */
-const totalDurationMs = computed(() =>
-  props.items.reduce((sum, item) => sum + (item.durationMs ?? 0), 0),
-);
-
-function toneClass(name: string): string {
-  if (name === "Bash") return "tone-green";
-  if (["Edit", "Write", "NotebookEdit"].includes(name)) return "tone-orange";
-  return "";
-}
-
-/** Склонение: 2 действия, 5 действий. */
-function actionsLabel(count: number): string {
-  return `${count} ${plural(count, "действие", "действия", "действий")}`;
-}
-
-/** Склонение: 1 ошибка, 2 ошибки, 5 ошибок. */
-function errorsLabel(count: number): string {
-  return `${count} ${plural(count, "ошибка", "ошибки", "ошибок")}`;
-}
-
-function plural(count: number, one: string, few: string, many: string): string {
-  const mod10 = count % 10;
-  const mod100 = count % 100;
-  if (mod10 === 1 && mod100 !== 11) return one;
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
-  return many;
-}
+/** Сводка цепочки: состав инструментов, ошибки и суммарное время. */
+const summary = computed(() => summarizeActivity(props.items));
+const toolCounts = computed(() => summary.value.toolCounts);
+const actionCount = computed(() => summary.value.actionCount);
+const errorCount = computed(() => summary.value.errorCount);
+const totalDurationMs = computed(() => summary.value.totalDurationMs);
 </script>
 
 <template>
   <div class="tool-group">
     <button class="group-header" :title="`Цепочка вызовов: ${toolCounts.map((tool) => `${tool.name} ×${tool.count}`).join(', ')}`" @click="expanded = !expanded">
       <Icon class="chevron row-icon" name="chevron" :size="12" :rotate="expanded ? 90 : 0" />
-      <span class="group-summary">
-        <template v-for="(tool, index) in toolCounts" :key="tool.name">
-          <span v-if="index > 0" class="group-sep">, </span>
+      <TransitionGroup name="group-chip" tag="span" class="group-summary">
+        <span v-for="tool in toolCounts" :key="`tool-${tool.name}`" class="group-chip">
           <span class="group-tool" :class="tool.tone">{{ displayToolName(tool.name) }}</span>
-          <span class="group-count"> ×{{ tool.count }}</span>
-        </template>
-      </span>
+          <span class="group-count"> ×<RollingCount :value="tool.count" /></span>
+        </span>
+      </TransitionGroup>
       <span class="group-total">
-        {{ actionsLabel(actionCount) }}
-        <template v-if="errorCount > 0"> · <span class="group-errors">{{ errorsLabel(errorCount) }}</span></template>
-        <template v-if="totalDurationMs > 0"> · {{ formatDuration(totalDurationMs) }}</template>
+        <RollingCount :value="actionsLabel(actionCount)" />
+        <template v-if="errorCount > 0">
+          · <span class="group-errors"><RollingCount :value="errorsLabel(errorCount)" /></span>
+        </template>
+        <template v-if="totalDurationMs > 0"> · <RollingCount :value="formatDuration(totalDurationMs)" /></template>
       </span>
     </button>
-    <div v-if="expanded" class="group-body">
+    <TransitionGroup v-if="expanded" name="group-entry" tag="div" class="group-body">
       <ToolUseCard
         v-for="pair in chain.pairs"
         :key="pair.key"
@@ -123,7 +80,7 @@ function plural(count: number, one: string, few: string, many: string): string {
         :result="pair.result"
       />
       <ToolResultCard v-for="orphan in chain.orphans" :key="orphan.id" :message="orphan" />
-    </div>
+    </TransitionGroup>
   </div>
 </template>
 
@@ -165,8 +122,32 @@ function plural(count: number, one: string, few: string, many: string): string {
   white-space: nowrap;
 }
 
-.group-sep {
+.group-chip {
+  display: inline-block;
+}
+
+.group-chip + .group-chip::before {
+  content: ", ";
   color: var(--text-faint);
+}
+
+.group-chip-enter-active {
+  transition:
+    opacity 0.18s ease,
+    transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.group-chip-enter-from {
+  opacity: 0;
+  transform: translateY(4px);
+}
+
+.group-chip-leave-active {
+  transition: opacity 0.12s ease;
+}
+
+.group-chip-leave-to {
+  opacity: 0;
 }
 
 .group-tool.tone-green {
@@ -203,6 +184,17 @@ function plural(count: number, one: string, few: string, many: string): string {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.group-entry-enter-active {
+  transition:
+    opacity 0.18s ease,
+    transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.group-entry-enter-from {
+  opacity: 0;
+  transform: translateY(6px);
 }
 
 @container (max-width: 500px) {

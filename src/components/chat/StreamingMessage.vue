@@ -3,9 +3,8 @@ import { computed } from "vue";
 
 import type { DisplayMessage, StreamingBlock } from "../../lib/types";
 import AssistantMessage from "./AssistantMessage.vue";
-import ThinkingBlock from "./ThinkingBlock.vue";
 
-const props = defineProps<{ block: StreamingBlock; kind: "assistant" | "thinking" }>();
+const props = defineProps<{ block: StreamingBlock }>();
 
 /**
  * Текст блока читается здесь, а не в MessageList: дельты стрима
@@ -13,13 +12,12 @@ const props = defineProps<{ block: StreamingBlock; kind: "assistant" | "thinking
  */
 const message = computed<DisplayMessage>(() => ({
   id: props.block.id,
-  kind: props.kind,
+  kind: "assistant",
   text: props.block.text,
   streaming: true,
 }));
 </script>
 
 <template>
-  <AssistantMessage v-if="kind === 'assistant'" :message="message" />
-  <ThinkingBlock v-else :message="message" />
+  <AssistantMessage :message="message" />
 </template>

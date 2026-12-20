@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from "vue";
 
 import { readTaskOutput } from "../../lib/api/sessions";
 import { stopBackgroundProcess } from "../../lib/modules/session-manager";
-import { formatDuration } from "../../lib/modules/timestamps";
+import { formatElapsedSeconds } from "../../lib/modules/timestamps";
 import type { BackgroundTask } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 
@@ -26,10 +26,12 @@ let clockTimer: number | undefined;
 
 const title = computed(() => props.task.description || "Фоновая команда");
 const elapsedLabel = computed(() => {
-  if (props.task.status === "running") return formatDuration(now.value - props.task.startedAt);
+  if (props.task.status === "running") return formatElapsedSeconds(now.value - props.task.startedAt);
   if (props.task.finishedAt === undefined) return null;
-  return formatDuration(props.task.finishedAt - props.task.startedAt);
+  return formatElapsedSeconds(props.task.finishedAt - props.task.startedAt);
 });
+
+const logElement = useTemplateRef<HTMLElement>("logElement");
 
 async function loadLog(): Promise<void> {
   const path = props.task.outputFile;
@@ -39,8 +41,17 @@ async function loadLog(): Promise<void> {
     return;
   }
   try {
-    logText.value = await readTaskOutput(path);
+    const text = await readTaskOutput(path);
+    // Лог обновляется по таймеру: если пользователь отмотал вверх, держим
+    // его позицию; догоняем низ только когда он и так у нижнего края.
+    const element = logElement.value;
+    const nearBottom = !element || element.scrollHeight - element.scrollTop - element.clientHeight < 32;
+    const previousScrollTop = element?.scrollTop ?? 0;
+    logText.value = text;
     logError.value = null;
+    await nextTick();
+    const target = logElement.value;
+    if (target) target.scrollTop = nearBottom ? target.scrollHeight : previousScrollTop;
   } catch (error) {
     logText.value = null;
     logError.value = error instanceof Error ? error.message : String(error);
@@ -132,7 +143,7 @@ async function stop(): Promise<void> {
     <div v-if="expanded" class="task-log-wrap">
       <pre v-if="logError" class="task-log error">{{ logError }}</pre>
       <pre v-else-if="logText === null" class="task-log">Загрузка...</pre>
-      <pre v-else class="task-log">{{ logText || "(лог пока пуст)" }}</pre>
+      <pre v-else ref="logElement" class="task-log">{{ logText || "(лог пока пуст)" }}</pre>
     </div>
   </div>
 </template>
@@ -185,7 +196,7 @@ async function stop(): Promise<void> {
 
 .task-dot.running {
   background: var(--accent);
-  animation: pulse 1.2s ease-in-out infinite;
+  animation: pulse 2.4s ease-in-out infinite;
 }
 
 .task-dot.completed {
@@ -260,7 +271,7 @@ async function stop(): Promise<void> {
 
 @keyframes pulse {
   50% {
-    opacity: 0.3;
+    opacity: 0.35;
   }
 }
 </style>
