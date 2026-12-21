@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 
 import { formatModelSize, type VoiceModelRow } from "../../lib/modules/voice-models";
 import Icon from "../ui/Icon.vue";
@@ -15,6 +15,14 @@ const props = defineProps<{
 const emit = defineEmits<{ download: []; select: []; remove: [] }>();
 
 const sizeLabel = computed(() => formatModelSize(props.row.sizeBytes));
+
+/** Удаление файла модели необратимо: подтверждаем прямо в строке. */
+const confirmingRemove = ref(false);
+
+function confirmRemove(): void {
+  confirmingRemove.value = false;
+  emit("remove");
+}
 </script>
 
 <template>
@@ -54,11 +62,26 @@ const sizeLabel = computed(() => formatModelSize(props.row.sizeBytes));
         >
           Применить
         </button>
+        <template v-if="confirmingRemove">
+          <span class="delete-confirm-text">Удалить?</span>
+          <button
+            class="delete-confirm-cancel"
+            :disabled="busy"
+            @click="confirmingRemove = false"
+          >
+            Отмена
+          </button>
+          <button class="delete-confirm-apply" :disabled="busy" @click="confirmRemove">
+            Удалить
+          </button>
+        </template>
         <button
+          v-else
           class="delete-button"
           :disabled="busy"
+          :aria-label="`Удалить модель ${row.code} с диска`"
           title="Удалить с диска"
-          @click="emit('remove')"
+          @click="confirmingRemove = true"
         >
           <Icon
             :name="deleting ? 'refresh' : 'trash'"
@@ -179,6 +202,31 @@ const sizeLabel = computed(() => formatModelSize(props.row.sizeBytes));
 }
 
 .delete-button:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.delete-confirm-text {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.delete-confirm-cancel,
+.delete-confirm-apply {
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.delete-confirm-cancel {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-dim);
+}
+
+.delete-confirm-apply {
+  border: 1px solid var(--danger);
   background: var(--danger-soft);
   color: var(--danger);
 }

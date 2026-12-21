@@ -18,6 +18,27 @@ pub struct ImageAttachment {
     pub data: String,
 }
 
+/// Откуда пришло сообщение пользователя: удаленный веб-клиент (адрес и
+/// браузер). У сообщений из локального окна происхождения нет.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageOrigin {
+    pub ip: String,
+    pub user_agent: String,
+}
+
+/// Цифры сжатия контекста из system-события compact_boundary.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactStats {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
 /// Один отображаемый элемент истории сессии.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -26,6 +47,9 @@ pub enum HistoryItem {
         text: String,
         /// Изображения сообщения как data URL для <img> во фронтенде.
         images: Vec<String>,
+        /// Удаленный клиент, отправивший сообщение; None - локальное окно.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        origin: Option<MessageOrigin>,
         #[serde(rename = "timestampMs")]
         timestamp_ms: Option<i64>,
     },
@@ -38,6 +62,15 @@ pub enum HistoryItem {
     /// модели, а stdout команды, поэтому фронтенд показывает его как есть.
     CommandOutput {
         text: String,
+        #[serde(rename = "timestampMs")]
+        timestamp_ms: Option<i64>,
+    },
+    /// Резюме контекста после /compact (isCompactSummary): служебный контекст,
+    /// а не реплика пользователя; фронтенд показывает его свернутой карточкой.
+    CompactSummary {
+        text: String,
+        #[serde(rename = "compactStats", skip_serializing_if = "Option::is_none")]
+        compact_stats: Option<CompactStats>,
         #[serde(rename = "timestampMs")]
         timestamp_ms: Option<i64>,
     },
@@ -73,6 +106,7 @@ impl HistoryItem {
             HistoryItem::User { timestamp_ms: slot, .. }
             | HistoryItem::Assistant { timestamp_ms: slot, .. }
             | HistoryItem::CommandOutput { timestamp_ms: slot, .. }
+            | HistoryItem::CompactSummary { timestamp_ms: slot, .. }
             | HistoryItem::Thinking { timestamp_ms: slot, .. }
             | HistoryItem::ToolUse { timestamp_ms: slot, .. }
             | HistoryItem::ToolResult { timestamp_ms: slot, .. } => *slot = timestamp_ms,

@@ -30,10 +30,15 @@ export type IconName =
   | "settings"
   | "download"
   | "folderOpen"
+  | "smartphone"
   | "asterisk";
 
 /** Каждая иконка - список path-элементов (несколько субпутей допустимы). */
 export const ICON_PATHS: Record<IconName, string[]> = {
+  smartphone: [
+    "M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z",
+    "M12 18h.01",
+  ],
   mic: [
     "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z",
     "M19 10v2a7 7 0 0 1-14 0v-2",

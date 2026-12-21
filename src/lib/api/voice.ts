@@ -1,4 +1,5 @@
 import { call } from "./call";
+import { fetchModelBytes } from "./transport";
 
 /** Готовность голосовых моделей на диске. */
 export interface VoiceModelStatus {
@@ -35,7 +36,7 @@ export function deleteVoiceModel(code: string): Promise<VoiceModelStatus> {
   return call<VoiceModelStatus>("delete_voice_model", { code });
 }
 
-/** Байты файла модели или VAD; Tauri отдает результат как ArrayBuffer. */
+/** Байты файла модели или VAD: в окне через IPC, в браузере - HTTP-потоком. */
 export function loadModelBytes(name: string): Promise<ArrayBuffer> {
-  return call<ArrayBuffer>("load_model_bytes", { name });
+  return fetchModelBytes(name);
 }

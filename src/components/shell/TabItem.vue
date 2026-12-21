@@ -19,32 +19,33 @@ const tooltip = computed(() => {
 </script>
 
 <template>
-  <button
-    class="tab"
-    :class="{ active, preview: !tab.pinned }"
-    :title="tooltip"
-    @click="$emit('activate')"
-  >
-    <span class="tab-dot" :class="status" />
-    <span class="tab-title">{{ tab.title }}</span>
-    <span class="tab-close" title="Закрыть сессию" @click.stop="$emit('close')">
+  <div class="tab" :class="{ active, preview: !tab.pinned }" :title="tooltip">
+    <button class="tab-main" @click="$emit('activate')">
+      <span class="tab-dot" :class="status" />
+      <span class="tab-title">{{ tab.title }}</span>
+    </button>
+    <button
+      class="tab-close"
+      :aria-label="`Закрыть вкладку «${tab.title}»`"
+      title="Закрыть сессию"
+      @click.stop="$emit('close')"
+    >
       <Icon name="x" :size="12" />
-    </span>
-  </button>
+    </button>
+  </div>
 </template>
 
 <style scoped>
 .tab {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  border: none;
   border-radius: 12px;
   background: transparent;
   color: var(--text-dim);
   white-space: nowrap;
   max-width: 240px;
+  min-width: 0;
+  flex-shrink: 0;
 }
 
 .tab:hover {
@@ -52,15 +53,39 @@ const tooltip = computed(() => {
 }
 
 /* Фокус с клавиатуры: кольцо внутрь пилюли, не вокруг всей строки. */
-.tab:focus-visible {
-  outline: none;
+.tab:has(:focus-visible) {
   box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.tab-main,
+.tab-close {
+  background: transparent;
+  border: none;
+  color: inherit;
+}
+
+.tab-main:focus-visible,
+.tab-close:focus-visible {
+  outline: none;
+}
+
+.tab-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 4px 6px 12px;
+  min-width: 0;
+  white-space: nowrap;
 }
 
 .tab.active {
   background: var(--tab-active-bg);
   color: var(--text);
   box-shadow: var(--tab-active-shadow);
+}
+
+.tab.active:has(:focus-visible) {
+  box-shadow: var(--tab-active-shadow), inset 0 0 0 1px var(--accent-border);
 }
 
 /* Вкладка, открытая только посмотреть: закроется при переходе. */
@@ -109,9 +134,11 @@ const tooltip = computed(() => {
 .tab-close {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   color: var(--text-faint);
   border-radius: 8px;
   padding: 2px;
+  margin-right: 4px;
 }
 
 .tab-close:hover {
@@ -122,6 +149,37 @@ const tooltip = computed(() => {
 @keyframes pulse {
   50% {
     opacity: 0.35;
+  }
+}
+
+@media (max-width: 720px) {
+  .tab {
+    min-height: 42px;
+    max-width: 190px;
+    border-radius: 13px;
+    font-size: 15px;
+  }
+
+  .tab-main {
+    padding: 9px 4px 9px 12px;
+    gap: 8px;
+  }
+
+  .tab-dot {
+    width: 9px;
+    height: 9px;
+  }
+
+  /* Крестик крупнее пальца ради: площадка 34x34 внутри высоты вкладки. */
+  .tab-close {
+    padding: 11px;
+    margin: -8px -2px -8px 0;
+    border-radius: 10px;
+  }
+
+  .tab-close svg {
+    width: 15px;
+    height: 15px;
   }
 }
 </style>

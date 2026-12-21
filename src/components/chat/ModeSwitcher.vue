@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 
+import { registerOverlay } from "../../lib/modules/overlay-stack";
 import {
   PERMISSION_MODES,
   permissionModeLabel,
@@ -14,6 +15,15 @@ const props = defineProps<{ tab: SessionTab }>();
 
 const open = ref(false);
 const current = computed(() => props.tab.permissionMode ?? "default");
+
+// Открытое меню - верхний оверлей: Esc закрывает его, а не прерывает ход.
+let disposeOverlay: (() => void) | null = null;
+watch(open, (value) => {
+  disposeOverlay?.();
+  disposeOverlay = null;
+  if (value) disposeOverlay = registerOverlay(() => { open.value = false; });
+});
+onBeforeUnmount(() => disposeOverlay?.());
 
 async function choose(mode: PermissionMode): Promise<void> {
   open.value = false;
@@ -30,7 +40,7 @@ async function choose(mode: PermissionMode): Promise<void> {
       @click="open = !open"
     >
       <span class="mode-dot" />
-      {{ permissionModeLabel(current) }}
+      <span class="mode-label">{{ permissionModeLabel(current) }}</span>
       <Icon name="chevron" :size="12" :rotate="90" />
     </button>
     <div v-if="open" class="mode-backdrop" @click="open = false" />
@@ -179,5 +189,44 @@ async function choose(mode: PermissionMode): Promise<void> {
 .mode-hint {
   color: var(--text-faint);
   font-size: 11px;
+}
+
+@media (max-width: 720px) {
+  .mode-button {
+    min-height: 36px;
+    padding: 7px 8px;
+    gap: 6px;
+    border-radius: 8px;
+    font-size: 13px;
+  }
+
+  /* В тесном статус-баре режим сворачивается до точки и шеврона:
+     полное имя видно в открытом меню. */
+  .mode-label {
+    display: none;
+  }
+
+  .mode-dot {
+    width: 8px;
+    height: 8px;
+  }
+
+  .mode-menu {
+    width: min(300px, calc(100vw - 24px));
+    padding: 6px;
+  }
+
+  .mode-item {
+    padding: 11px 10px;
+    border-radius: 10px;
+  }
+
+  .mode-name {
+    font-size: 15px;
+  }
+
+  .mode-hint {
+    font-size: 13px;
+  }
 }
 </style>

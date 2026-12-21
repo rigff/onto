@@ -1,24 +1,25 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
-import { getVersion } from "@tauri-apps/api/app";
 
+import { appVersion } from "../../lib/api/app";
 import ThemeSection from "./ThemeSection.vue";
 import ActivitySection from "./ActivitySection.vue";
 import StatusBarSection from "./StatusBarSection.vue";
 import VoiceModelsDialog from "./VoiceModelsDialog.vue";
 import VoiceModelsSetting from "./VoiceModelsSetting.vue";
+import WebAccessSection from "./WebAccessSection.vue";
 
 const voiceModelsDialogOpen = ref(false);
 const version = ref<string | null>(null);
 
 onMounted(() => {
-  // Версия берется у Tauri (tauri.conf.json), то есть у собранного приложения.
-  void getVersion()
+  // Версия приходит из бэкенда (Cargo.toml): одинаково в окне и в браузере.
+  void appVersion()
     .then((value) => {
       version.value = value;
     })
     .catch(() => {
-      // В обычном браузере без Tauri версию не узнать: подвал просто скрыт.
+      // Версию узнать не удалось: подвал просто скрыт.
     });
 });
 </script>
@@ -34,6 +35,7 @@ onMounted(() => {
         <ActivitySection />
         <StatusBarSection />
         <VoiceModelsSetting @open="voiceModelsDialogOpen = true" />
+        <WebAccessSection />
       </div>
     </div>
     <footer v-if="version" class="settings-footer">v{{ version }}</footer>
@@ -78,10 +80,29 @@ onMounted(() => {
 
 .settings-footer {
   flex-shrink: 0;
-  padding: 10px 20px;
+  padding: 8px 20px;
   border-top: 1px solid var(--border);
-  color: var(--text-faint);
   font-size: 12px;
-  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}
+
+@media (max-width: 720px) {
+  .settings-header {
+    padding: 12px 14px;
+  }
+
+  .settings-title {
+    font-size: 18px;
+  }
+
+  .settings-content {
+    gap: 22px;
+    padding: 14px;
+  }
+
+  .settings-footer {
+    padding: 10px 14px;
+    font-size: 13px;
+  }
 }
 </style>

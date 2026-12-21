@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from "vue";
+import { computed, nextTick, reactive, ref, watch } from "vue";
 
 import { resolvePermission, resolveQuestion } from "../../lib/modules/session-manager";
+import { canTakeAutofocus, onArrowNavigate } from "../../lib/modules/ui-focus";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 
@@ -26,6 +27,8 @@ const questions = computed<Question[]>(() => {
 
 // Карточка сворачивается в строку, чтобы можно было читать чат выше.
 const collapsed = ref(false);
+const cardElement = ref<HTMLElement | null>(null);
+const requestId = computed(() => props.tab.pendingPermission?.requestId ?? "");
 
 const heading = computed(() => {
   const count = questions.value.length;
@@ -48,6 +51,11 @@ function isCustomActive(questionIndex: number): boolean {
   return (custom[questionIndex] ?? "").trim().length > 0;
 }
 
+/** Свой текст подменяет выбор: показываем это явно под полем. */
+function overridesChoice(questionIndex: number): boolean {
+  return isCustomActive(questionIndex) && (choices[questionIndex]?.length ?? 0) > 0;
+}
+
 function toggle(questionIndex: number, option: QuestionOption, multi?: boolean): void {
   if (multi) {
     const current = choices[questionIndex] ?? [];
@@ -66,8 +74,31 @@ function answerFor(questionIndex: number): string {
   return (choices[questionIndex] ?? []).join(", ");
 }
 
+function isAnswered(questionIndex: number): boolean {
+  return answerFor(questionIndex).length > 0;
+}
+
 const allAnswered = computed(() =>
-  questions.value.every((_, index) => answerFor(index).length > 0),
+  questions.value.every((_, index) => isAnswered(index)),
+);
+
+/** Фокус на первый вариант вопроса: решение принимается с клавиатуры
+ *  сразу, без прохода Tab-ом через всю ленту. */
+function focusCard(): void {
+  if (collapsed.value || !canTakeAutofocus()) return;
+  const target = cardElement.value?.querySelector<HTMLElement>(".option, .option-other, .deny");
+  target?.focus();
+}
+
+watch(
+  requestId,
+  async (id) => {
+    if (!id) return;
+    collapsed.value = false;
+    await nextTick();
+    focusCard();
+  },
+  { immediate: true },
 );
 
 async function submit(): Promise<void> {
@@ -80,9 +111,10 @@ async function submit(): Promise<void> {
 </script>
 
 <template>
-  <div class="question-card" :class="{ collapsed }">
+  <div ref="cardElement" class="question-card" :class="{ collapsed }">
     <button
       class="card-toggle"
+      :aria-expanded="!collapsed"
       :title="collapsed ? 'Развернуть вопрос' : 'Свернуть вопрос'"
       @click="collapsed = !collapsed"
     >
@@ -91,38 +123,55 @@ async function submit(): Promise<void> {
       <span v-if="collapsed" class="card-preview">{{ preview }}</span>
     </button>
     <template v-if="!collapsed">
-      <div v-for="(question, qi) in questions" :key="qi" class="question">
-        <p v-if="question.header" class="question-header">{{ question.header }}</p>
-        <p class="question-text">{{ question.question }}</p>
-        <div class="options">
-          <button
-            v-for="option in question.options"
-            :key="option.label"
-            class="option"
-            :class="{
-              selected: isChosen(qi, option.label) && !isCustomActive(qi),
-              multi: question.multiSelect,
-            }"
-            @click="toggle(qi, option, question.multiSelect)"
-          >
-            <span class="option-mark">
-              <Icon v-if="isChosen(qi, option.label)" name="check" :size="11" />
-            </span>
-            <span class="option-body">
-              <span class="option-label">{{ option.label }}</span>
-              <span v-if="option.description" class="option-desc">{{ option.description }}</span>
-            </span>
-          </button>
-          <input
-            v-model="custom[qi]"
-            class="option-other"
-            :placeholder="question.multiSelect ? 'Свой вариант (несколько через запятую)...' : 'Свой вариант ответа...'"
-          />
+      <div class="question-body">
+        <div v-for="(question, qi) in questions" :key="qi" class="question" :class="{ missing: !isAnswered(qi) }">
+          <p v-if="question.header" class="question-header">{{ question.header }}</p>
+          <p class="question-text">{{ question.question }}</p>
+          <div class="options">
+            <button
+              v-for="option in question.options"
+              :key="option.label"
+              class="option"
+              :class="{
+                selected: isChosen(qi, option.label) && !isCustomActive(qi),
+                multi: question.multiSelect,
+              }"
+              :aria-pressed="isChosen(qi, option.label)"
+              @click="toggle(qi, option, question.multiSelect)"
+            >
+              <span class="option-mark">
+                <Icon v-if="isChosen(qi, option.label)" name="check" :size="11" />
+              </span>
+              <span class="option-body">
+                <span class="option-label">{{ option.label }}</span>
+                <span v-if="option.description" class="option-desc">{{ option.description }}</span>
+              </span>
+            </button>
+            <input
+              v-model="custom[qi]"
+              class="option-other"
+              :placeholder="question.multiSelect ? 'Свой вариант (несколько через запятую)...' : 'Свой вариант ответа...'"
+            />
+            <p v-if="overridesChoice(qi)" class="option-note">
+              Уйдет только свой вариант: выбранные варианты не учитываются.
+            </p>
+          </div>
+          <p v-if="!isAnswered(qi)" class="question-missing">Нужен ответ: выберите вариант или впишите свой.</p>
         </div>
       </div>
-      <div class="actions">
+      <div class="actions" @keydown="onArrowNavigate">
+        <p v-if="!allAnswered" id="question-missing-hint" class="missing-summary">
+          Ответьте на все вопросы
+        </p>
         <button class="deny" @click="resolvePermission(tab.id, false)">Отклонить</button>
-        <button class="submit" :disabled="!allAnswered" @click="submit">Ответить</button>
+        <button
+          class="submit"
+          :disabled="!allAnswered"
+          :aria-describedby="allAnswered ? undefined : 'question-missing-hint'"
+          @click="submit"
+        >
+          Ответить
+        </button>
       </div>
     </template>
   </div>
@@ -130,16 +179,15 @@ async function submit(): Promise<void> {
 
 <style scoped>
 .question-card {
-  margin: 0 16px 10px;
-  padding: 12px 14px;
+  margin: 0 70px 10px 20px;
+  padding: 0;
   background: var(--glass-panel);
   border: 1px solid var(--blue);
   border-radius: var(--radius);
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  max-height: 50vh;
-  overflow-y: auto;
+  max-height: min(50vh, 38dvh);
+  overflow: hidden;
 }
 
 .question-header {
@@ -151,22 +199,37 @@ async function submit(): Promise<void> {
   text-transform: uppercase;
 }
 
+/* Тело вопросов скроллится отдельно, кнопки решения всегда видны в футере. */
+.question-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
 .question-card.collapsed {
   gap: 0;
-  padding: 8px 14px;
 }
 
 .card-toggle {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 0;
+  padding: 10px 14px;
   background: transparent;
   border: none;
   color: var(--blue);
   text-align: left;
   min-width: 0;
+}
+
+.question-card.collapsed .card-toggle {
+  padding: 8px 14px;
 }
 
 .card-heading {
@@ -191,6 +254,16 @@ async function submit(): Promise<void> {
   margin: 0 0 8px;
   color: var(--text);
   font-size: 14px;
+}
+
+.question.missing .option-other {
+  border-color: var(--border-strong);
+}
+
+.question-missing {
+  margin: 6px 0 0;
+  color: var(--text-faint);
+  font-size: 12px;
 }
 
 .options {
@@ -271,10 +344,26 @@ async function submit(): Promise<void> {
   border-color: var(--blue);
 }
 
+.option-note {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
 .actions {
+  flex-shrink: 0;
   display: flex;
+  align-items: center;
   justify-content: flex-end;
   gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+}
+
+.missing-summary {
+  margin: 0 auto 0 0;
+  color: var(--text-dim);
+  font-size: 12px;
 }
 
 .deny {
@@ -299,5 +388,57 @@ async function submit(): Promise<void> {
 .submit:disabled {
   opacity: 0.4;
   cursor: default;
+}
+
+@container (max-width: 560px) {
+  .question-card {
+    margin: 0 16px 10px 20px;
+  }
+}
+
+@container (max-width: 480px) {
+  .question-card {
+    margin: 0 12px 10px;
+  }
+}
+
+@media (max-width: 720px) {
+  .card-toggle {
+    min-height: 42px;
+  }
+
+  .question-text {
+    font-size: 15px;
+  }
+
+  .option {
+    padding: 11px 12px;
+  }
+
+  .option-label {
+    font-size: 15px;
+  }
+
+  .option-desc {
+    font-size: 13px;
+  }
+
+  .option-other {
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  .option-note,
+  .question-missing,
+  .missing-summary {
+    font-size: 13px;
+  }
+
+  .deny,
+  .submit {
+    min-height: 44px;
+    padding: 10px 16px;
+    font-size: 14px;
+  }
 }
 </style>

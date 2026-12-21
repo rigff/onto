@@ -1,6 +1,5 @@
-import type { Channel } from "@tauri-apps/api/core";
-
 import { call } from "./call";
+import { startSessionTransport, watchSessionTransport } from "./transport";
 import type { HistoryItem, SessionEventPayload, SessionMeta } from "../types";
 
 /** Конверт события сессии, приходящего в канал start_session. */
@@ -35,7 +34,8 @@ export function deleteSession(sessionId: string): Promise<void> {
 }
 
 /** Запускает процесс Claude для новой сессии либо возобновляет старую.
- *  События процесса приходят в переданный канал. */
+ *  События процесса приходят в обработчик onEvent: в окне Tauri это канал
+ *  IPC, в браузере - общий WebSocket вкладки. */
 export function startSession(
   request: {
     sessionId: string;
@@ -46,14 +46,25 @@ export function startSession(
     /** Разрешить режим "без подтверждений" (только после согласия пользователя). */
     allowBypassPermissions?: boolean;
   },
-  events: Channel<SessionEventEnvelope>,
+  onEvent: (envelope: SessionEventEnvelope) => void,
 ): Promise<void> {
-  return call<void>("start_session", { request, events });
+  return startSessionTransport(request, onEvent);
 }
 
 /** Останавливает процесс сессии вместе с его дочерними процессами. */
 export function stopSession(sessionId: string): Promise<void> {
   return call<void>("stop_session", { sessionId });
+}
+
+/**
+ * Вкладка следит за сессией, даже пока процесса нет: события придут в
+ * обработчик, если сессию запустят с другого устройства (окно, телефон).
+ */
+export function watchSession(
+  sessionId: string,
+  onEvent: (envelope: SessionEventEnvelope) => void,
+): Promise<void> {
+  return watchSessionTransport(sessionId, onEvent);
 }
 
 /** Живой процесс сессии: переживает перезагрузку окна приложения. */

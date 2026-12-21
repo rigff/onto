@@ -66,10 +66,19 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
   background: var(--text-faint);
 }
 
+.status-bar > * {
+  flex-shrink: 0;
+}
+
+.status-bar > :deep(.turn-status) {
+  min-width: 0;
+}
+
 .autoscroll-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 22px;
   height: 22px;
   padding: 0;
@@ -91,5 +100,42 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
 
 .status-spacer {
   flex: 1;
+}
+
+@media (max-width: 720px) {
+  .status-bar {
+    gap: 6px;
+    min-height: 42px;
+    padding: 4px 10px;
+    font-size: 13px;
+  }
+
+  /* На телефоне главная подпись статуса забирает свободную ширину:
+     распорка не нужна, а кнопки и индикаторы не сжимаются. */
+  .status-spacer {
+    display: none;
+  }
+
+  .status-bar > :deep(.turn-status),
+  .status-bar > .status-state {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .status-dot {
+    width: 8px;
+    height: 8px;
+  }
+
+  .autoscroll-toggle {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+  }
+
+  .autoscroll-toggle svg {
+    width: 15px;
+    height: 15px;
+  }
 }
 </style>

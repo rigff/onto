@@ -1,13 +1,23 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 
 import { modelCatalog } from "../../lib/modules/models";
+import { registerOverlay } from "../../lib/modules/overlay-stack";
 import { changeModel, warmUpSession } from "../../lib/modules/session-manager";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 
 const props = defineProps<{ tab: SessionTab }>();
 const open = ref(false);
+
+// Открытое меню - верхний оверлей: Esc закрывает его, а не прерывает ход.
+let disposeOverlay: (() => void) | null = null;
+watch(open, (value) => {
+  disposeOverlay?.();
+  disposeOverlay = null;
+  if (value) disposeOverlay = registerOverlay(() => { open.value = false; });
+});
+onBeforeUnmount(() => disposeOverlay?.());
 
 /** Текущее значение для подсветки: явный выбор или resolved-имя из шапки. */
 const currentValue = computed(
@@ -139,5 +149,47 @@ function choose(value: string): void {
 .model-item-desc {
   color: var(--text-faint);
   font-size: 11px;
+}
+
+@media (max-width: 720px) {
+  .model-button {
+    min-height: 42px;
+    padding: 8px;
+    gap: 4px;
+    border-radius: 10px;
+    font-size: 13px;
+  }
+
+  .model-button svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  /* Длинное имя модели уступает место заголовку сессии. */
+  .model-name {
+    max-width: 92px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .model-menu {
+    width: min(320px, calc(100vw - 24px));
+    padding: 6px;
+    border-radius: 14px;
+  }
+
+  .model-item {
+    padding: 11px 12px;
+    border-radius: 10px;
+  }
+
+  .model-item-name {
+    font-size: 15px;
+  }
+
+  .model-item-desc {
+    font-size: 13px;
+  }
 }
 </style>

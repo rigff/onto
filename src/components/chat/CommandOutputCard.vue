@@ -28,7 +28,6 @@ const usage = computed(() => parseCommandUsageList(props.message.text));
 .command-output {
   padding: 8px 12px;
   border: 1px solid var(--border);
-  border-left: 2px solid var(--accent);
   border-radius: 8px;
   background: var(--code-bg);
   font-family: var(--mono);
@@ -65,5 +64,16 @@ const usage = computed(() => parseCommandUsageList(props.message.text));
 .usage-values {
   color: var(--text-dim);
   overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .command-output {
+    padding: 10px 12px;
+  }
+
+  .command-output-text {
+    font-size: 13px;
+    overflow-x: auto;
+  }
 }
 </style>

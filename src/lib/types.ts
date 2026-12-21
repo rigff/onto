@@ -11,11 +11,35 @@ interface HistoryTimestamps {
   timestampMs?: number | null;
 }
 
+/** Откуда пришло сообщение пользователя: удаленный веб-клиент (адрес и
+ *  браузер). У сообщений с компьютера-хоста происхождения нет. */
+export interface MessageOrigin {
+  ip: string;
+  userAgent: string;
+}
+
+/** Цифры сжатия контекста из system-события compact_boundary. */
+export interface CompactStats {
+  preTokens?: number;
+  postTokens?: number;
+  durationMs?: number;
+}
+
+/** Подагент, запущенный вызовом Task/Agent: его события собираются в
+ *  собственную сессию-накопитель и показываются в карточке запуска. */
+export interface SubagentRun {
+  toolUseId: string;
+  status: "running" | "done" | "error";
+  /** Сессия-накопитель: messages, streaming-поля и busy подагента. */
+  log: SessionTab;
+}
+
 /** Один элемент истории сессии, пришедший из бэкенда. */
 export type HistoryItem =
-  | ({ kind: "user"; text: string; images?: string[] } & HistoryTimestamps)
+  | ({ kind: "user"; text: string; images?: string[]; origin?: MessageOrigin } & HistoryTimestamps)
   | ({ kind: "assistant"; text: string } & HistoryTimestamps)
   | ({ kind: "command_output"; text: string } & HistoryTimestamps)
+  | ({ kind: "compact_summary"; text: string; compactStats?: CompactStats } & HistoryTimestamps)
   | ({ kind: "thinking"; text: string } & HistoryTimestamps)
   | ({ kind: "tool_use"; name: string; input: unknown; toolUseId?: string | null } & HistoryTimestamps)
   | ({ kind: "tool_result"; text: string; isError: boolean; toolUseId?: string | null } & HistoryTimestamps);
@@ -65,11 +89,18 @@ export interface DisplayMessage {
     | "notification"
     | "command"
     | "command_output"
+    | "compact_summary"
     | "shell_command"
     | "shell";
   text: string;
   /** Изображения пользовательского сообщения как data URL. */
   images?: string[];
+  /** Цифры сжатия контекста (только у резюме компактизации). */
+  compactStats?: CompactStats;
+  /** Подагент, запущенный этим вызовом Task/Agent (только у tool_use). */
+  subagent?: SubagentRun;
+  /** Удаленное устройство, отправившее сообщение (только у пользовательских). */
+  origin?: MessageOrigin;
   toolName?: string;
   /** Структурированный ввод инструмента; undefined, пока стримится. */
   input?: unknown;
@@ -152,6 +183,8 @@ export interface SessionTab {
    *  стоп шлет по ним stop_task, чтобы ход остановился сразу. */
   toolTaskIds: string[];
   pendingPermission: PermissionRequest | null;
+  /** Цифры compact_boundary: приложатся к резюме, которое придет следом. */
+  pendingCompactStats?: CompactStats;
   /** Чем закончился последний ход: точка статуса в табах. */
   outcome: SessionOutcome;
   model?: string;

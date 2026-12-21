@@ -17,7 +17,7 @@ const BLOCKED_CTRL_CODES = new Set([
   "KeyO", // открыть файл
   "KeyH", // история
   "KeyJ", // загрузки
-  "KeyW", // закрыть окно
+  // Ctrl+W обрабатывается в App.vue: закрывает активную вкладку сессии.
 ]);
 
 const BLOCKED_CTRL_SHIFT_CODES = new Set([

@@ -2,6 +2,8 @@ import { ref } from "vue";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import { readImageDataUrl } from "../api/files";
+import { isTauri } from "../api/transport";
+import { randomUuid } from "../modules/uuid";
 
 export interface ImageAttachment {
   id: string;
@@ -15,11 +17,16 @@ export function useImageAttachments() {
   const attachments = ref<ImageAttachment[]>([]);
 
   function push(dataUrl: string): void {
-    attachments.value.push({ id: crypto.randomUUID(), dataUrl });
+    attachments.value.push({ id: randomUuid(), dataUrl });
   }
 
-  /** Нативный диалог выбора файлов: input type=file в WebView2 не открывается. */
+  /** Нативный диалог выбора файлов в окне Tauri; в браузере - input file
+   *  (на телефоне он же предлагает камеру и галерею). */
   async function addFromDialog(): Promise<void> {
+    if (!isTauri()) {
+      pickFilesInBrowser();
+      return;
+    }
     const selected = await open({
       multiple: true,
       filters: [{ name: "Изображения", extensions: IMAGE_EXTENSIONS }],
@@ -28,6 +35,29 @@ export function useImageAttachments() {
     for (const path of paths) {
       push(await readImageDataUrl(path));
     }
+  }
+
+  /** Скрытый input type=file: change приходит асинхронно, элемент убираем сами,
+   *  а при отмене диалога (change не придет) - по возврату фокуса в окно. */
+  function pickFilesInBrowser(): void {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "image/*";
+    input.multiple = true;
+    input.style.display = "none";
+    const cleanup = (): void => input.remove();
+    input.addEventListener(
+      "change",
+      () => {
+        const files = Array.from(input.files ?? []);
+        cleanup();
+        if (files.length > 0) void addFiles(files);
+      },
+      { once: true },
+    );
+    window.addEventListener("focus", () => window.setTimeout(cleanup, 1000), { once: true });
+    document.body.appendChild(input);
+    input.click();
   }
 
   async function addFiles(files: File[]): Promise<void> {

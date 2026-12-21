@@ -87,3 +87,7 @@ export function errorsLabel(count: number): string {
 export function elementsLabel(count: number): string {
   return `${count} ${plural(count, "элемент", "элемента", "элементов")}`;
 }
+
+export function thinkingsLabel(count: number): string {
+  return `${count} ${plural(count, "размышление", "размышления", "размышлений")}`;
+}

@@ -1,18 +1,37 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { nextTick, ref, watch } from "vue";
 
+import { isChatExpanded, rememberChatExpanded } from "../../lib/modules/chat-expanded";
+import { formatCount } from "../../lib/modules/format-count";
 import { formatClock, formatDuration } from "../../lib/modules/timestamps";
 import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 
-defineProps<{ message: DisplayMessage }>();
+const props = defineProps<{ message: DisplayMessage }>();
 
-const expanded = ref(false);
+const expanded = ref(isChatExpanded(props.message.id));
+const textElement = ref<HTMLElement | null>(null);
+
+function toggle(): void {
+  expanded.value = !expanded.value;
+  rememberChatExpanded(props.message.id, expanded.value);
+}
+
+// Раскрытые живые размышления следуют за новыми фрагментами.
+watch(
+  () => props.message.text.length,
+  async () => {
+    if (!expanded.value || !props.message.streaming) return;
+    await nextTick();
+    const element = textElement.value;
+    if (element) element.scrollTop = element.scrollHeight;
+  },
+);
 </script>
 
 <template>
   <div class="thinking">
-    <button class="thinking-header" @click="expanded = !expanded">
+    <button class="thinking-header" :aria-expanded="expanded" @click="toggle">
       <Icon class="row-icon" name="chevron" :size="12" :rotate="expanded ? 90 : 0" />
       <span>{{ message.streaming ? "Размышляет..." : "Размышления" }}</span>
       <span v-if="message.durationMs !== undefined" class="thinking-duration">
@@ -23,14 +42,16 @@ const expanded = ref(false);
         class="thinking-tokens"
         title="Оценка токенов размышлений"
       >
-        {{ message.thinkingTokens }} ток.
+        {{ formatCount(message.thinkingTokens) }} ток.
       </span>
-      <span class="thinking-size">{{ message.text.length }} симв.</span>
+      <span v-if="message.streaming" class="thinking-size">
+        {{ formatCount(message.text.length) }} симв.
+      </span>
       <span v-if="message.timestampMs && !message.streaming" class="message-time">
         {{ formatClock(message.timestampMs) }}
       </span>
     </button>
-    <pre v-if="expanded" class="thinking-text">{{ message.text }}</pre>
+    <pre v-if="expanded" ref="textElement" class="thinking-text">{{ message.text }}</pre>
   </div>
 </template>
 
@@ -81,10 +102,22 @@ const expanded = ref(false);
   border-radius: 8px;
   color: var(--text-dim);
   font-size: 12px;
-  max-height: 280px;
+  max-height: 360px;
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
   font-style: italic;
+}
+
+@media (max-width: 720px) {
+  .thinking-header {
+    min-height: 42px;
+    padding: 8px 6px;
+    font-size: 13px;
+  }
+
+  .thinking-text {
+    font-size: 13px;
+  }
 }
 </style>

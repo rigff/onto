@@ -5,7 +5,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Открывает существующий каталог в файловом менеджере системы.
-#[tauri::command]
 pub fn open_in_explorer(path: String) -> Result<(), String> {
     let path = path.trim();
     if path.is_empty() || !Path::new(path).is_dir() {

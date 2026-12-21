@@ -2,6 +2,7 @@
 import { ref } from "vue";
 
 import { openInExplorer } from "../../lib/api/files";
+import { isTauri } from "../../lib/api/transport";
 import { reloadSession } from "../../lib/modules/session-manager";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
@@ -19,6 +20,11 @@ import TasksPanel from "./TasksPanel.vue";
 const props = defineProps<{ tab: SessionTab }>();
 
 const reloading = ref(false);
+/** Ошибка перечитывания истории: лента остается прежней, сообщение у шапки. */
+const reloadError = ref<string | null>(null);
+let reloadErrorTimer: number | undefined;
+/** Проводник есть только на машине с приложением: в браузере кнопка не нужна. */
+const canOpenExplorer = isTauri();
 
 /** Открывает рабочий каталог сессии в системном проводнике. */
 function openFolder(): void {
@@ -31,8 +37,16 @@ function openFolder(): void {
 async function reload(): Promise<void> {
   if (reloading.value) return;
   reloading.value = true;
+  reloadError.value = null;
   try {
-    await reloadSession(props.tab.id);
+    const loaded = await reloadSession(props.tab.id);
+    if (!loaded) {
+      reloadError.value = "Не удалось обновить сессию";
+      window.clearTimeout(reloadErrorTimer);
+      reloadErrorTimer = window.setTimeout(() => {
+        reloadError.value = null;
+      }, 4000);
+    }
   } finally {
     reloading.value = false;
   }
@@ -46,12 +60,18 @@ async function reload(): Promise<void> {
         <SessionTitle :tab="tab" />
         <div class="cwd-row">
           <span class="session-cwd" :title="tab.cwd">{{ tab.cwd }}</span>
-          <button class="open-cwd" title="Открыть папку в проводнике" @click="openFolder">
+          <button
+            v-if="canOpenExplorer"
+            class="open-cwd"
+            title="Открыть папку в проводнике"
+            @click="openFolder"
+          >
             <Icon class="row-icon" name="folderOpen" :size="12" />
           </button>
         </div>
       </div>
       <div class="session-actions">
+        <span v-if="reloadError" class="reload-error" role="status">{{ reloadError }}</span>
         <ModelSwitcher :tab="tab" />
         <button
           class="reload"
@@ -78,8 +98,8 @@ async function reload(): Promise<void> {
       :tab="tab"
     />
     <PermissionCard v-else-if="tab.pendingPermission" :tab="tab" />
-    <TasksPanel :tasks="tab.tasks" />
-    <QueuePanel :items="tab.queued" />
+    <TasksPanel :tab="tab" />
+    <QueuePanel :tab-id="tab.id" :items="tab.queued" />
     <Composer :tab="tab" />
     <StatusBar :tab="tab" />
   </section>
@@ -163,6 +183,11 @@ async function reload(): Promise<void> {
   flex-shrink: 0;
 }
 
+.reload-error {
+  color: var(--danger);
+  font-size: 12px;
+}
+
 .reload {
   display: inline-flex;
   align-items: center;
@@ -191,6 +216,45 @@ async function reload(): Promise<void> {
 @keyframes spin {
   to {
     transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 720px) {
+  .session-header {
+    gap: 8px;
+    padding: 6px 10px 6px 12px;
+  }
+
+  .session-info {
+    gap: 0;
+  }
+
+  .session-cwd {
+    font-size: 12px;
+  }
+
+  .session-actions {
+    gap: 2px;
+  }
+
+  .reload {
+    justify-content: center;
+    min-width: 42px;
+    min-height: 42px;
+    padding: 10px;
+    border-radius: 10px;
+  }
+
+  .reload svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  /* Проводник только в окне Tauri: там наведение есть, на телефоне кнопка
+     скрыта, а на тач-экране показывать ее по фокусу не нужно. */
+  .open-cwd {
+    width: 30px;
+    height: 30px;
   }
 }
 </style>

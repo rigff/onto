@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { nextTick, ref, watch } from "vue";
+
 import { useSidebarVisibility } from "../../lib/composables/useSidebarVisibility";
 import {
   activateTab,
@@ -13,10 +15,27 @@ import {
   settingsTabOpen,
 } from "../../lib/modules/settings-tab";
 import Icon from "../ui/Icon.vue";
+import RemoteClientsBadge from "./RemoteClientsBadge.vue";
 import SettingsTabItem from "./SettingsTabItem.vue";
 import TabItem from "./TabItem.vue";
 
-const { sidebarVisible, toggle: toggleSidebar } = useSidebarVisibility();
+const { sidebarVisible, toggle: toggleSidebar, closeDrawer } = useSidebarVisibility();
+
+/** Переход по вкладке закрывает шторку панели сессий на узком окне. */
+function onActivateTab(id: string): void {
+  activateTab(id);
+  closeDrawer();
+}
+
+const tabsElement = ref<HTMLElement | null>(null);
+// На телефоне вкладки листаются по горизонтали: активная всегда должна
+// оказываться в видимой части полосы (например, после открытия настроек).
+watch([activeTabId, settingsTabActive, settingsTabOpen], async () => {
+  await nextTick();
+  tabsElement.value
+    ?.querySelector<HTMLElement>(".active")
+    ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+});
 </script>
 
 <template>
@@ -28,13 +47,13 @@ const { sidebarVisible, toggle: toggleSidebar } = useSidebarVisibility();
     >
       <Icon name="panelLeft" :size="15" />
     </button>
-    <div class="tabs">
+    <div ref="tabsElement" class="tabs">
       <TabItem
         v-for="tab in tabs"
         :key="tab.id"
         :tab="tab"
         :active="tab.id === activeTabId && !settingsTabActive"
-        @activate="activateTab(tab.id)"
+        @activate="onActivateTab(tab.id)"
         @close="closeTab(tab.id)"
       />
       <SettingsTabItem v-if="settingsTabOpen" />
@@ -54,6 +73,7 @@ const { sidebarVisible, toggle: toggleSidebar } = useSidebarVisibility();
     >
       <Icon name="settings" :size="15" />
     </button>
+    <RemoteClientsBadge />
   </header>
 </template>
 
@@ -120,9 +140,73 @@ const { sidebarVisible, toggle: toggleSidebar } = useSidebarVisibility();
   padding: 6px 10px;
 }
 
+/* Индикатор подключений стоит справа от шестеренки, если он виден. */
+.settings-toggle + :deep(.remote-clients) {
+  margin-left: 4px;
+}
+
 .settings-toggle:hover,
 .settings-toggle.active {
   background: var(--hover-strong);
   color: var(--text);
+}
+
+@media (max-width: 720px) {
+  .tabs-bar {
+    padding: 3px;
+    gap: 2px;
+    border-radius: 16px;
+  }
+
+  /* Настройки на телефоне открываются из шторки сессий: шестеренка в
+     тесной полосе вкладок уступает место самим вкладкам. */
+  .settings-toggle {
+    display: none;
+  }
+
+  .tabs {
+    flex: 1;
+    min-width: 0;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Активная вкладка забирает свободную ширину, неактивные ужимаются. */
+  .tabs :deep(.tab.active) {
+    flex: 1 1 auto;
+    max-width: none;
+    min-width: 0;
+  }
+
+  .tabs :deep(.tab:not(.active)) {
+    max-width: 88px;
+  }
+
+  /* Бейдж удаленных клиентов на телефоне - компактная круглая кнопка. */
+  .tabs-bar :deep(.remote-badge) {
+    justify-content: center;
+    min-width: 42px;
+    min-height: 42px;
+    padding: 9px;
+  }
+
+  .tabs-bar :deep(.remote-count) {
+    display: none;
+  }
+
+  .sidebar-toggle,
+  .new-tab {
+    justify-content: center;
+    min-width: 42px;
+    min-height: 42px;
+    padding: 9px;
+    border-radius: 13px;
+    flex-shrink: 0;
+  }
+
+  .sidebar-toggle svg,
+  .new-tab svg {
+    width: 19px;
+    height: 19px;
+  }
 }
 </style>

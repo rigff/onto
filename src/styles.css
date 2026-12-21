@@ -333,3 +333,28 @@ textarea {
   position: relative;
   top: 1px;
 }
+
+/* Телефонный экран: тач-эргономика и читаемые размеры. Порог совпадает
+   с остальными мобильными правилами компонентов. */
+@media (max-width: 720px) {
+  body {
+    font-size: 15px;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  a,
+  input,
+  textarea,
+  select {
+    touch-action: manipulation;
+  }
+
+  /* На тач-экране нет наведения: кнопка копирования у кода видна всегда
+     и с удобной для пальца площадью. */
+  .code-copy {
+    opacity: 1;
+    width: 34px;
+    height: 34px;
+  }
+}

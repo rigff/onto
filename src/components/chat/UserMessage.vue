@@ -1,13 +1,19 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, ref } from "vue";
 
+import { describeMessageOrigin } from "../../lib/modules/client-info";
 import { formatClock } from "../../lib/modules/timestamps";
 import type { DisplayMessage } from "../../lib/types";
+import Icon from "../ui/Icon.vue";
 import ImageViewer from "./ImageViewer.vue";
 
-defineProps<{ message: DisplayMessage }>();
+const props = defineProps<{ message: DisplayMessage }>();
 
 const openedImage = ref<string | null>(null);
+/** Метка удаленного отправителя: подпись устройства и подсказка с адресом. */
+const origin = computed(() =>
+  props.message.origin ? describeMessageOrigin(props.message.origin) : null,
+);
 </script>
 
 <template>
@@ -26,7 +32,13 @@ const openedImage = ref<string | null>(null);
       </div>
       <div v-if="message.text" class="text">{{ message.text }}</div>
     </div>
-    <span v-if="message.timestampMs" class="message-time">{{ formatClock(message.timestampMs) }}</span>
+    <div v-if="origin || message.timestampMs" class="message-meta">
+      <span v-if="origin" class="origin-chip" :title="origin.title">
+        <Icon name="smartphone" :size="11" />
+        {{ origin.label }}
+      </span>
+      <span v-if="message.timestampMs" class="message-time">{{ formatClock(message.timestampMs) }}</span>
+    </div>
     <ImageViewer v-if="openedImage" :src="openedImage" alt="Вложение" @close="openedImage = null" />
   </div>
 </template>
@@ -37,6 +49,31 @@ const openedImage = ref<string | null>(null);
   flex-direction: column;
   align-items: flex-end;
   gap: 2px;
+}
+
+.message-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Метка удаленного устройства у сообщения: видно, что писали не с хоста. */
+.origin-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-high);
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.origin-chip svg {
+  width: 11px;
+  height: 11px;
 }
 
 .message-time {
@@ -87,5 +124,31 @@ const openedImage = ref<string | null>(null);
 .text {
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+@media (max-width: 720px) {
+  .bubble {
+    max-width: 88%;
+    padding: 10px 14px;
+  }
+
+  .message-time {
+    font-size: 12px;
+  }
+
+  .origin-chip {
+    padding: 2px 8px;
+    font-size: 12px;
+  }
+
+  .origin-chip svg {
+    width: 12px;
+    height: 12px;
+  }
+
+  .image {
+    max-width: 200px;
+    max-height: 200px;
+  }
 }
 </style>

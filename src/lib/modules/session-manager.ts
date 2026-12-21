@@ -1,6 +1,7 @@
 import { computed, reactive, ref, watch } from "vue";
-import { Channel } from "@tauri-apps/api/core";
 
+import { onEventSocketOpen, onWorkspaceTabs } from "../api/transport";
+import { randomUuid } from "./uuid";
 import {
   answerPermission,
   answerUserQuestion,
@@ -16,10 +17,20 @@ import {
   startSession,
   stopBackgroundTask,
   stopSession,
+  watchSession,
+  type LiveSessionInfo,
   type SessionEventEnvelope,
   type WireImage,
 } from "../api/sessions";
 import { describeError } from "../api/call";
+import {
+  workspaceAddTab,
+  workspaceRemoveTab,
+  workspaceRenameTab,
+  workspaceReplaceTabs,
+  workspaceTabs,
+  type WorkspaceTab,
+} from "../api/workspace";
 import { runShellCommand as requestShellCommand, type ShellCommandResult } from "../api/shell";
 import {
   DEFAULT_MODEL_VALUE,
@@ -73,7 +84,6 @@ import {
   settingsTabOpen,
 } from "./settings-tab";
 
-const TABS_STORAGE_KEY = "onto.open-tabs";
 /** Последний каталог новой сессии: им предзаполняется окно создания. */
 export const LAST_NEW_SESSION_CWD_KEY = "onto.last-cwd";
 const MAX_RECENT_SESSIONS = 50;
@@ -82,6 +92,9 @@ const MAX_RECENT_SESSIONS = 50;
 export const tabs = reactive<SessionTab[]>([]);
 export const activeTabId = ref<string | null>(null);
 export const recentSessions = ref<SessionMeta[]>([]);
+export const sessionsRefreshing = ref(false);
+/** Ошибка последнего обновления списка сессий: прежний список при этом цел. */
+export const sessionsRefreshError = ref<string | null>(null);
 export const newSessionDialogOpen = ref(false);
 
 export const activeTab = computed(
@@ -94,25 +107,39 @@ export const bypassConfirmTabId = ref<string | null>(null);
 function handleSessionEvent(message: SessionEventEnvelope): void {
   const tab = tabs.find((candidate) => candidate.id === message.sessionId);
   if (!tab) return;
+  // Событие пришло от живого процесса (его могло запустить другое
+  // устройство): вкладка перестает быть спящей, даже если процесс
+  // запускала не она.
+  if (message.payload.kind !== "session_exited") tab.running = true;
   applySessionEvent(tab, message.payload);
   // Ход завершен: обновляем список, чтобы подтянуть ai-title и время.
   if (message.payload.kind === "result") void refreshRecentSessions();
 }
 
-/** Канал событий создается на каждый start_session: повторный вызов
- *  подменяет канал живого процесса и заново шлет initialize-handshake. */
+/** Подписка на события сессии: в окне это канал Tauri, в браузере - общий
+ *  WebSocket вкладки. Повторный вызов подменяет подписчика живого процесса
+ *  и заново шлет initialize-handshake. */
 function startSessionWithEvents(
   request: Parameters<typeof startSession>[0],
 ): Promise<void> {
-  const events = new Channel<SessionEventEnvelope>();
-  events.onmessage = handleSessionEvent;
-  return startSession(request, events);
+  return startSession(request, handleSessionEvent);
 }
 
-/** Восстановление вкладок и подписка на события процессов при старте. */
+/** Восстановление рабочего пространства и подписка на события при старте. */
 export async function initSessionManager(): Promise<void> {
+  // Общий список вкладок с хоста: что открыто на основной машине или
+  // добавлено другим устройством, зеркалится во всех окнах.
+  onWorkspaceTabs(applyWorkspaceTabs);
+  // Переподключение WebSocket (сон телефона, обрыв сети): заново следим за
+  // вкладками, подписываемся на живые процессы и обновляем списки.
+  onEventSocketOpen(() => {
+    watchOpenTabs();
+    void refreshWorkspaceTabs();
+    void restoreLiveSessions();
+    void refreshRecentSessions();
+  });
   await refreshRecentSessions();
-  await restoreTabs();
+  await restoreWorkspaceTabs();
   await restoreLiveSessions();
   void loadLocalCommands();
   // Каталог моделей приходит с первым initialize: вкладки, открытые до него,
@@ -155,12 +182,18 @@ export async function refreshRecentSessions(): Promise<void> {
   const run = async (): Promise<void> => {
     do {
       refreshQueued = false;
+      sessionsRefreshing.value = true;
       try {
         const sessions = await listSessions(MAX_RECENT_SESSIONS);
         recentSessions.value = sessions;
+        sessionsRefreshError.value = null;
         syncOpenTabTitles(sessions);
-      } catch {
-        recentSessions.value = [];
+      } catch (error) {
+        // Сбой обновления не должен выглядеть как пропавшая история:
+        // прежний список остается, а сайдбар показывает ошибку с повтором.
+        sessionsRefreshError.value = describeError(error);
+      } finally {
+        sessionsRefreshing.value = false;
       }
     } while (refreshQueued);
   };
@@ -178,7 +211,7 @@ function syncOpenTabTitles(sessions: SessionMeta[]): void {
     const title = meta.title;
     if (!title || title === UNTITLED_SESSION || title === tab.title) continue;
     tab.title = title;
-    if (tab.pinned) persistTabs();
+    if (tab.pinned) syncTabTitleToWorkspace(tab);
   }
 }
 
@@ -202,6 +235,9 @@ export async function openSession(meta: SessionMeta): Promise<void> {
     hasTranscript: true,
   });
   await loadHistory(tab);
+  // Сессия может быть живой (идет ход на другом устройстве): подписываемся
+  // на ее события, чтобы видеть живой поток, а не только историю с диска.
+  await attachIfLive(tab);
   void loadLocalCommands(tab.cwd);
 }
 
@@ -215,7 +251,7 @@ export async function createSession(cwd: string): Promise<void> {
   }
   const preset = modelPresetForNewSession();
   createTab({
-    id: crypto.randomUUID(),
+    id: randomUuid(),
     cwd,
     title: NEW_SESSION_TITLE,
     hasTranscript: false,
@@ -259,7 +295,7 @@ export function renameSession(sessionId: string, title: string): void {
   const tab = tabs.find((candidate) => candidate.id === sessionId);
   if (tab) {
     tab.title = trimmed;
-    persistTabs();
+    if (tab.pinned) syncTabTitleToWorkspace(tab);
   }
 }
 
@@ -279,14 +315,23 @@ export async function removeSession(sessionId: string): Promise<void> {
  * сессию параллельно продолжили в терминале. Во время хода не трогаем,
  * чтобы не сбить живой стрим и ожидающие разрешения.
  */
-export async function reloadSession(tabId: string): Promise<void> {
+export async function reloadSession(tabId: string): Promise<boolean> {
   const tab = tabs.find((candidate) => candidate.id === tabId);
-  if (!tab || tab.busy) return;
+  if (!tab) return false;
+  if (tab.busy) return true;
   tab.streamingText = null;
   tab.streamingThinking = null;
   tab.pendingPermission = null;
-  await loadHistory(tab);
+  const loaded = await loadHistory(tab);
   await refreshRecentSessions();
+  return loaded;
+}
+
+/** Убирает сообщение из очереди до отправки (кнопка «×» в панели очереди). */
+export function removeQueuedMessage(tabId: string, messageId: string): void {
+  const tab = tabs.find((candidate) => candidate.id === tabId);
+  if (!tab) return;
+  tab.queued = tab.queued.filter((message) => message.id !== messageId);
 }
 
 /**
@@ -300,22 +345,25 @@ async function closePreviewTabs(keepId?: string): Promise<void> {
   }
 }
 
-/** Закрывает вкладку и останавливает её процесс. */
+/** Закрывает вкладку: убирает ее из общего списка и отписывает клиента от
+ *  событий сессии (процесс остановится, если этот клиент был последним
+ *  подписчиком). */
 export async function closeTab(id: string): Promise<void> {
-  const index = tabs.findIndex((tab) => tab.id === id);
-  if (index < 0) return;
-  const [closed] = tabs.splice(index, 1);
-  if (activeTabId.value === id) {
-    activeTabId.value = tabs[Math.min(index, tabs.length - 1)]?.id ?? null;
+  const closed = tabs.find((tab) => tab.id === id);
+  if (!closed) return;
+  const pinned = closed.pinned;
+  removeTabLocally(id, false);
+  if (pinned) {
+    // Закрепленная вкладка уходит из общего списка: остальные устройства
+    // закроют ее у себя по рассылке рабочего пространства.
+    void workspaceRemoveTab(id).catch(() => {});
   }
-  if (closed?.running) {
-    try {
-      await stopSession(id);
-    } catch {
-      // Процесс уже мог завершиться сам; вкладку все равно убираем.
-    }
+  try {
+    // Для неживой сессии это просто снятие наблюдателя за событиями.
+    await stopSession(id);
+  } catch {
+    // Процесс уже мог завершиться сам; вкладку все равно убираем.
   }
-  persistTabs();
 }
 
 /** "/clear": CLI начинает новый транскрипт с другим id сессии. */
@@ -333,7 +381,7 @@ async function clearToNewSession(tab: SessionTab): Promise<void> {
   const modelChoice = tab.modelChoice;
   await closeTab(tab.id);
   createTab({
-    id: crypto.randomUUID(),
+    id: randomUuid(),
     cwd,
     title: NEW_SESSION_TITLE,
     hasTranscript: false,
@@ -362,7 +410,7 @@ export async function sendMessage(tabId: string, text: string, images: string[] 
       return;
     }
   }
-  const uuid = crypto.randomUUID();
+  const uuid = randomUuid();
   const messageImages = images.length > 0 ? images : undefined;
   const isCommand = images.length === 0 && isSlashCommandInput(text);
   tab.outcome = null;
@@ -420,7 +468,7 @@ function shouldRunSlashCommandLocally(command: LocalSlashCommand, tab: SessionTa
 async function runLocalSlashCommandInTab(tab: SessionTab, command: LocalSlashCommand): Promise<void> {
   const pushChip = (): void => {
     tab.messages.push({
-      id: `local-command-${crypto.randomUUID()}`,
+      id: `local-command-${randomUuid()}`,
       kind: "command",
       text: normalizeCommandText(command.raw),
       timestampMs: Date.now(),
@@ -428,7 +476,7 @@ async function runLocalSlashCommandInTab(tab: SessionTab, command: LocalSlashCom
   };
   const pushAnswer = (text: string): void => {
     tab.messages.push({
-      id: `local-answer-${crypto.randomUUID()}`,
+      id: `local-answer-${randomUuid()}`,
       kind: "assistant",
       text,
       timestampMs: Date.now(),
@@ -472,13 +520,13 @@ async function runLocalSlashCommandInTab(tab: SessionTab, command: LocalSlashCom
  */
 async function runShellCommandInTab(tab: SessionTab, command: string): Promise<void> {
   tab.messages.push({
-    id: `shell-cmd-${crypto.randomUUID()}`,
+    id: `shell-cmd-${randomUuid()}`,
     kind: "shell_command",
     text: command,
     timestampMs: Date.now(),
   });
   tab.messages.push({
-    id: `shell-out-${crypto.randomUUID()}`,
+    id: `shell-out-${randomUuid()}`,
     kind: "shell",
     text: "",
     streaming: true,
@@ -519,7 +567,7 @@ async function sendShellContextToClaude(
   command: string,
   result: ShellCommandResult,
 ): Promise<void> {
-  const uuid = crypto.randomUUID();
+  const uuid = randomUuid();
   const wasBusy = tab.busy;
   tab.outcome = null;
   tab.busy = true;
@@ -546,6 +594,9 @@ function applyDerivedTitle(tab: SessionTab, text: string): void {
   if (title) tab.title = title;
 }
 
+/** Запрос уже ответили (возможно, с другого устройства): это не ошибка. */
+const NO_PENDING_PERMISSION_ERROR = "Нет ожидающего запроса разрешения";
+
 /** Отвечает на запрос разрешения кнопкой Allow или Deny. */
 export async function resolvePermission(tabId: string, allow: boolean): Promise<void> {
   const tab = tabs.find((candidate) => candidate.id === tabId);
@@ -554,7 +605,8 @@ export async function resolvePermission(tabId: string, allow: boolean): Promise<
   try {
     await answerPermission(tabId, allow);
   } catch (error) {
-    pushError(tab, describeError(error));
+    const message = describeError(error);
+    if (!message.includes(NO_PENDING_PERMISSION_ERROR)) pushError(tab, message);
   }
 }
 
@@ -569,7 +621,8 @@ export async function resolveQuestion(
   try {
     await answerUserQuestion(tabId, answers);
   } catch (error) {
-    pushError(tab, describeError(error));
+    const message = describeError(error);
+    if (!message.includes(NO_PENDING_PERMISSION_ERROR)) pushError(tab, message);
   }
 }
 
@@ -763,6 +816,8 @@ function createTab(init: {
   hasTranscript: boolean;
   pinned?: boolean;
   modelChoice?: string;
+  /** Фоновая вкладка с другого устройства не перехватывает фокус. */
+  activate?: boolean;
 }): SessionTab {
   const preset = modelPresetForNewSession();
   const saved = init.modelChoice ? null : rememberedSessionModel(init.id);
@@ -794,8 +849,13 @@ function createTab(init: {
     modelChoice: chosenValue,
   });
   tabs.push(tab);
-  activeTabId.value = tab.id;
-  deactivateSettingsTab();
+  if (init.activate !== false) {
+    activeTabId.value = tab.id;
+    deactivateSettingsTab();
+  }
+  // Вкладка следит за сессией, даже пока процесс не запущен: если его
+  // запустит другое устройство, события придут и в нее.
+  watchTab(tab.id);
   return tab;
 }
 
@@ -837,16 +897,29 @@ async function ensureProcess(tab: SessionTab): Promise<void> {
   }
 }
 
-/** Вкладка становится постоянной только после первого отправленного сообщения. */
+/** Вкладка становится постоянной только после первого отправленного
+ *  сообщения и попадает в общий список, который видят все устройства. */
 function pinTab(tab: SessionTab): void {
   if (tab.pinned) return;
   tab.pinned = true;
-  persistTabs();
+  pendingWorkspaceAdds.add(tab.id);
+  void workspaceAddTab({ id: tab.id, cwd: tab.cwd, title: tab.title })
+    .catch(() => {
+      // Сервер недоступен: вкладка останется закрепленной на этом устройстве.
+    })
+    .finally(() => pendingWorkspaceAdds.delete(tab.id));
+}
+
+/** Имя вкладки в общем списке следует за переименованием или ai-title. */
+function syncTabTitleToWorkspace(tab: SessionTab): void {
+  void workspaceRenameTab(tab.id, tab.title).catch(() => {
+    // Общий список обновится при следующем изменении или переподключении.
+  });
 }
 
 function pushError(tab: SessionTab, text: string): void {
   tab.messages.push({
-    id: `error-${crypto.randomUUID()}`,
+    id: `error-${randomUuid()}`,
     kind: "assistant",
     text,
     isError: true,
@@ -854,7 +927,7 @@ function pushError(tab: SessionTab, text: string): void {
   });
 }
 
-async function loadHistory(tab: SessionTab): Promise<void> {
+async function loadHistory(tab: SessionTab): Promise<boolean> {
   try {
     const history = await sessionHistory(tab.id);
     tab.messages = history.items.flatMap(toDisplayMessages);
@@ -889,8 +962,12 @@ async function loadHistory(tab: SessionTab): Promise<void> {
         applyTaskToolResult(tab, item.toolUseId, item.text);
       }
     }
+    return true;
   } catch {
-    tab.messages = [];
+    // Сбой чтения не стирает прежнюю переписку: при первой загрузке
+    // показываем ошибку в ленте, при перечитывании - ошибку у шапки.
+    if (tab.messages.length === 0) pushError(tab, "Не удалось прочитать историю сессии с диска");
+    return false;
   }
 }
 
@@ -1048,6 +1125,7 @@ function toDisplayMessage(item: HistoryItem, index: number): DisplayMessage {
         kind: "user",
         text,
         images: images.length > 0 ? images : undefined,
+        origin: item.origin,
         timestampMs,
       };
     }
@@ -1062,6 +1140,14 @@ function toDisplayMessage(item: HistoryItem, index: number): DisplayMessage {
       };
     case "command_output":
       return { id: `history-${index}`, kind: "command_output", text: item.text, timestampMs };
+    case "compact_summary":
+      return {
+        id: `history-${index}`,
+        kind: "compact_summary",
+        text: item.text,
+        compactStats: item.compactStats,
+        timestampMs,
+      };
     case "thinking":
       return { id: `history-${index}`, kind: "thinking", text: item.text, timestampMs };
     case "tool_use":
@@ -1094,69 +1180,223 @@ function stripImagePlaceholders(text: string): string {
     .trim();
 }
 
-/** Постоянные (pinned) вкладки живут между запусками приложения. */
-function persistTabs(): void {
-  const saved = tabs
-    .filter((tab) => tab.pinned)
-    .map((tab) => ({ id: tab.id, cwd: tab.cwd, title: tab.title }));
-  localStorage.setItem(TABS_STORAGE_KEY, JSON.stringify(saved));
+/** Ключ старого localStorage: вкладки жили только в окне до общего списка. */
+const LEGACY_TABS_KEY = "onto.open-tabs";
+/** Вкладки, чье добавление в общий список еще в пути: рассылка от другого
+ *  устройства, пришедшая раньше ответа, не должна их закрывать. */
+const pendingWorkspaceAdds = new Set<string>();
+
+/** Вкладка следит за событиями сессии, даже пока процесса нет. */
+function watchTab(tabId: string): void {
+  void watchSession(tabId, handleSessionEvent).catch(() => {
+    // Подписка повторится при переподключении WebSocket (watchOpenTabs).
+  });
 }
 
-async function restoreTabs(): Promise<void> {
-  let saved: { id: string; cwd: string; title: string }[] = [];
+function watchOpenTabs(): void {
+  for (const tab of tabs) watchTab(tab.id);
+}
+
+/**
+ * Восстанавливает вкладки общего рабочего пространства с хоста. При первом
+ * запуске после обновления переносит туда закрепленные вкладки старого окна
+ * из localStorage: локальная машина ведущая, что в ней - то и на клиентах.
+ */
+async function restoreWorkspaceTabs(): Promise<void> {
+  let remote: WorkspaceTab[];
   try {
-    saved = JSON.parse(localStorage.getItem(TABS_STORAGE_KEY) ?? "[]") as typeof saved;
+    remote = await workspaceTabs();
   } catch {
     return;
   }
-  const restored = saved.map((entry) =>
-    createTab({
-      ...entry,
+  const legacy = readLegacyTabs();
+  if (legacy.length > 0) {
+    if (remote.length === 0) {
+      try {
+        remote = await workspaceReplaceTabs(legacy);
+      } catch {
+        remote = legacy;
+      }
+    }
+    localStorage.removeItem(LEGACY_TABS_KEY);
+  }
+  const restored = remote.map((entry) => {
+    // Рассылка рабочего пространства могла создать вкладку раньше, чем
+    // завершилась стартовая загрузка списка: дубль не создаем.
+    const existing = tabs.find((tab) => tab.id === entry.id);
+    if (existing) return existing;
+    return createTab({
+      id: entry.id,
+      cwd: entry.cwd,
       title: sessionDisplayTitle(entry.id, entry.title),
       hasTranscript: true,
       pinned: true,
-    }),
-  );
+      activate: false,
+    });
+  });
   activeTabId.value = restored[0]?.id ?? null;
   // Истории грузятся параллельно: чтение идет в фоновом потоке бэкенда,
   // а последовательный обход вкладок складывал бы их времена.
   await Promise.all(restored.map((tab) => loadHistory(tab)));
 }
 
+/** Закрепленные вкладки окна из старого localStorage (до общего списка). */
+function readLegacyTabs(): WorkspaceTab[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(LEGACY_TABS_KEY) ?? "[]") as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((item) => {
+      const candidate = item as { id?: unknown; cwd?: unknown; title?: unknown };
+      if (typeof candidate.id !== "string" || typeof candidate.cwd !== "string") return [];
+      return [
+        {
+          id: candidate.id,
+          cwd: candidate.cwd,
+          title: typeof candidate.title === "string" ? candidate.title : "",
+        },
+      ];
+    });
+  } catch {
+    return [];
+  }
+}
+
+/** Догоняет общий список вкладок после переподключения WebSocket. */
+async function refreshWorkspaceTabs(): Promise<void> {
+  try {
+    applyWorkspaceTabs(await workspaceTabs());
+  } catch {
+    // Сервер недоступен: список обновится при следующем переподключении.
+  }
+}
+
 /**
- * После перезагрузки окна (например, возврат кнопкой "назад") процессы
- * Claude в бэкенде живы: возвращаем вкладкам признак запущенного процесса
- * и статус идущего хода, иначе вкладка выглядит серой, хотя ответ идет.
+ * Зеркалит общий список вкладок с хоста: вкладки с других устройств
+ * появляются, закрытые где-то еще - убираются, имена обновляются.
+ * Фоновые вкладки не перехватывают активность.
+ */
+function applyWorkspaceTabs(remote: WorkspaceTab[]): void {
+  const remoteIds = new Set(remote.map((entry) => entry.id));
+  for (const tab of [...tabs]) {
+    if (!tab.pinned || remoteIds.has(tab.id) || pendingWorkspaceAdds.has(tab.id)) continue;
+    removeTabLocally(tab.id, true);
+  }
+  for (const entry of remote) {
+    const existing = tabs.find((tab) => tab.id === entry.id);
+    if (existing) {
+      existing.pinned = true;
+      if (!existing.cwd) existing.cwd = entry.cwd;
+      const nextTitle = sessionDisplayTitle(entry.id, entry.title);
+      if (!customSessionTitle(existing.id) && nextTitle && existing.title !== nextTitle) {
+        existing.title = nextTitle;
+      }
+      continue;
+    }
+    const tab = createTab({
+      id: entry.id,
+      cwd: entry.cwd,
+      title: sessionDisplayTitle(entry.id, entry.title),
+      hasTranscript: true,
+      pinned: true,
+      activate: false,
+    });
+    // История и подписка на живой процесс: вкладка с другого устройства
+    // ведет себя так же, как открытая здесь.
+    void loadHistory(tab).then(() => attachIfLive(tab));
+  }
+}
+
+/** Убирает вкладку из локального списка; с stopProcess клиент еще и
+ *  отписывается от событий (процесс умирает у последнего подписчика). */
+function removeTabLocally(id: string, stopProcess: boolean): void {
+  const index = tabs.findIndex((tab) => tab.id === id);
+  if (index < 0) return;
+  tabs.splice(index, 1);
+  if (activeTabId.value === id) {
+    activeTabId.value = tabs[Math.min(index, tabs.length - 1)]?.id ?? null;
+  }
+  if (stopProcess) {
+    void stopSession(id).catch(() => {
+      // Сессия уже завершилась или процесс остановлен другим клиентом.
+    });
+  }
+}
+
+let restoreLiveInFlight: Promise<void> | null = null;
+
+/**
+ * После перезагрузки окна (например, возврат кнопкой "назад") или
+ * переподключения WebSocket процессы Claude в бэкенде живы: возвращаем
+ * вкладкам признак запущенного процесса и статус идущего хода, иначе
+ * вкладка выглядит серой, хотя ответ идет.
  */
 async function restoreLiveSessions(): Promise<void> {
-  let live: Awaited<ReturnType<typeof liveSessions>>;
+  if (restoreLiveInFlight) return restoreLiveInFlight;
+  restoreLiveInFlight = attachLiveSessions().finally(() => {
+    restoreLiveInFlight = null;
+  });
+  return restoreLiveInFlight;
+}
+
+async function attachLiveSessions(): Promise<void> {
+  let live: LiveSessionInfo[];
   try {
     live = await liveSessions();
   } catch {
     return;
   }
-  for (const info of live) {
-    const tab = tabs.find((candidate) => candidate.id === info.sessionId);
-    if (!tab) continue;
-    tab.running = true;
-    tab.allowBypassPermissions = info.allowBypassPermissions;
-    if (info.busySinceMs !== null) {
-      tab.busy = true;
-      tab.turnStartedAt = info.busySinceMs;
-      tab.outcome = null;
+  const liveById = new Map(live.map((info) => [info.sessionId, info]));
+  for (const tab of tabs) {
+    const info = liveById.get(tab.id);
+    if (!info) {
+      // Процесс завершился, пока связи не было (например, приложение на
+      // хосте перезапустили): снимаем устаревший статус живой сессии, иначе
+      // вкладка не сможет запустить новый процесс.
+      if (tab.running) applySessionEvent(tab, { kind: "session_exited" });
+      continue;
     }
-    // Канал событий привязан к окну: после перезагрузки подключаем его
-    // заново, повторный start_session подменяет канал живого процесса.
     try {
-      await startSessionWithEvents({
-        sessionId: tab.id,
-        cwd: tab.cwd,
-        resume: true,
-        model: startModelFlag(tab),
-        allowBypassPermissions: tab.allowBypassPermissions === true,
-      });
+      await attachLiveTab(tab, info);
     } catch {
       // Процесс мог завершиться между снимком live_sessions и подключением.
     }
   }
+}
+
+/** Открытая сессия уже жива (ход идет или процесс запущен другим
+ *  устройством): подписываемся на события и показываем статус хода. */
+async function attachIfLive(tab: SessionTab): Promise<void> {
+  let live: LiveSessionInfo[];
+  try {
+    live = await liveSessions();
+  } catch {
+    return;
+  }
+  const info = live.find((candidate) => candidate.sessionId === tab.id);
+  if (!info) return;
+  try {
+    await attachLiveTab(tab, info);
+  } catch {
+    // Процесс мог завершиться между снимком live_sessions и подключением.
+  }
+}
+
+/** Возвращает вкладке статус живого процесса и подписывает ее на события.
+ *  Подписчик привязан к окну или вкладке браузера: повторный start_session
+ *  подменяет подписчика живого процесса и шлет initialize заново. */
+function attachLiveTab(tab: SessionTab, info: LiveSessionInfo): Promise<void> {
+  tab.running = true;
+  tab.allowBypassPermissions = info.allowBypassPermissions;
+  if (info.busySinceMs !== null) {
+    tab.busy = true;
+    tab.turnStartedAt = info.busySinceMs;
+    tab.outcome = null;
+  }
+  return startSessionWithEvents({
+    sessionId: tab.id,
+    cwd: tab.cwd,
+    resume: true,
+    model: startModelFlag(tab),
+    allowBypassPermissions: tab.allowBypassPermissions === true,
+  });
 }

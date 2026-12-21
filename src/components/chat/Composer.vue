@@ -3,7 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, wa
 
 import { searchPaths } from "../../lib/api/sessions";
 import { useImageAttachments } from "../../lib/composables/useImageAttachments";
-import { useVoiceInput } from "../../lib/composables/useVoiceInput";
+import { compactViewport } from "../../lib/composables/useSidebarVisibility";
+import { useVoiceInput, voiceCaptureAvailable } from "../../lib/composables/useVoiceInput";
 import { interrupt, sendMessage } from "../../lib/modules/session-manager";
 import { matchSlashCommands, type CommandSuggestion } from "../../lib/modules/slash-commands";
 import type { SessionTab } from "../../lib/types";
@@ -36,6 +37,20 @@ const {
 function readVoiceLevel(): number {
   return voiceLevel.current;
 }
+/** Подсказка микрофона: по HTTP в локальной сети запись недоступна. */
+const micTitle = computed(() =>
+  voiceCaptureAvailable
+    ? recording.value
+      ? "Остановить запись (Ctrl+Shift+Space)"
+      : "Записать голосовое сообщение (Ctrl+Shift+Space)"
+    : "Голосовой ввод доступен только по HTTPS (или на localhost)",
+);
+/** На телефоне длинная подсказка не влезает в поле: оставляем короткую. */
+const placeholder = computed(() =>
+  compactViewport.value
+    ? "Сообщение для Claude..."
+    : "Сообщение для Claude... (Enter - отправить, Shift+Enter - новая строка, @ - файлы, / - команды)",
+);
 const {
   attachments,
   addFromDialog,
@@ -400,7 +415,7 @@ async function restoreCaretAfterRecording(): Promise<void> {
         class="mic"
         :class="{ recording }"
         :disabled="preparing"
-        :title="recording ? 'Остановить запись (Ctrl+Shift+Space)' : 'Записать голосовое сообщение (Ctrl+Shift+Space)'"
+        :title="micTitle"
         @click="toggleRecording"
       >
         <span v-if="preparing" class="spinner" />
@@ -417,7 +432,7 @@ async function restoreCaretAfterRecording(): Promise<void> {
           v-model="text"
           class="input"
           rows="2"
-          placeholder="Сообщение для Claude... (Enter - отправить, Shift+Enter - новая строка, @ - файлы, / - команды)"
+          :placeholder="placeholder"
           :readonly="recording"
           @keydown="onKeydown"
           @paste="addFromClipboard"
@@ -444,7 +459,8 @@ async function restoreCaretAfterRecording(): Promise<void> {
       </button>
       <button
         class="send"
-        title="Отправить (Enter)"
+        :class="{ queueing: tab.busy }"
+        :title="tab.busy ? 'Встанет в очередь: Claude еще отвечает (Enter)' : 'Отправить (Enter)'"
         aria-label="Отправить"
         :disabled="!text.trim() && attachments.length === 0"
         @click="send"
@@ -727,6 +743,12 @@ async function restoreCaretAfterRecording(): Promise<void> {
   color: var(--accent);
 }
 
+/* Идет ответ: отправка встанет в очередь, а не уйдет сразу - подсказываем
+   это пунктирной рамкой и title. */
+.send.queueing:not(:disabled) {
+  border-style: dashed;
+}
+
 .send:not(:disabled):hover {
   background: var(--accent);
   color: var(--bg);
@@ -764,5 +786,113 @@ async function restoreCaretAfterRecording(): Promise<void> {
 .panel-pop-leave-to {
   opacity: 0;
   transform: translateY(6px);
+}
+
+@media (max-width: 720px) {
+  .composer {
+    padding: 8px 10px 10px;
+    gap: 6px;
+  }
+
+  .composer-error {
+    font-size: 13px;
+  }
+
+  .composer-row {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  /* Поле ввода во всю ширину строкой выше, кнопки под ним: на узком экране
+     четыре круглые кнопки в одной строке сжимали поле до пары букв. */
+  .input-wrap {
+    order: -1;
+    flex-basis: 100%;
+  }
+
+  .stop,
+  .send {
+    margin-left: auto;
+  }
+
+  .stop + .send {
+    margin-left: 0;
+  }
+
+  /* Кнопки по 44px: минимальная удобная площадка для пальца. */
+  .attach,
+  .mic,
+  .send,
+  .stop {
+    width: 44px;
+    height: 44px;
+  }
+
+  .attach svg,
+  .mic svg,
+  .send svg,
+  .stop svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  .input {
+    min-height: 44px;
+    padding: 10px 12px;
+    /* 16px обязательны: iOS Safari зумит страницу на полях меньше. */
+    font-size: 16px;
+    /* Поле растет по мере набора, а пустое занимает одну строку: лента
+       над композером на телефоне получает больше высоты. */
+    field-sizing: content;
+  }
+
+  .input-wrap.shell-mode .input {
+    font-size: 16px;
+  }
+
+  /* Ручка высоты нужна мыши; на тач-экране только мешает полю. */
+  .resize-handle {
+    display: none;
+  }
+
+  .suggestions {
+    max-height: 42vh;
+    padding: 6px;
+    border-radius: 12px;
+  }
+
+  .suggestion {
+    gap: 2px;
+    padding: 10px 10px;
+    border-radius: 10px;
+    font-size: 15px;
+  }
+
+  .suggestion-arg,
+  .suggestion-description {
+    font-size: 13px;
+  }
+
+  .shell-hint {
+    padding: 5px 10px;
+    font-size: 13px;
+  }
+
+  .attachment-image {
+    width: 72px;
+    height: 72px;
+  }
+
+  .attachment-remove {
+    top: -8px;
+    right: -8px;
+    width: 26px;
+    height: 26px;
+  }
+
+  .attachment-remove svg {
+    width: 14px;
+    height: 14px;
+  }
 }
 </style>

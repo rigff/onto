@@ -1,19 +1,29 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, defineAsyncComponent, ref } from "vue";
 
-import { describeToolCall, displayToolName } from "../../lib/modules/tool-format";
+import { errorsLabel, stepsLabel, summarizeActivity } from "../../lib/modules/activity-summary";
+import { isChatExpanded, rememberChatExpanded } from "../../lib/modules/chat-expanded";
 import { formatDuration } from "../../lib/modules/timestamps";
+import { describeToolCall, displayToolName, type ToolView } from "../../lib/modules/tool-format";
 import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import DiffView from "./DiffView.vue";
 import ToolResultCard from "./ToolResultCard.vue";
 
+// Лог подагента ссылается на карточки вызовов - асинхронный импорт рвет цикл.
+const SubagentLog = defineAsyncComponent(() => import("./SubagentLog.vue"));
+
 const props = defineProps<{ message: DisplayMessage; result?: DisplayMessage }>();
 
-const expanded = ref(false);
-// Пока инструмент стримится, ввод еще не разобран: показываем сырой частичный JSON.
+const expanded = ref(isChatExpanded(props.message.id));
+// Пока инструмент стримится, ввод еще не разобран: не подсовываем "null"
+// в тело и title, а показываем ожидание разбора.
 const pending = computed(() => props.message.input === undefined);
-const view = computed(() => describeToolCall(props.message.toolName ?? "tool", props.message.input));
+const view = computed<ToolView>(() =>
+  pending.value
+    ? { summary: "читает ввод…" }
+    : describeToolCall(props.message.toolName ?? "tool", props.message.input),
+);
 const diffView = computed(() => (view.value.detail?.kind === "diff" ? view.value.detail : null));
 const textView = computed(() =>
   view.value.detail && view.value.detail.kind !== "diff" ? view.value.detail.text : null,
@@ -21,6 +31,13 @@ const textView = computed(() =>
 const hasInputDetail = computed(
   () => diffView.value !== null || textView.value !== null || pending.value,
 );
+const running = computed(() => !pending.value && props.message.durationMs === undefined);
+const failed = computed(() => props.result?.isError === true);
+
+function toggle(): void {
+  expanded.value = !expanded.value;
+  rememberChatExpanded(props.message.id, expanded.value);
+}
 
 /** Цвет инструмента по семейству: как подсветка в терминале. */
 function toolTone(name: string | undefined): string {
@@ -43,28 +60,56 @@ const hintParts = computed<Array<{ text: string; cls: string }>>(() => {
   }
   return parts;
 });
+
+/** Плашка подагента в шапке: шаги и ошибки из его лога. */
+const subagentBadge = computed(() => {
+  const run = props.message.subagent;
+  if (!run) return null;
+  const stats = summarizeActivity(run.log.messages);
+  const parts: string[] = [];
+  if (stats.actionCount > 0) parts.push(stepsLabel(stats.actionCount));
+  if (stats.errorCount > 0) parts.push(errorsLabel(stats.errorCount));
+  if (run.status === "running") parts.push("идет…");
+  const text = parts.length > 0 ? parts.join(" · ") : run.status === "running" ? "запущен…" : "без шагов";
+  return { text, running: run.status === "running" };
+});
 </script>
 
 <template>
-  <div class="tool-use">
-    <button class="tool-header" :title="view.summary" @click="expanded = !expanded">
+  <div class="tool-use" :class="{ error: failed }">
+    <button
+      class="tool-header"
+      :title="pending ? 'Ввод ещё не разобран' : (view.title ?? view.summary)"
+      :aria-expanded="expanded"
+      @click="toggle"
+    >
       <Icon class="chevron row-icon" name="chevron" :size="12" :rotate="expanded ? 90 : 0" />
       <span class="tool-name" :class="toolTone(message.toolName)">{{ displayToolName(message.toolName ?? "") }}</span>
-      <span class="tool-summary">{{ pending ? "(...)" : `(${view.summary})` }}</span>
+      <span class="tool-summary">({{ view.summary }})</span>
+      <span v-if="failed" class="tool-error-mark">ошибка</span>
+      <span v-if="subagentBadge" class="subagent-badge" :class="{ running: subagentBadge.running }">
+        {{ subagentBadge.text }}
+      </span>
       <span v-if="view.hint" class="tool-hint">
         <span v-for="(part, index) in hintParts" :key="index" :class="part.cls">{{ part.text }}</span>
       </span>
-      <span v-if="message.durationMs !== undefined" class="tool-duration">
+      <span v-if="running" class="tool-running">выполняется…</span>
+      <span v-else-if="message.durationMs !== undefined" class="tool-duration">
         {{ formatDuration(message.durationMs) }}
       </span>
     </button>
     <div v-if="expanded" class="tool-body">
       <!-- Результат вложен прямо под своим вызовом: видно, к какому Read он относится. -->
-      <div v-if="hasInputDetail" class="tool-detail" :class="{ divided: result }">
+      <div
+        v-if="hasInputDetail"
+        class="tool-detail"
+        :class="{ divided: result || message.subagent }"
+      >
         <DiffView v-if="diffView" :lines="diffView.lines" :file-path="diffView.filePath" />
         <pre v-else-if="textView !== null" class="tool-text">{{ textView }}</pre>
         <pre v-else-if="pending" class="tool-text">{{ message.inputPartial }}</pre>
       </div>
+      <SubagentLog v-if="message.subagent" :run="message.subagent" />
       <ToolResultCard v-if="result" :message="result" nested />
     </div>
   </div>
@@ -76,6 +121,10 @@ const hintParts = computed<Array<{ text: string; cls: string }>>(() => {
   border-radius: 8px;
   background: var(--surface);
   overflow: hidden;
+}
+
+.tool-use.error {
+  border-color: var(--danger);
 }
 
 .tool-header {
@@ -94,7 +143,12 @@ const hintParts = computed<Array<{ text: string; cls: string }>>(() => {
 }
 
 .tool-header:hover {
-  background: var(--surface-high);
+  background: var(--hover);
+}
+
+.tool-header:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .chevron {
@@ -115,12 +169,38 @@ const hintParts = computed<Array<{ text: string; cls: string }>>(() => {
   color: var(--orange);
 }
 
-
 .tool-summary {
   color: var(--text-dim);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.tool-error-mark {
+  flex-shrink: 0;
+  color: var(--danger);
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.subagent-badge {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-high);
+  color: var(--text-dim);
+  font-family: var(--font);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.subagent-badge.running {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
 }
 
 .tool-hint {
@@ -138,14 +218,22 @@ const hintParts = computed<Array<{ text: string; cls: string }>>(() => {
   font-weight: 600;
 }
 
-.tool-hint + .tool-duration {
+.tool-hint + .tool-duration,
+.tool-hint + .tool-running,
+.subagent-badge + .tool-hint,
+.subagent-badge + .tool-running,
+.subagent-badge + .tool-duration {
   padding-left: 12px;
 }
 
 /* Без подсказки длительность сама прижимается к правому краю. */
-.tool-summary + .tool-duration {
+.tool-summary + .tool-duration,
+.tool-summary + .tool-running,
+.tool-error-mark + .tool-duration,
+.tool-error-mark + .tool-running,
+.subagent-badge + .tool-duration,
+.subagent-badge + .tool-running {
   margin-left: auto;
-  padding-left: 12px;
 }
 
 .tool-duration {
@@ -155,6 +243,25 @@ const hintParts = computed<Array<{ text: string; cls: string }>>(() => {
   white-space: nowrap;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
+}
+
+.tool-running {
+  color: var(--text-faint);
+  font-family: var(--font);
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  animation: tool-running-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes tool-running-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
 .tool-hint .hint-del {
@@ -170,6 +277,11 @@ const hintParts = computed<Array<{ text: string; cls: string }>>(() => {
 /* Ввод инструмента отделен от вложенного результата тонкой линией. */
 .tool-detail.divided {
   border-bottom: 1px solid var(--border);
+}
+
+/* Путь уже есть в шапке карточки: внутри диффа он не дублируется. */
+.tool-detail :deep(.diff-file) {
+  display: none;
 }
 
 /* В узкой колонке подсказка вызова не помещается и только обрезается. */
@@ -189,5 +301,34 @@ const hintParts = computed<Array<{ text: string; cls: string }>>(() => {
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tool-running {
+    animation: none;
+    opacity: 0.8;
+  }
+}
+
+@media (max-width: 720px) {
+  .tool-header {
+    min-height: 44px;
+    padding: 10px 12px;
+    font-size: 14px;
+  }
+
+  .tool-summary,
+  .tool-duration,
+  .tool-running {
+    font-size: 13px;
+  }
+
+  .tool-text {
+    font-size: 13px;
+  }
+
+  .subagent-badge {
+    font-size: 12px;
+  }
 }
 </style>

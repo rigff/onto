@@ -12,6 +12,7 @@ import AssistantMessage from "./AssistantMessage.vue";
 import ChatMinimap from "./ChatMinimap.vue";
 import CommandMessage from "./CommandMessage.vue";
 import CommandOutputCard from "./CommandOutputCard.vue";
+import CompactSummaryCard from "./CompactSummaryCard.vue";
 import NotificationCard from "./NotificationCard.vue";
 import ShellCommandCard from "./ShellCommandCard.vue";
 import ShellOutputCard from "./ShellOutputCard.vue";
@@ -140,11 +141,15 @@ async function revealAnchor(anchorId: string): Promise<HTMLElement | null> {
     ? anchorId.slice("chat-msg-".length)
     : anchorId;
   const all = entries.value;
-  const entryIndex = all.findIndex((entry) =>
-    entry.kind === "toolGroup" || entry.kind === "activityGroup"
-      ? entry.items.some((item) => item.id === messageId)
-      : entry.message.id === messageId,
-  );
+  const entryIndex = all.findIndex((entry) => {
+    if (entry.kind === "toolGroup" || entry.kind === "activityGroup") {
+      return entry.items.some((item) => item.id === messageId);
+    }
+    if (entry.kind === "toolCall") {
+      return entry.message.id === messageId || entry.result?.id === messageId;
+    }
+    return entry.message.id === messageId;
+  });
   if (entryIndex < 0) return null;
   const margin = Math.floor(ENTRY_PAGE_SIZE / 2);
   const currentEnd = windowEnd.value ?? all.length;
@@ -229,7 +234,7 @@ watch(
     const length = current[0] ?? 0;
     const previousLength = previous[0] ?? 0;
     const last = props.tab.messages[props.tab.messages.length - 1];
-    if (length > previousLength && last?.kind === "user") {
+    if (length > previousLength && (last?.kind === "user" || last?.kind === "compact_summary")) {
       stickToBottom.value = true;
       resetToTail();
       scheduleScrollToBottom();
@@ -256,6 +261,12 @@ watch(
             :items="entry.items"
           />
           <ActivityGroupCard v-else-if="entry.kind === 'activityGroup'" :items="entry.items" />
+          <ToolUseCard
+            v-else-if="entry.kind === 'toolCall'"
+            :id="`chat-msg-${entry.message.id}`"
+            :message="entry.message"
+            :result="entry.result"
+          />
           <template v-else>
             <UserMessage
               v-if="entry.message.kind === 'user'"
@@ -284,6 +295,11 @@ watch(
             />
             <NotificationCard
               v-else-if="entry.message.kind === 'notification'"
+              :id="`chat-msg-${entry.message.id}`"
+              :message="entry.message"
+            />
+            <CompactSummaryCard
+              v-else-if="entry.message.kind === 'compact_summary'"
               :id="`chat-msg-${entry.message.id}`"
               :message="entry.message"
             />
@@ -339,9 +355,12 @@ watch(
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  /* Справа полка под рейку мини-карты и кнопку прокрутки: как в референсе,
-     80px от края под рейку, сообщения заканчиваются левее. */
-  padding: 16px 70px 16px 20px;
+  /* Полоса прокрутки зарезервирована всегда (10px), поэтому правый край
+     колонки стабилен и совпадает с отступом pin-карточек решений. */
+  scrollbar-gutter: stable;
+  /* Справа полка под рейку мини-карты и кнопку прокрутки: 60px + 10px
+     зарезервированной полосы = 70px от края, сообщения заканчиваются левее. */
+  padding: 16px 60px 16px 20px;
   display: flex;
   flex-direction: column;
 }
@@ -402,7 +421,8 @@ watch(
 /* Узкая колонка: полка под мини-карту не нужна, она убирается совсем. */
 @container (max-width: 560px) {
   .message-list {
-    padding-right: 16px;
+    padding-right: 6px;
+    overscroll-behavior-y: contain;
   }
 
   .scroll-bottom {
@@ -411,6 +431,20 @@ watch(
 
   :deep(.chat-minimap) {
     display: none;
+  }
+}
+
+/* Телефон: поля ленты поуже, кнопка прокрутки вниз крупнее для пальца. */
+@container (max-width: 480px) {
+  .message-list {
+    padding: 12px 2px 12px 12px;
+  }
+
+  .scroll-bottom {
+    right: 10px;
+    bottom: 10px;
+    width: 40px;
+    height: 40px;
   }
 }
 </style>

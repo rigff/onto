@@ -19,7 +19,6 @@ pub struct ShellCommandResult {
 }
 
 /// Выполняет команду в cwd; блокирующее ожидание уходит в отдельный поток.
-#[tauri::command]
 pub async fn run_shell_command(cwd: String, command: String) -> Result<ShellCommandResult, String> {
     let command = command.trim().to_string();
     if command.is_empty() {

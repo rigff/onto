@@ -5,7 +5,6 @@
 const ALLOWED_SCHEMES: [&str; 3] = ["http://", "https://", "mailto:"];
 
 /// Открывает ссылку системным обработчиком по умолчанию.
-#[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), String> {
     let url = url.trim();
     if !has_allowed_scheme(url) || url.chars().any(char::is_control) {

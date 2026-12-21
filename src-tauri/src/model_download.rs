@@ -1,15 +1,19 @@
-//! Загрузка голосовых моделей tinyasr с Hugging Face и доступ к ним для WebView.
-//! Модели хранятся в app_data/models как <код>.tzf рядом с silero_vad.onnx и
-//! отдаются фронтенду байтами по команде: так WebView получает ArrayBuffer без
-//! настройки asset-протокола и CSP. Каталог моделей - в voice_models.rs.
+//! Загрузка голосовых моделей tinyasr с Hugging Face и доступ к ним для
+//! браузера и WebView. Модели хранятся в app_data/models как <код>.tzf рядом
+//! с silero_vad.onnx и отдаются фронтенду байтами по команде: так клиент
+//! получает ArrayBuffer без настройки asset-протокола и CSP. Каталог моделей -
+//! в voice_models.rs.
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use flate2::read::GzDecoder;
-use tauri::{AppHandle, Manager};
+use tauri::State;
+
+use crate::context::AppContext;
 
 const BASE_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main";
 const VAD_REMOTE_NAME: &str = "models/silero_vad.onnx.gz";
@@ -29,12 +33,6 @@ pub struct VoiceModelStatus {
     pub installed: Vec<String>,
 }
 
-pub fn models_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|error| error.to_string())?.join("models");
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    Ok(dir)
-}
-
 /// Код модели повторяет имя файла tinyasr: строчные латинские буквы, цифры,
 /// дефис и подчеркивание. Белый список символов не дает выйти из каталога.
 pub fn is_valid_model_code(code: &str) -> bool {
@@ -44,11 +42,16 @@ pub fn is_valid_model_code(code: &str) -> bool {
             .all(|symbol| symbol.is_ascii_lowercase() || symbol.is_ascii_digit() || symbol == '-' || symbol == '_')
 }
 
-#[tauri::command]
-pub async fn voice_model_status(app: AppHandle) -> Result<VoiceModelStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || models_dir(&app).map(|dir| status_for_dir(&dir)))
+/// Готовность моделей на диске; общая логика окна и веб-API.
+pub async fn status(ctx: Arc<AppContext>) -> Result<VoiceModelStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || ctx.models_dir().map(|dir| status_for_dir(&dir)))
         .await
         .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn voice_model_status(ctx: State<'_, Arc<AppContext>>) -> Result<VoiceModelStatus, String> {
+    status(Arc::clone(ctx.inner())).await
 }
 
 fn status_for_dir(dir: &Path) -> VoiceModelStatus {
@@ -72,14 +75,14 @@ fn status_for_dir(dir: &Path) -> VoiceModelStatus {
     }
 }
 
-/// Скачивает выбранную модель и Silero VAD, если их еще нет на диске.
-#[tauri::command]
-pub async fn download_voice_model(app: AppHandle, code: String) -> Result<VoiceModelStatus, String> {
+/// Скачивает выбранную модель и Silero VAD, если их еще нет на диске;
+/// общая логика окна и веб-API.
+pub async fn download(ctx: Arc<AppContext>, code: String) -> Result<VoiceModelStatus, String> {
     if !is_valid_model_code(&code) {
         return Err("Недопустимый код модели".to_string());
     }
     let _guard = DownloadGuard::acquire()?;
-    let dir = models_dir(&app)?;
+    let dir = ctx.models_dir()?;
     let client = reqwest::Client::builder()
         .user_agent("onto/0.1")
         .build()
@@ -94,6 +97,11 @@ pub async fn download_voice_model(app: AppHandle, code: String) -> Result<VoiceM
         download_one(&client, &format!("models/{code}.tzf.gz"), &local_path).await?;
     }
     Ok(status_for_dir(&dir))
+}
+
+#[tauri::command]
+pub async fn download_voice_model(ctx: State<'_, Arc<AppContext>>, code: String) -> Result<VoiceModelStatus, String> {
+    download(Arc::clone(ctx.inner()), code).await
 }
 
 /// Захват на время загрузки; снимается при любом исходе команды.
@@ -141,19 +149,23 @@ async fn download_one(client: &reqwest::Client, remote_name: &str, local_path: &
     Ok(())
 }
 
-/// Удаляет скачанный файл модели с диска.
-#[tauri::command]
-pub async fn delete_voice_model(app: AppHandle, code: String) -> Result<VoiceModelStatus, String> {
+/// Удаляет скачанный файл модели с диска; общая логика окна и веб-API.
+pub async fn delete(ctx: Arc<AppContext>, code: String) -> Result<VoiceModelStatus, String> {
     if !is_valid_model_code(&code) {
         return Err("Недопустимый код модели".to_string());
     }
-    tauri::async_runtime::spawn_blocking(move || delete_blocking(&app, &code))
+    tauri::async_runtime::spawn_blocking(move || delete_blocking(&ctx, &code))
         .await
         .map_err(|error| error.to_string())?
 }
 
-fn delete_blocking(app: &AppHandle, code: &str) -> Result<VoiceModelStatus, String> {
-    let dir = models_dir(app)?;
+#[tauri::command]
+pub async fn delete_voice_model(ctx: State<'_, Arc<AppContext>>, code: String) -> Result<VoiceModelStatus, String> {
+    delete(Arc::clone(ctx.inner()), code).await
+}
+
+fn delete_blocking(ctx: &AppContext, code: &str) -> Result<VoiceModelStatus, String> {
+    let dir = ctx.models_dir()?;
     let path = dir.join(format!("{code}{MODEL_SUFFIX}"));
     if path.is_file() {
         std::fs::remove_file(&path).map_err(|error| format!("Не удалось удалить модель: {error}"))?;
@@ -161,21 +173,27 @@ fn delete_blocking(app: &AppHandle, code: &str) -> Result<VoiceModelStatus, Stri
     Ok(status_for_dir(&dir))
 }
 
-/// Отдает файл модели или VAD фронтенду; Tauri доставляет результат как
-/// ArrayBuffer. Имя проверяется по белому списку, чтобы команда не читала
-/// чужие файлы. Чтение 40 МБ с диска - в отдельном потоке, чтобы не вешать окно.
-#[tauri::command]
-pub async fn load_model_bytes(app: AppHandle, name: String) -> Result<tauri::ipc::Response, String> {
-    tauri::async_runtime::spawn_blocking(move || load_model_bytes_blocking(&app, &name))
+/// Читает байты файла модели или VAD; имя проверяется по белому списку,
+/// чтобы параметр не мог прочитать чужие файлы. Общая логика окна (через
+/// IPC-ответ) и веб-сервера (HTTP-потоком). Чтение 40 МБ с диска - в
+/// отдельном потоке, чтобы не вешать окно.
+pub async fn read_model_bytes(ctx: Arc<AppContext>, name: String) -> Result<Vec<u8>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_model_bytes_blocking(&ctx, &name))
         .await
         .map_err(|error| error.to_string())?
 }
 
-fn load_model_bytes_blocking(app: &AppHandle, name: &str) -> Result<tauri::ipc::Response, String> {
+pub fn read_model_bytes_blocking(ctx: &AppContext, name: &str) -> Result<Vec<u8>, String> {
     let allowed = name == VAD_LOCAL_NAME || name.strip_suffix(MODEL_SUFFIX).is_some_and(is_valid_model_code);
     if !allowed {
         return Err("Неизвестный файл модели".to_string());
     }
-    let bytes = std::fs::read(models_dir(app)?.join(name)).map_err(|error| error.to_string())?;
-    Ok(tauri::ipc::Response::new(bytes))
+    std::fs::read(ctx.models_dir()?.join(name)).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn load_model_bytes(ctx: State<'_, Arc<AppContext>>, name: String) -> Result<tauri::ipc::Response, String> {
+    read_model_bytes(Arc::clone(ctx.inner()), name)
+        .await
+        .map(tauri::ipc::Response::new)
 }

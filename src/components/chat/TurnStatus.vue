@@ -16,7 +16,7 @@ const { activity } = useTurnActivity(() => props.tab);
     <Transition name="turn-text" mode="out-in">
       <span :key="`${activity.label}|${activity.phase}`" class="turn-text">
         <span class="turn-label" :title="activity.label">{{ activity.label }}</span>
-        <span class="turn-meta">{{ activity.elapsedLabel }} · {{ activity.phase }}</span>
+        <span class="turn-meta">{{ activity.elapsedLabel }} · {{ activity.phaseLabel }}</span>
       </span>
     </Transition>
   </span>
@@ -108,6 +108,14 @@ const { activity } = useTurnActivity(() => props.tab);
 .turn-text-enter-from,
 .turn-text-leave-to {
   opacity: 0;
+}
+
+/* В узкой колонке мета уступает место главной подписи статуса: время и
+   фаза не должны сжимать «Жду вашего решения» до нуля. */
+@container (max-width: 540px) {
+  .turn-meta {
+    display: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

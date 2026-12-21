@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 
+import { isChatExpanded, rememberChatExpanded } from "../../lib/modules/chat-expanded";
 import { oneLine } from "../../lib/modules/tool-format";
 import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
@@ -9,18 +10,28 @@ const props = withDefaults(defineProps<{ message: DisplayMessage; nested?: boole
   nested: false,
 });
 
-const expanded = ref(false);
+const expanded = ref(isChatExpanded(props.message.id));
 // Первая непустая строка результата видна и в свернутом виде, как в терминале.
-const preview = computed(() => {
-  const firstLine = props.message.text.split("\n").find((line) => line.trim().length > 0) ?? "";
-  return oneLine(firstLine, 140);
-});
+const firstLine = computed(
+  () => props.message.text.split("\n").find((line) => line.trim().length > 0) ?? "",
+);
+const preview = computed(() => oneLine(firstLine.value, 140));
+
+function toggle(): void {
+  expanded.value = !expanded.value;
+  rememberChatExpanded(props.message.id, expanded.value);
+}
 </script>
 
 <template>
   <div class="tool-result" :class="{ error: message.isError, nested }">
-    <button class="result-header" @click="expanded = !expanded">
-      <Icon class="chevron row-icon" name="chevron" :size="12" :rotate="expanded ? 90 : 0" />
+    <button
+      class="result-header"
+      :title="firstLine || undefined"
+      :aria-expanded="expanded"
+      @click="toggle"
+    >
+      <Icon class="row-icon" name="chevron" :size="12" :rotate="expanded ? 90 : 0" />
       <span class="result-label">{{ message.isError ? "Результат (ошибка)" : "Результат" }}</span>
       <span v-if="preview" class="result-preview">{{ preview }}</span>
     </button>
@@ -46,6 +57,11 @@ const preview = computed(() => {
   border-color: var(--danger);
 }
 
+/* Вложенная ошибка без рамки опознается по красной подложке шапки. */
+.tool-result.nested.error .result-header {
+  background: var(--danger-soft);
+}
+
 .result-header {
   display: flex;
   align-items: center;
@@ -61,7 +77,12 @@ const preview = computed(() => {
 }
 
 .result-header:hover {
-  background: var(--surface-high);
+  background: var(--hover);
+}
+
+.result-header:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .chevron {
@@ -96,5 +117,17 @@ const preview = computed(() => {
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+@media (max-width: 720px) {
+  .result-header {
+    min-height: 42px;
+    padding: 9px 12px;
+    font-size: 13px;
+  }
+
+  .result-text {
+    font-size: 13px;
+  }
 }
 </style>

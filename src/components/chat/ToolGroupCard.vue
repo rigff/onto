@@ -1,9 +1,15 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 
 import { actionsLabel, errorsLabel, summarizeActivity } from "../../lib/modules/activity-summary";
-import { displayToolName } from "../../lib/modules/tool-format";
+import {
+  expandAllGroups,
+  isChatExpanded,
+  rememberChatExpanded,
+  toggleAllChatGroups,
+} from "../../lib/modules/chat-expanded";
 import { formatDuration } from "../../lib/modules/timestamps";
+import { displayToolName } from "../../lib/modules/tool-format";
 import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import RollingCount from "../ui/RollingCount.vue";
@@ -12,7 +18,27 @@ import ToolUseCard from "./ToolUseCard.vue";
 
 const props = defineProps<{ items: DisplayMessage[] }>();
 
-const expanded = ref(false);
+const groupKey = computed(() => `group-${props.items[0]?.id ?? ""}`);
+const expanded = ref(
+  isChatExpanded(groupKey.value) || props.items.some((item) => isChatExpanded(item.id)),
+);
+
+function setExpanded(next: boolean): void {
+  expanded.value = next;
+  rememberChatExpanded(groupKey.value, next);
+}
+
+function onToggle(event: MouseEvent): void {
+  if (event.shiftKey) {
+    toggleAllChatGroups(!expanded.value);
+    return;
+  }
+  setExpanded(!expanded.value);
+}
+
+watch(expandAllGroups, (signal) => {
+  if (signal) setExpanded(signal.expanded);
+});
 
 interface ToolPair {
   key: string;
@@ -52,24 +78,53 @@ const toolCounts = computed(() => summary.value.toolCounts);
 const actionCount = computed(() => summary.value.actionCount);
 const errorCount = computed(() => summary.value.errorCount);
 const totalDurationMs = computed(() => summary.value.totalDurationMs);
+
+interface GroupChip {
+  key: string;
+  label: string;
+  tone: string;
+  count: number;
+  comma: boolean;
+}
+
+const chips = computed<GroupChip[]>(() =>
+  toolCounts.value.map((tool, index) => ({
+    key: `tool-${tool.name}`,
+    label: displayToolName(tool.name),
+    tone: tool.tone,
+    count: tool.count,
+    comma: index > 0,
+  })),
+);
+
+const headerTitle = computed(() => {
+  const parts = chips.value.map((chip) => `${chip.label} ×${chip.count}`);
+  if (actionCount.value > 0) parts.push(actionsLabel(actionCount.value));
+  if (errorCount.value > 0) parts.push(errorsLabel(errorCount.value));
+  if (totalDurationMs.value > 0) parts.push(formatDuration(totalDurationMs.value));
+  return `Цепочка вызовов: ${parts.join(" · ")} (Shift+клик - все группы)`;
+});
 </script>
 
 <template>
   <div class="tool-group">
-    <button class="group-header" :title="`Цепочка вызовов: ${toolCounts.map((tool) => `${tool.name} ×${tool.count}`).join(', ')}`" @click="expanded = !expanded">
+    <button class="group-header" :title="headerTitle" :aria-expanded="expanded" @click="onToggle">
       <Icon class="chevron row-icon" name="chevron" :size="12" :rotate="expanded ? 90 : 0" />
-      <TransitionGroup name="group-chip" tag="span" class="group-summary">
-        <span v-for="tool in toolCounts" :key="`tool-${tool.name}`" class="group-chip">
-          <span class="group-tool" :class="tool.tone">{{ displayToolName(tool.name) }}</span>
-          <span class="group-count"> ×<RollingCount :value="tool.count" /></span>
+      <span class="group-summary">
+        <TransitionGroup name="group-chip" tag="span">
+          <span v-for="chip in chips" :key="chip.key" class="group-chip">
+            <span v-if="chip.comma" class="group-comma">, </span>
+            <span class="group-tool" :class="chip.tone">{{ chip.label }}</span>
+            <span class="group-count"> ×<RollingCount :value="chip.count" /></span>
+          </span>
+        </TransitionGroup>
+      </span>
+      <span class="group-tail">
+        <span v-if="errorCount > 0" class="group-errors">{{ errorsLabel(errorCount) }}</span>
+        <span class="group-total">
+          <RollingCount :value="actionsLabel(actionCount)" />
+          <template v-if="totalDurationMs > 0"> · <RollingCount :value="formatDuration(totalDurationMs)" /></template>
         </span>
-      </TransitionGroup>
-      <span class="group-total">
-        <RollingCount :value="actionsLabel(actionCount)" />
-        <template v-if="errorCount > 0">
-          · <span class="group-errors"><RollingCount :value="errorsLabel(errorCount)" /></span>
-        </template>
-        <template v-if="totalDurationMs > 0"> · <RollingCount :value="formatDuration(totalDurationMs)" /></template>
       </span>
     </button>
     <TransitionGroup v-if="expanded" name="group-entry" tag="div" class="group-body">
@@ -111,12 +166,18 @@ const totalDurationMs = computed(() => summary.value.totalDurationMs);
   background: var(--hover);
 }
 
+.group-header:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
 .chevron {
   color: var(--text-faint);
   flex-shrink: 0;
 }
 
 .group-summary {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -126,8 +187,7 @@ const totalDurationMs = computed(() => summary.value.totalDurationMs);
   display: inline-block;
 }
 
-.group-chip + .group-chip::before {
-  content: ", ";
+.group-comma {
   color: var(--text-faint);
 }
 
@@ -162,24 +222,33 @@ const totalDurationMs = computed(() => summary.value.totalDurationMs);
   color: var(--text-dim);
 }
 
-.group-total {
+.group-tail {
   margin-left: auto;
   padding-left: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.group-total {
   color: var(--text-faint);
   font-family: var(--font);
   font-size: 12px;
   white-space: nowrap;
-  flex-shrink: 0;
 }
 
 .group-errors {
   color: var(--danger);
-  font-weight: 500;
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .group-body {
   border-top: 1px solid var(--border);
-  background: var(--bg);
+  background: var(--strip);
   padding: 8px;
   display: flex;
   flex-direction: column;
@@ -200,6 +269,31 @@ const totalDurationMs = computed(() => summary.value.totalDurationMs);
 @container (max-width: 500px) {
   .group-total {
     display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .group-chip-enter-active,
+  .group-chip-leave-active,
+  .group-entry-enter-active {
+    transition: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .group-header {
+    min-height: 44px;
+    padding: 10px 12px;
+    font-size: 14px;
+  }
+
+  .chevron {
+    width: 15px;
+    height: 15px;
+  }
+
+  .group-errors {
+    font-size: 13px;
   }
 }
 </style>

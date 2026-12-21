@@ -48,7 +48,11 @@ export function buildChatTurns(messages: DisplayMessage[]): ChatTurnMarker[] {
   };
 
   for (const message of messages) {
-    if (message.kind === "user" || message.kind === "command") {
+    if (
+      message.kind === "user" ||
+      message.kind === "command" ||
+      message.kind === "compact_summary"
+    ) {
       startBucket(message, turnTitle(message));
       continue;
     }
@@ -85,7 +89,9 @@ function replyPreview(message: DisplayMessage): string {
 function turnTitle(message: DisplayMessage): string {
   let title = titleCache.get(message);
   if (title === undefined) {
-    if (message.kind === "command") {
+    if (message.kind === "compact_summary") {
+      title = "Контекст сжат";
+    } else if (message.kind === "command") {
       title = message.text;
     } else {
       const text = oneLine(message.text, TITLE_MAX_CHARS);

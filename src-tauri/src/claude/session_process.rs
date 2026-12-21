@@ -1,7 +1,9 @@
 //! Жизненный цикл процессов Claude Code: по одному процессу на открытую вкладку.
 //! Каждая сессия общается по протоколу stream-json через stdin/stdout.
+//! События сессии уходят всем подключенным подписчикам: окну приложения и
+//! веб-клиентам (телефон, другой компьютер).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,32 +13,69 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager};
 
 use super::permissions::PendingPermissions;
 use super::{process, protocol, stream_reader};
-use crate::models::{ImageAttachment, LiveSessionInfo, SessionEvent};
+use crate::message_origins::MessageOrigins;
+use crate::models::{ImageAttachment, LiveSessionInfo, MessageOrigin, SessionEvent};
 
-/// Канал событий сессии: поток чтения держит общую копию, а повторный
-/// start_session (например, после перезагрузки окна) подменяет канал,
-/// не перезапуская процесс.
-#[derive(Clone)]
-pub struct SessionEventSink {
-    events: Arc<Mutex<Channel<SessionEvent>>>,
+/// Куда доставлять события сессии: оконный канал Tauri или WebSocket клиента.
+pub trait SessionEventSink: Send + Sync {
+    /// false - подписчик больше не принимает события, его пора убрать.
+    fn send(&self, event: SessionEvent) -> bool;
 }
 
-impl SessionEventSink {
-    fn new(events: Channel<SessionEvent>) -> Self {
-        Self { events: Arc::new(Mutex::new(events)) }
+/// Канал окна приложения как подписчик на события сессии.
+pub struct ChannelEventSink {
+    channel: Channel<SessionEvent>,
+}
+
+impl ChannelEventSink {
+    pub fn new(channel: Channel<SessionEvent>) -> Self {
+        Self { channel }
+    }
+}
+
+impl SessionEventSink for ChannelEventSink {
+    fn send(&self, event: SessionEvent) -> bool {
+        // Отправка в перезагруженное окно может не дойти: такой подписчик
+        // больше не нужен, при переподключении окно подпишется заново.
+        self.channel.send(event).is_ok()
+    }
+}
+
+/// Подписчики одной сессии: каждое событие получают все подключенные клиенты.
+#[derive(Clone, Default)]
+pub struct SessionEventBus {
+    subscribers: Arc<Mutex<HashMap<String, Arc<dyn SessionEventSink>>>>,
+}
+
+impl SessionEventBus {
+    pub fn new() -> Self {
+        Self::default()
     }
 
+    /// Подписывает клиента; повторная подписка с тем же id заменяет канал
+    /// (например, после перезагрузки окна или переподключения WebSocket).
+    pub fn subscribe(&self, subscriber_id: String, sink: Arc<dyn SessionEventSink>) {
+        self.subscribers.lock().unwrap().insert(subscriber_id, sink);
+    }
+
+    /// Рассылает событие всем подписчикам; мертвые каналы отбрасываются.
     pub fn send(&self, event: SessionEvent) {
-        let events = self.events.lock().unwrap();
-        let _ = events.send(event);
+        let mut subscribers = self.subscribers.lock().unwrap();
+        subscribers.retain(|_, sink| sink.send(event.clone()));
     }
 
-    fn replace(&self, events: Channel<SessionEvent>) {
-        *self.events.lock().unwrap() = events;
+    /// Отписывает клиента; возвращает, сколько подписчиков осталось.
+    pub fn remove(&self, subscriber_id: &str) -> usize {
+        let mut subscribers = self.subscribers.lock().unwrap();
+        subscribers.remove(subscriber_id);
+        subscribers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.subscribers.lock().unwrap().is_empty()
     }
 }
 
@@ -55,36 +94,71 @@ struct RunningSession {
     /// watcher выхода не шлет session_exited, чтобы не сбить новый процесс.
     stop_requested: Arc<AtomicBool>,
     /// Куда уходят события процесса.
-    events: SessionEventSink,
+    bus: SessionEventBus,
 }
 
 #[derive(Default)]
 pub struct SessionProcessManager {
     sessions: Mutex<HashMap<String, RunningSession>>,
+    /// Шины подписчиков по id сессии. Живут дольше процесса: вкладка,
+    /// открытая до запуска сессии, дождется событий от любого клиента.
+    buses: Mutex<HashMap<String, SessionEventBus>>,
     permissions: PendingPermissions,
+    /// Откуда отправлены сообщения (uuid -> удаленное устройство).
+    origins: Arc<MessageOrigins>,
 }
 
 impl SessionProcessManager {
-    /// Запускает процесс Claude; события идут в канал events.
+    /// Менеджер с общим хранилищем происхождения сообщений.
+    pub fn with_origins(origins: Arc<MessageOrigins>) -> Self {
+        Self { origins, ..Self::default() }
+    }
+
+    /// Происхождение сообщения по uuid: эху из потока и истории нужно знать,
+    /// с какого устройства оно пришло.
+    pub fn origin_for(&self, uuid: &str) -> Option<MessageOrigin> {
+        self.origins.get(uuid)
+    }
+
+    /// Шина сессии для подписчиков; создается по требованию.
+    fn bus_for(&self, session_id: &str) -> SessionEventBus {
+        self.buses
+            .lock()
+            .unwrap()
+            .entry(session_id.to_string())
+            .or_insert_with(SessionEventBus::new)
+            .clone()
+    }
+
+    /// Вкладка клиента слушает события сессии, даже пока процесс не запущен:
+    /// если сессию запустят с другого устройства, события придут и сюда.
+    pub fn watch(&self, session_id: &str, subscriber_id: String, sink: Arc<dyn SessionEventSink>) {
+        self.bus_for(session_id).subscribe(subscriber_id, sink);
+    }
+
+    /// Запускает процесс Claude либо подключает нового подписчика к уже
+    /// живому процессу. Подписчик опознается по subscriber_id: повторная
+    /// подписка тем же id заменяет прежний канал.
     pub fn start(
-        &self,
-        app: &AppHandle,
+        self: &Arc<Self>,
         session_id: &str,
         cwd: &str,
         resume: bool,
         model: Option<&str>,
         allow_bypass_permissions: bool,
-        events: Channel<SessionEvent>,
+        subscriber_id: String,
+        sink: Arc<dyn SessionEventSink>,
     ) -> Result<(), String> {
-        let existing = {
+        let existing_bus = {
             let sessions = self.sessions.lock().unwrap();
-            sessions.get(session_id).map(|session| session.events.clone())
+            sessions.get(session_id).map(|session| session.bus.clone())
         };
-        if let Some(sink) = existing {
-            // Процесс уже запущен (например, окно перезагрузилось): канал
-            // подменяем и повторяем initialize-handshake, чтобы фронтенд
-            // снова получил каталог команд и моделей.
-            sink.replace(events);
+        if let Some(bus) = existing_bus {
+            // Процесс уже запущен (например, окно перезагрузилось или
+            // подключился второй клиент): подписываем его и повторяем
+            // initialize-handshake, чтобы клиент снова получил каталог
+            // команд и моделей.
+            bus.subscribe(subscriber_id, sink);
             let initialize = protocol::initialize(&format!("initialize-{session_id}"));
             let _ = self.write_frame(session_id, &initialize);
             return Ok(());
@@ -126,7 +200,9 @@ impl SessionProcessManager {
         let stderr = child.stderr.take().ok_or("Не удалось получить stderr процесса")?;
 
         let stop_requested = Arc::new(AtomicBool::new(false));
-        let sink = SessionEventSink::new(events);
+        // Шина могла уже родиться: вкладка слушала сессию до запуска процесса.
+        let bus = self.bus_for(session_id);
+        bus.subscribe(subscriber_id, sink);
         self.sessions.lock().unwrap().insert(
             session_id.to_string(),
             RunningSession {
@@ -136,7 +212,7 @@ impl SessionProcessManager {
                 busy_since_ms: None,
                 allow_bypass_permissions,
                 stop_requested: stop_requested.clone(),
-                events: sink.clone(),
+                bus: bus.clone(),
             },
         );
 
@@ -144,19 +220,26 @@ impl SessionProcessManager {
         let initialize = protocol::initialize(&format!("initialize-{session_id}"));
         let _ = self.write_frame(session_id, &initialize);
 
-        stream_reader::spawn_stdout_reader(app.clone(), session_id.to_string(), stdout, sink.clone());
-        stream_reader::spawn_stderr_reader(session_id.to_string(), stderr, sink.clone());
-        spawn_exit_watcher(app.clone(), session_id.to_string(), child, stop_requested, sink);
+        stream_reader::spawn_stdout_reader(Arc::clone(self), session_id.to_string(), stdout, bus.clone());
+        stream_reader::spawn_stderr_reader(session_id.to_string(), stderr, bus.clone());
+        spawn_exit_watcher(Arc::clone(self), session_id.to_string(), child, stop_requested, bus);
         Ok(())
     }
 
+    /// Отправляет сообщение; origin - удаленное устройство-отправитель (None
+    /// для окна на хосте). Метка запоминается до записи в stdin: эхо из
+    /// потока может прийти сразу после кадра.
     pub fn send_message(
         &self,
         session_id: &str,
         uuid: &str,
         text: &str,
         images: &[ImageAttachment],
+        origin: Option<MessageOrigin>,
     ) -> Result<(), String> {
+        if let Some(origin) = origin {
+            self.origins.record(uuid, origin);
+        }
         self.write_frame(session_id, &protocol::user_message(uuid, text, images))?;
         self.mark_turn_sent(session_id);
         Ok(())
@@ -222,21 +305,58 @@ impl SessionProcessManager {
         self.write_frame(session_id, &protocol::set_permission_mode(&format!("set-mode-{session_id}"), mode))
     }
 
-    /// Останавливает сессию вместе с деревом процессов (claude держит bash).
-    pub fn stop(&self, session_id: &str) -> Result<(), String> {
-        let session = {
+    /// Отписывает клиента от сессии и останавливает процесс, только если
+    /// подписчиков не осталось: закрытие вкладки на телефоне не должно убивать
+    /// сессию, которую прямо сейчас смотрит окно на компьютере. Для сессии
+    /// без живого процесса это просто отписка от будущих событий.
+    pub fn stop(&self, session_id: &str, subscriber_id: &str) -> Result<(), String> {
+        let live = self.sessions.lock().unwrap().contains_key(session_id);
+        let remaining = {
+            let mut buses = self.buses.lock().unwrap();
+            let Some(bus) = buses.get(session_id) else {
+                return if live { Err("Сессия не запущена".to_string()) } else { Ok(()) };
+            };
+            let remaining = bus.remove(subscriber_id);
+            // Пустую шину неживой сессии слушать больше некому.
+            if remaining == 0 && !live {
+                buses.remove(session_id);
+            }
+            remaining
+        };
+        if !live || remaining > 0 {
+            return Ok(());
+        }
+        let stopped_pid = {
             let mut sessions = self.sessions.lock().unwrap();
             let Some(session) = sessions.remove(session_id) else {
-                return Err("Сессия не запущена".to_string());
+                return Ok(());
             };
             // Пометка до kill: watcher выхода не должен прислать session_exited,
             // иначе перезапуск сессии (режим без подтверждений) получит событие
             // выхода уже после старта нового процесса и сбросит его состояние.
             session.stop_requested.store(true, Ordering::Release);
-            session
+            session.pid
         };
-        process::kill_process_tree(session.pid);
+        process::kill_process_tree(stopped_pid);
+        // Подписчиков не осталось: пустую шину тоже убираем, если за это
+        // время никто не успел подписаться заново.
+        let mut buses = self.buses.lock().unwrap();
+        if buses.get(session_id).is_some_and(SessionEventBus::is_empty) {
+            buses.remove(session_id);
+        }
         Ok(())
+    }
+
+    /// Отписывает клиента от всех сессий (у него оборвался WebSocket):
+    /// процессы остаются живыми, их можно снова подхватить по live_sessions.
+    pub fn detach_client(&self, subscriber_id: &str) {
+        let live_ids: HashSet<String> = self.sessions.lock().unwrap().keys().cloned().collect();
+        let mut buses = self.buses.lock().unwrap();
+        buses.retain(|session_id, bus| {
+            bus.remove(subscriber_id);
+            // Пустые шины неживых сессий закрытых вкладок больше не нужны.
+            !bus.is_empty() || live_ids.contains(session_id)
+        });
     }
 
     /// Убивает все живые процессы: вызывается при выходе из приложения,
@@ -244,7 +364,15 @@ impl SessionProcessManager {
     pub fn stop_all(&self) {
         let ids: Vec<String> = self.sessions.lock().unwrap().keys().cloned().collect();
         for id in ids {
-            let _ = self.stop(&id);
+            let stopped_pid = {
+                let mut sessions = self.sessions.lock().unwrap();
+                let Some(session) = sessions.remove(&id) else {
+                    continue;
+                };
+                session.stop_requested.store(true, Ordering::Release);
+                session.pid
+            };
+            process::kill_process_tree(stopped_pid);
         }
     }
 
@@ -285,25 +413,152 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// Ждет завершения процесса и убирает сессию из реестра; фронтенд узнает
-/// об этом из события session_exited (кроме намеренной остановки приложением).
+/// Ждет завершения процесса и убирает сессию из реестра; все подписчики
+/// узнают об этом из события session_exited (кроме намеренной остановки).
 fn spawn_exit_watcher(
-    app: AppHandle,
+    manager: Arc<SessionProcessManager>,
     session_id: String,
     mut child: Child,
     stop_requested: Arc<AtomicBool>,
-    events: SessionEventSink,
+    bus: SessionEventBus,
 ) {
     thread::spawn(move || {
         let code = child.wait().ok().and_then(|status| status.code());
         if !stop_requested.load(Ordering::Acquire) {
-            events.send(SessionEvent {
+            bus.send(SessionEvent {
                 session_id: session_id.clone(),
                 payload: serde_json::json!({ "kind": "session_exited", "code": code }),
             });
         }
-        let manager = app.state::<SessionProcessManager>();
         manager.sessions.lock().unwrap().remove(&session_id);
         manager.permissions.forget(&session_id);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Подписчик, считающий доставленные события.
+    struct CountingSink {
+        delivered: Arc<AtomicUsize>,
+    }
+
+    impl SessionEventSink for CountingSink {
+        fn send(&self, _event: SessionEvent) -> bool {
+            self.delivered.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+    }
+
+    /// Подписчик с оборванным каналом: любая отправка возвращает отказ.
+    struct DeadSink;
+
+    impl SessionEventSink for DeadSink {
+        fn send(&self, _event: SessionEvent) -> bool {
+            false
+        }
+    }
+
+    fn counting_sink() -> (Arc<CountingSink>, Arc<AtomicUsize>) {
+        let delivered = Arc::new(AtomicUsize::new(0));
+        (Arc::new(CountingSink { delivered: delivered.clone() }), delivered)
+    }
+
+    fn test_event(session_id: &str) -> SessionEvent {
+        SessionEvent {
+            session_id: session_id.to_string(),
+            payload: serde_json::json!({ "kind": "test" }),
+        }
+    }
+
+    #[test]
+    fn bus_delivers_events_to_every_subscriber() {
+        let bus = SessionEventBus::new();
+        let (window, window_count) = counting_sink();
+        let (phone, phone_count) = counting_sink();
+        bus.subscribe("tauri:main".to_string(), window);
+        bus.subscribe("ws:abc".to_string(), phone);
+        bus.send(test_event("session-1"));
+        assert_eq!(window_count.load(Ordering::Acquire), 1);
+        assert_eq!(phone_count.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn resubscribe_with_same_id_replaces_channel() {
+        let bus = SessionEventBus::new();
+        let (old, old_count) = counting_sink();
+        let (new, new_count) = counting_sink();
+        bus.subscribe("tauri:main".to_string(), old);
+        bus.subscribe("tauri:main".to_string(), new);
+        bus.send(test_event("session-1"));
+        assert_eq!(old_count.load(Ordering::Acquire), 0);
+        assert_eq!(new_count.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn dead_subscriber_is_dropped_and_others_still_receive() {
+        let bus = SessionEventBus::new();
+        let (alive, alive_count) = counting_sink();
+        bus.subscribe("ws:dead".to_string(), Arc::new(DeadSink));
+        bus.subscribe("ws:alive".to_string(), alive);
+        bus.send(test_event("session-1"));
+        bus.send(test_event("session-1"));
+        assert_eq!(alive_count.load(Ordering::Acquire), 2);
+        assert_eq!(bus.subscribers.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn remove_reports_how_many_subscribers_remain() {
+        let bus = SessionEventBus::new();
+        let (first, _) = counting_sink();
+        let (second, _) = counting_sink();
+        bus.subscribe("ws:first".to_string(), first);
+        bus.subscribe("ws:second".to_string(), second);
+        assert_eq!(bus.remove("ws:first"), 1);
+        assert_eq!(bus.remove("ws:second"), 0);
+        // Повторное снятие уже убранного подписчика ничего не ломает.
+        assert_eq!(bus.remove("ws:second"), 0);
+    }
+
+    #[test]
+    fn watch_delivers_events_without_running_process() {
+        let manager = SessionProcessManager::default();
+        let (sink, delivered) = counting_sink();
+        manager.watch("session-1", "ws:phone".to_string(), sink);
+        // Процесс запустил другой клиент: событие уходит и наблюдателю.
+        manager.bus_for("session-1").send(test_event("session-1"));
+        assert_eq!(delivered.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn stop_on_idle_session_only_unsubscribes() {
+        let manager = SessionProcessManager::default();
+        let (sink, delivered) = counting_sink();
+        manager.watch("session-1", "ws:a".to_string(), sink);
+        let bus = manager.bus_for("session-1");
+        assert!(manager.stop("session-1", "ws:a").is_ok());
+        bus.send(test_event("session-1"));
+        assert_eq!(delivered.load(Ordering::Acquire), 0);
+        // Шина неживой сессии без подписчиков не копится в памяти.
+        assert!(!manager.buses.lock().unwrap().contains_key("session-1"));
+    }
+
+    #[test]
+    fn detach_client_drops_its_idle_buses_and_keeps_other_watchers() {
+        let manager = SessionProcessManager::default();
+        let (sink_phone, phone_count) = counting_sink();
+        let (sink_desktop, desktop_count) = counting_sink();
+        manager.watch("session-1", "ws:phone".to_string(), sink_phone);
+        manager.watch("session-1", "tauri:main".to_string(), sink_desktop);
+        manager.watch("session-2", "ws:phone".to_string(), Arc::new(DeadSink));
+        manager.detach_client("ws:phone");
+        manager.bus_for("session-1").send(test_event("session-1"));
+        assert_eq!(desktop_count.load(Ordering::Acquire), 1);
+        assert_eq!(phone_count.load(Ordering::Acquire), 0);
+        let buses = manager.buses.lock().unwrap();
+        assert!(buses.contains_key("session-1"));
+        assert!(!buses.contains_key("session-2"));
+    }
 }

@@ -88,4 +88,39 @@ const languages = computed(() => describeVoiceModelLanguages(selectedVoiceModel.
 .voice-choose:hover {
   background: var(--accent-soft);
 }
+
+@media (max-width: 720px) {
+  .section-title {
+    font-size: 16px;
+  }
+
+  .section-hint {
+    margin-bottom: 12px;
+    font-size: 13px;
+  }
+
+  .voice-current {
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .voice-current-code {
+    font-size: 15px;
+  }
+
+  .voice-current-languages {
+    font-size: 13px;
+  }
+
+  .voice-choose {
+    min-height: 44px;
+    padding: 10px 14px;
+    font-size: 14px;
+  }
+
+  .voice-choose svg {
+    width: 17px;
+    height: 17px;
+  }
+}
 </style>

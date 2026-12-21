@@ -3,15 +3,20 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
 import type { ComponentPublicInstance } from "vue";
 
 import { openInExplorer } from "../../lib/api/files";
-import { sidebarFocusRequest } from "../../lib/composables/useSidebarVisibility";
+import { isTauri } from "../../lib/api/transport";
+import { sidebarFocusRequest, useSidebarVisibility } from "../../lib/composables/useSidebarVisibility";
 import { groupSessionsByFolder } from "../../lib/modules/session-groups";
+import { tabStatus, type TabStatus } from "../../lib/modules/tab-status";
 import { focusComposer } from "../../lib/modules/ui-focus";
+import { openSettingsTab } from "../../lib/modules/settings-tab";
 import {
   createSession,
   openSession,
   recentSessions,
   refreshRecentSessions,
   renameSession,
+  sessionsRefreshError,
+  sessionsRefreshing,
   tabs,
 } from "../../lib/modules/session-manager";
 import { sessionDisplayTitle } from "../../lib/modules/session-titles";
@@ -19,8 +24,48 @@ import type { SessionMeta } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import DeleteSessionDialog from "./DeleteSessionDialog.vue";
 
+/** Поиск по сессиям: показывается, когда список длинный. */
+const filterQuery = ref("");
+const showFilter = computed(() => recentSessions.value.length > 10);
+
 /** Сессии, сгруппированные по папке; внутри и между группами - по времени. */
-const groups = computed(() => groupSessionsByFolder(recentSessions.value));
+const groups = computed(() => {
+  const query = filterQuery.value.trim().toLowerCase();
+  const visible = query
+    ? recentSessions.value.filter(
+        (session) =>
+          sessionDisplayTitle(session.id, session.title).toLowerCase().includes(query) ||
+          session.cwd.toLowerCase().includes(query),
+      )
+    : recentSessions.value;
+  return groupSessionsByFolder(visible);
+});
+
+/** Статус сессии для точки в строке: строится по открытым вкладкам. */
+const statusBySession = computed(() => {
+  const map = new Map<string, TabStatus>();
+  for (const tab of tabs) map.set(tab.id, tabStatus(tab));
+  return map;
+});
+
+function sessionStatus(session: SessionMeta): TabStatus | null {
+  return statusBySession.value.get(session.id) ?? null;
+}
+
+/** В свернутой группе видно, что внутри есть работа или ждущий ответ. */
+function groupAlert(cwd: string): "question" | "working" | null {
+  let working = false;
+  const group = groups.value.find((item) => item.cwd === cwd);
+  for (const session of group?.sessions ?? []) {
+    const status = statusBySession.value.get(session.id);
+    if (status === "question") return "question";
+    if (status === "working") working = true;
+  }
+  return working ? "working" : null;
+}
+
+/** Проводник есть только на машине с приложением: в браузере кнопки нет. */
+const canOpenExplorer = isTauri();
 // Группы по умолчанию свернуты: раскрывается только то, что нужно сейчас.
 const expandedGroups = reactive<Record<string, boolean>>({});
 const pendingDelete = ref<SessionMeta | null>(null);
@@ -89,7 +134,23 @@ function openGroupFolder(cwd: string): void {
 
 /** Создает новую сессию в папке группы и ставит фокус в поле ввода. */
 function createGroupSession(cwd: string): void {
+  closeDrawer();
   void createSession(cwd).then(() => focusComposer());
+}
+
+// На телефоне панель - шторка поверх сессии: выбор закрывает ее сразу.
+const { closeDrawer, compactViewport, sidebarVisible } = useSidebarVisibility();
+
+/** Настройки из шторки: на узком окне шестеренка живет здесь. */
+function openSettings(): void {
+  closeDrawer();
+  openSettingsTab();
+}
+
+/** Открывает сессию из списка и убирает шторку панели. */
+function openFromList(session: SessionMeta): void {
+  closeDrawer();
+  void openSession(session);
 }
 
 const clockFormatter = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" });
@@ -144,14 +205,45 @@ watch(sidebarFocusRequest, async () => {
   focusPanel();
 });
 
+// Шторка на узком окне: при открытии фокус уходит в панель, Tab по ней
+// замыкается (см. onKeydown), Esc закрывает шторку в App.vue.
+watch([compactViewport, sidebarVisible], async ([compact, visible]) => {
+  if (compact && visible) {
+    await nextTick();
+    focusPanel();
+  }
+});
+
 onMounted(() => {
   // Панель могла только что смонтироваться из скрытого состояния по хоткею.
   if (sidebarFocusRequest.value > 0) void nextTick().then(focusPanel);
+  // Шторка на узком окне монтируется заново при каждом открытии (v-if):
+  // фокус сразу переходит в панель.
+  else if (compactViewport.value && sidebarVisible.value) void nextTick().then(focusPanel);
 });
 
 /** Стрелки: ход по строкам, вправо/влево - раскрыть/свернуть группу. */
 function onKeydown(event: KeyboardEvent): void {
   if (event.ctrlKey || event.altKey || event.metaKey) return;
+  if (event.key === "Tab" && compactViewport.value) {
+    // Шторка модальная: фокус не уходит в перекрытую сессию под ней.
+    const focusable = Array.from(
+      panelElement.value?.querySelectorAll<HTMLElement>(
+        "button:not(:disabled), input:not(:disabled), [href], [tabindex]:not([tabindex='-1'])",
+      ) ?? [],
+    ).filter((element) => element.offsetParent !== null);
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last?.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first?.focus();
+    }
+    return;
+  }
   const target = event.target;
   if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return;
   const rows = visibleRows();
@@ -216,13 +308,54 @@ function onKeydown(event: KeyboardEvent): void {
   <aside ref="panelElement" class="sidebar" @keydown="onKeydown">
     <div class="sidebar-header">
       <span class="sidebar-title">Сессии</span>
-      <button class="refresh" title="Обновить список" @click="refreshRecentSessions">
-        <Icon name="refresh" :size="14" />
-      </button>
+      <div class="sidebar-header-actions">
+        <button
+          v-if="compactViewport"
+          class="sidebar-settings"
+          title="Настройки"
+          @click="openSettings"
+        >
+          <Icon name="settings" :size="14" />
+        </button>
+        <button
+          class="refresh"
+          :class="{ spinning: sessionsRefreshing }"
+          :disabled="sessionsRefreshing"
+          title="Обновить список"
+          @click="refreshRecentSessions"
+        >
+          <Icon name="refresh" :size="14" />
+        </button>
+        <button
+          v-if="compactViewport"
+          class="sidebar-close"
+          title="Закрыть панель"
+          @click="closeDrawer"
+        >
+          <Icon name="x" :size="15" />
+        </button>
+      </div>
+    </div>
+    <div
+      v-if="sessionsRefreshError"
+      class="sidebar-error"
+      role="status"
+      :title="sessionsRefreshError"
+    >
+      <span>Не удалось обновить список</span>
+      <button class="sidebar-retry" @click="refreshRecentSessions">Повторить</button>
+    </div>
+    <div v-if="showFilter" class="sidebar-filter">
+      <input
+        v-model="filterQuery"
+        class="sidebar-filter-input"
+        placeholder="Поиск по сессиям"
+        aria-label="Поиск по сессиям"
+      />
     </div>
     <div class="session-list">
       <section v-for="group in groups" :key="group.cwd" class="group">
-        <div class="group-row">
+        <div class="group-row" :class="{ 'no-explorer': !canOpenExplorer }">
           <button
             class="group-header"
             :title="group.cwd"
@@ -236,6 +369,12 @@ function onKeydown(event: KeyboardEvent): void {
               :rotate="isExpanded(group.cwd) ? 90 : 0"
             />
             <span class="group-folder">{{ group.folder }}</span>
+            <span
+              v-if="groupAlert(group.cwd)"
+              class="group-alert"
+              :class="groupAlert(group.cwd)"
+              :title="groupAlert(group.cwd) === 'question' ? 'Есть сессия, ждущая ответа' : 'Есть работающая сессия'"
+            />
             <span class="group-count">{{ group.sessions.length }}</span>
           </button>
           <button
@@ -246,6 +385,7 @@ function onKeydown(event: KeyboardEvent): void {
             <Icon name="plus" :size="14" />
           </button>
           <button
+            v-if="canOpenExplorer"
             class="group-open"
             title="Открыть папку в проводнике"
             @click.stop="openGroupFolder(group.cwd)"
@@ -274,10 +414,17 @@ function onKeydown(event: KeyboardEvent): void {
               <button
                 class="session-open"
                 title="Открыть сессию (двойной клик - переименовать)"
-                @click="openSession(session)"
+                @click="openFromList(session)"
                 @dblclick="beginRename(session)"
               >
-                <span class="session-title">{{ sessionDisplayTitle(session.id, session.title) }}</span>
+                <span class="session-title-line">
+                  <span
+                    v-if="sessionStatus(session)"
+                    class="session-dot"
+                    :class="sessionStatus(session)"
+                  />
+                  <span class="session-title">{{ sessionDisplayTitle(session.id, session.title) }}</span>
+                </span>
                 <span class="session-meta">{{ formattedDate(session.lastUpdatedMs) }}</span>
               </button>
               <button
@@ -299,7 +446,7 @@ function onKeydown(event: KeyboardEvent): void {
         </template>
       </section>
       <p v-if="groups.length === 0" class="sidebar-empty">
-        Последних сессий пока нет: создайте новую кнопкой «+».
+        {{ filterQuery.trim() ? "Ничего не найдено." : "Последних сессий пока нет: создайте новую кнопкой «+»." }}
       </p>
     </div>
     <DeleteSessionDialog v-if="pendingDelete" :session="pendingDelete" @close="pendingDelete = null" />
@@ -360,6 +507,89 @@ function onKeydown(event: KeyboardEvent): void {
 
 .refresh:hover {
   color: var(--text);
+}
+
+.sidebar-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sidebar-settings,
+.sidebar-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  color: var(--text-faint);
+}
+
+.sidebar-settings:hover,
+.sidebar-close:hover {
+  color: var(--text);
+  background: var(--hover-strong);
+}
+
+.refresh:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.refresh.spinning svg {
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Ошибка обновления списка: прежние сессии остаются, под шапкой - повтор. */
+.sidebar-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.sidebar-retry {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-high);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.sidebar-retry:hover {
+  border-color: var(--border-strong);
+}
+
+.sidebar-filter {
+  padding: 6px 10px 2px;
+}
+
+.sidebar-filter-input {
+  width: 100%;
+  padding: 5px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  outline: none;
+  font-size: 13px;
+}
+
+.sidebar-filter-input:focus {
+  border-color: var(--accent);
 }
 
 .session-list {
@@ -451,6 +681,16 @@ function onKeydown(event: KeyboardEvent): void {
   background: var(--hover-strong);
 }
 
+/* Без кнопки проводника (браузер) новая сессия встает к самому краю. */
+.group-row.no-explorer .group-new {
+  right: 4px;
+}
+
+.group-row.no-explorer:hover .group-count,
+.group-row.no-explorer:has(.group-new:focus-visible) .group-count {
+  transform: translateX(-30px);
+}
+
 .group-header:hover {
   color: var(--text);
 }
@@ -483,6 +723,22 @@ function onKeydown(event: KeyboardEvent): void {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* В свернутой группе точка показывает, что внутри идет работа или ждет ответ. */
+.group-alert {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.group-alert.working {
+  background: var(--accent);
+}
+
+.group-alert.question {
+  background: var(--warning);
 }
 
 /* Цифры по центру капсулы: line-height равен высоте, а не flex-центровка
@@ -543,7 +799,13 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 .session-item:hover .session-rename,
-.session-item:hover .session-delete {
+.session-item:hover .session-delete,
+.session-item:has(.session-open:focus-visible) .session-rename,
+.session-item:has(.session-open:focus-visible) .session-delete,
+.session-item:has(.session-rename:focus-visible) .session-rename,
+.session-item:has(.session-rename:focus-visible) .session-delete,
+.session-item:has(.session-delete:focus-visible) .session-rename,
+.session-item:has(.session-delete:focus-visible) .session-delete {
   opacity: 1;
 }
 
@@ -573,6 +835,38 @@ function onKeydown(event: KeyboardEvent): void {
   background: var(--danger-soft);
 }
 
+.session-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* Точка статуса сессии, как у вкладок: видна у открытых сессий. */
+.session-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-faint);
+}
+
+.session-dot.working {
+  background: var(--accent);
+}
+
+.session-dot.question {
+  background: var(--warning);
+}
+
+.session-dot.done {
+  background: var(--green);
+}
+
+.session-dot.error {
+  background: var(--danger);
+}
+
 .session-title {
   color: var(--text);
   overflow: hidden;
@@ -590,5 +884,163 @@ function onKeydown(event: KeyboardEvent): void {
   font-size: 13px;
   padding: 10px 14px;
   margin: 0;
+}
+
+@media (max-width: 720px) {
+  .sidebar-header {
+    padding: 8px 8px 8px 14px;
+  }
+
+  .sidebar-title {
+    gap: 8px;
+    font-size: 15px;
+  }
+
+  .sidebar-title::before {
+    width: 7px;
+    height: 7px;
+  }
+
+  .refresh {
+    align-items: center;
+    justify-content: center;
+    width: 42px;
+    height: 42px;
+    border-radius: 10px;
+  }
+
+  .refresh svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  .sidebar-settings,
+  .sidebar-close {
+    justify-content: center;
+    width: 42px;
+    height: 42px;
+    border-radius: 10px;
+  }
+
+  .sidebar-settings svg,
+  .sidebar-close svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  .sidebar-filter-input {
+    min-height: 38px;
+    font-size: 16px;
+  }
+
+  .sidebar-error {
+    padding: 8px 14px;
+    font-size: 13px;
+  }
+
+  .sidebar-retry {
+    min-height: 34px;
+    padding: 6px 10px;
+    font-size: 13px;
+  }
+
+  .session-list {
+    padding: 6px 8px;
+  }
+
+  .group-header {
+    min-height: 44px;
+    gap: 8px;
+    padding: 8px 40px 8px 8px;
+    font-size: 15px;
+  }
+
+  .group-count {
+    min-width: 22px;
+    height: 20px;
+    padding: 0 6px;
+    font-size: 12px;
+    line-height: 20px;
+  }
+
+  /* На тач-экране кнопки папки видны всегда, без наведения. */
+  .group-new,
+  .group-open {
+    padding: 10px;
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(-50%);
+  }
+
+  .group-open {
+    right: 2px;
+  }
+
+  .group-new {
+    right: 40px;
+  }
+
+  .group-row.no-explorer .group-new {
+    right: 2px;
+  }
+
+  .group-row.no-explorer .group-header {
+    padding-right: 44px;
+  }
+
+  /* Сдвиг счетчика за наведением на тач-экране не нужен. */
+  .group-row:hover .group-count,
+  .group-row:has(.group-new:focus-visible) .group-count,
+  .group-row:has(.group-open:focus-visible) .group-count {
+    transform: none;
+  }
+
+  .group-new svg,
+  .group-open svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .session-item {
+    border-radius: 10px;
+  }
+
+  .session-open {
+    min-height: 46px;
+    justify-content: center;
+    gap: 3px;
+    padding: 8px 6px 8px 24px;
+  }
+
+  .session-title {
+    font-size: 15px;
+  }
+
+  .session-meta {
+    font-size: 12px;
+  }
+
+  .session-rename,
+  .session-delete {
+    opacity: 1;
+    padding: 12px 9px;
+  }
+
+  .session-rename svg,
+  .session-delete svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .session-rename-input {
+    min-height: 42px;
+    padding: 8px 10px;
+    font-size: 16px;
+  }
+
+  .sidebar-empty {
+    padding: 14px;
+    font-size: 14px;
+  }
 }
 </style>

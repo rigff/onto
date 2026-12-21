@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from "vue";
+import { computed, onBeforeUnmount, onMounted } from "vue";
 
 import BypassConfirmDialog from "./components/chat/BypassConfirmDialog.vue";
 import SessionView from "./components/chat/SessionView.vue";
@@ -11,13 +11,16 @@ import { useSidebarVisibility } from "./lib/composables/useSidebarVisibility";
 import { useSidebarWidth } from "./lib/composables/useSidebarWidth";
 import { useUiScale } from "./lib/composables/useUiScale";
 import { prewarmAsr } from "./lib/modules/asr";
+import { eventSocketConnected, initEventSocket, isTauri } from "./lib/api/transport";
 import { installBrowserShortcutGuard } from "./lib/modules/browser-shortcuts";
 import { installExternalLinkGuard } from "./lib/modules/external-links";
 import { openSettingsTab, settingsTabActive, settingsTabOpen } from "./lib/modules/settings-tab";
+import { closeTopOverlay } from "./lib/modules/overlay-stack";
 import { focusComposer } from "./lib/modules/ui-focus";
 import {
   activateAdjacentTab,
   activeTab,
+  closeTab,
   cyclePermissionMode,
   initSessionManager,
   interrupt,
@@ -33,6 +36,8 @@ const {
   focusSessions,
 } = useSidebarVisibility();
 const { scale, indicatorVisible, init: initUiScale } = useUiScale();
+/** В браузере связь с веб-сервером может пропасть: показываем баннер. */
+const connectionLost = computed(() => !isTauri() && !eventSocketConnected.value);
 let disposeBrowserGuard: (() => void) | null = null;
 let disposeLinkGuard: (() => void) | null = null;
 
@@ -71,6 +76,14 @@ function onGlobalKeydown(event: KeyboardEvent): void {
     toggleSidebar();
     return;
   }
+  if (isTauri() && event.ctrlKey && !event.altKey && !event.shiftKey && event.code === "KeyW") {
+    // Закрытие активной вкладки как в браузере; в веб-версии Ctrl+W
+    // остается браузеру, чтобы не ломать закрытие самой вкладки браузера.
+    event.preventDefault();
+    const tab = activeTab.value;
+    if (tab) void closeTab(tab.id);
+    return;
+  }
   if (event.ctrlKey && event.shiftKey && !event.altKey && event.code === "KeyE") {
     event.preventDefault();
     focusSessions();
@@ -103,6 +116,18 @@ function onGlobalKeydown(event: KeyboardEvent): void {
     return;
   }
   if (event.key !== "Escape" || event.defaultPrevented) return;
+  // Открытый оверлей (меню, поповер, диалог) забирает Esc: он закрывает
+  // верхний слой и не доходит до прерывания хода.
+  if (closeTopOverlay()) {
+    event.preventDefault();
+    return;
+  }
+  // Шторка панели сессий в узком окне: Esc закрывает ее, а не прерывает ход.
+  if (compactViewport.value && sidebarVisible.value) {
+    event.preventDefault();
+    closeDrawer();
+    return;
+  }
   // Не вырубаем ход случайным Esc из навигации по сессиям, вкладкам и настройкам.
   if (isNavigationTarget(event.target) || settingsTabActive.value) return;
   const tab = activeTab.value;
@@ -112,9 +137,13 @@ function onGlobalKeydown(event: KeyboardEvent): void {
 }
 
 onMounted(() => {
-  disposeBrowserGuard = installBrowserShortcutGuard();
+  // Защита от браузерных сочетаний и контекстного меню нужна только WebView:
+  // в обычном браузере Ctrl+R и прочие ведут себя как привычно пользователю.
+  if (isTauri()) disposeBrowserGuard = installBrowserShortcutGuard();
   disposeLinkGuard = installExternalLinkGuard();
   initUiScale();
+  // В браузере поднимаем WebSocket событий: в окне Tauri он не нужен.
+  initEventSocket();
   void initSessionManager();
   window.addEventListener("keydown", onGlobalKeydown);
   // Голосовая модель грузится в воркер заранее, пока окно простаивает.
@@ -166,6 +195,11 @@ onBeforeUnmount(() => {
     <BypassConfirmDialog />
     <Transition name="fade">
       <div v-if="indicatorVisible" class="zoom-indicator">{{ Math.round(scale * 100) }}%</div>
+    </Transition>
+    <Transition name="fade">
+      <div v-if="connectionLost" class="connection-banner">
+        Соединение с сервером потеряно, переподключение...
+      </div>
     </Transition>
   </div>
 </template>
@@ -269,6 +303,56 @@ onBeforeUnmount(() => {
   box-shadow: var(--shadow);
   pointer-events: none;
   z-index: 200;
+}
+
+.connection-banner {
+  position: fixed;
+  top: calc(12px + env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 24px);
+  padding: 6px 14px;
+  background: var(--glass-panel);
+  border: 1px solid var(--danger);
+  border-radius: 999px;
+  color: var(--danger);
+  font-size: 13px;
+  text-align: center;
+  box-shadow: var(--shadow);
+  pointer-events: none;
+  z-index: 205;
+}
+
+@media (max-width: 720px) {
+  /* Вырезы и скругления экрана: отступы уходят за безопасную зону. */
+  .app-layout {
+    padding:
+      calc(6px + env(safe-area-inset-top))
+      calc(6px + env(safe-area-inset-right))
+      calc(6px + env(safe-area-inset-bottom))
+      calc(6px + env(safe-area-inset-left));
+    gap: 6px;
+  }
+
+  .app-body {
+    gap: 6px;
+  }
+
+  .session-area,
+  .drawer-backdrop {
+    border-radius: 16px;
+  }
+
+  /* Шторка панели сессий на телефоне: шире, чем окно настройки на ПК. */
+  .drawer:deep(.sidebar),
+  .drawer {
+    width: min(86vw, 340px) !important;
+  }
+
+  .connection-banner {
+    font-size: 14px;
+    padding: 8px 16px;
+  }
 }
 
 .fade-enter-active,

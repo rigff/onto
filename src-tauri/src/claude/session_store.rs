@@ -13,7 +13,8 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::Value;
 
 use super::timestamps::parse_timestamp_ms;
-use crate::models::{HistoryItem, SessionHistory, SessionMeta};
+use crate::message_origins::MessageOrigins;
+use crate::models::{CompactStats, HistoryItem, SessionHistory, SessionMeta};
 
 const TITLE_MAX_WORDS: usize = 6;
 const TITLE_MAX_CHARS: usize = 48;
@@ -22,6 +23,9 @@ const META_CACHE_MAX: usize = 512;
 const SESSION_PATH_CACHE_MAX: usize = 1024;
 const HISTORY_ITEM_MAX: usize = 2000;
 const TEXT_MAX_CHARS: usize = 20_000;
+// Резюме компактизации пользователь копирует целиком, поэтому не режем его
+// по общему лимиту сообщений.
+const COMPACT_SUMMARY_MAX_CHARS: usize = 200_000;
 const THINKING_MAX_CHARS: usize = 8_000;
 const TOOL_RESULT_MAX_CHARS: usize = 8_000;
 
@@ -124,20 +128,25 @@ pub fn list_sessions(limit: usize) -> Result<Vec<SessionMeta>, String> {
 }
 
 /// История сессии для отображения в чате и контекст последнего вызова модели.
-pub fn session_history(session_id: &str) -> Result<SessionHistory, String> {
+/// origins подставляет метки удаленных устройств-отправителей по uuid строк.
+pub fn session_history(session_id: &str, origins: &MessageOrigins) -> Result<SessionHistory, String> {
     let path = find_session_file(session_id).ok_or_else(|| "Сессия не найдена в хранилище".to_string())?;
-    parse_session_history_file(&path).map_err(|error| error.to_string())
+    parse_session_history_file(&path, origins).map_err(|error| error.to_string())
 }
 
 const TAIL_CHUNK_BYTES: usize = 256 * 1024;
 
 /// История читается с конца файла: в длинных сессиях нужны последние
 /// элементы, а разбор всего транскрипта - самая долгая часть открытия.
-fn parse_session_history_file(path: &Path) -> std::io::Result<SessionHistory> {
-    parse_session_history_file_with_chunk(path, TAIL_CHUNK_BYTES)
+fn parse_session_history_file(path: &Path, origins: &MessageOrigins) -> std::io::Result<SessionHistory> {
+    parse_session_history_file_with_chunk(path, TAIL_CHUNK_BYTES, origins)
 }
 
-fn parse_session_history_file_with_chunk(path: &Path, chunk_bytes: usize) -> std::io::Result<SessionHistory> {
+fn parse_session_history_file_with_chunk(
+    path: &Path,
+    chunk_bytes: usize,
+    origins: &MessageOrigins,
+) -> std::io::Result<SessionHistory> {
     let mut groups: Vec<Vec<HistoryItem>> = Vec::new();
     let mut collected = 0usize;
     let mut context_used: Option<u64> = None;
@@ -145,6 +154,9 @@ fn parse_session_history_file_with_chunk(path: &Path, chunk_bytes: usize) -> std
     let mut context_input: Option<u64> = None;
     let mut context_cache_read: Option<u64> = None;
     let mut context_cache_creation: Option<u64> = None;
+    // Где лежит резюме компактизации: статистика сжатия придет из строки
+    // compact_boundary, которая в файле стоит перед ним.
+    let mut compact_slot: Option<(usize, usize)> = None;
     read_tail_lines(path, chunk_bytes, |line| {
         // Служебные строки (progress, snapshot) пропускаем без разбора JSON.
         let Some(line_type) = declared_line_type(line) else { return true };
@@ -165,15 +177,35 @@ fn parse_session_history_file_with_chunk(path: &Path, chunk_bytes: usize) -> std
             }
         }
         let timestamp_ms = value.get("timestamp").and_then(Value::as_str).and_then(parse_timestamp_ms);
-        let mut group = history_items_from_line(&value);
+        let mut group = history_items_from_line(&value, origins);
+        // При чтении с конца compact_boundary встречается уже после резюме.
+        if let Some((group_index, item_index)) = compact_slot {
+            if let Some(stats) = compact_metadata_from_line(&value) {
+                if let Some(HistoryItem::CompactSummary { compact_stats, .. }) =
+                    groups.get_mut(group_index).and_then(|group| group.get_mut(item_index))
+                {
+                    *compact_stats = Some(stats);
+                }
+                compact_slot = None;
+            }
+        }
         if group.is_empty() {
             return true;
         }
+        // Строка перед резюме оказалась не boundary: статистики у него нет.
+        compact_slot = None;
         for item in &mut group {
             item.set_timestamp(timestamp_ms);
         }
+        let summary_index = group
+            .iter()
+            .position(|item| matches!(item, HistoryItem::CompactSummary { .. }));
         collected += group.len();
+        let group_index = groups.len();
         groups.push(group);
+        if let Some(item_index) = summary_index {
+            compact_slot = Some((group_index, item_index));
+        }
         collected < HISTORY_ITEM_MAX
     })?;
     let mut items: Vec<HistoryItem> = Vec::with_capacity(collected.min(HISTORY_ITEM_MAX));
@@ -460,9 +492,9 @@ fn concise_title(text: &str) -> String {
     }
 }
 
-fn history_items_from_line(line: &Value) -> Vec<HistoryItem> {
+fn history_items_from_line(line: &Value, origins: &MessageOrigins) -> Vec<HistoryItem> {
     match line.get("type").and_then(Value::as_str) {
-        Some("user") => history_items_from_user(line),
+        Some("user") => history_items_from_user(line, origins),
         Some("assistant") => history_items_from_assistant(line),
         Some("system") => history_items_from_system(line),
         _ => Vec::new(),
@@ -499,14 +531,26 @@ fn unwrap_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     trimmed.strip_prefix(&opening).and_then(|rest| rest.strip_suffix(&closing))
 }
 
-fn history_items_from_user(line: &Value) -> Vec<HistoryItem> {
-    // Служебные строки (isMeta, компактизации) в чат не попадают.
+fn history_items_from_user(line: &Value, origins: &MessageOrigins) -> Vec<HistoryItem> {
+    // Служебные строки isMeta (вызовы команд, уведомления) в чат не попадают.
     if line.get("isMeta").and_then(Value::as_bool).unwrap_or(false) {
         return Vec::new();
     }
     let Some(content) = line.get("message").and_then(|m| m.get("content")) else {
         return Vec::new();
     };
+    let text = content_text(content);
+    // Резюме компактизации - служебный контекст, а не реплика пользователя.
+    if line.get("isCompactSummary").and_then(Value::as_bool).unwrap_or(false) {
+        return text
+            .map(|value| HistoryItem::CompactSummary {
+                text: truncate(&value, COMPACT_SUMMARY_MAX_CHARS),
+                compact_stats: None,
+                timestamp_ms: None,
+            })
+            .into_iter()
+            .collect();
+    }
     let mut items = Vec::new();
     let mut images = Vec::new();
     for block in content_blocks(content) {
@@ -520,14 +564,38 @@ fn history_items_from_user(line: &Value) -> Vec<HistoryItem> {
             _ => {}
         }
     }
-    if let Some(text) = content_text(content) {
+    // Сообщение может быть из одних картинок без подписи: пузырь с
+    // изображениями тоже часть истории, а не только текстовое сообщение.
+    if text.is_some() || !images.is_empty() {
+        let origin = line
+            .get("uuid")
+            .and_then(Value::as_str)
+            .and_then(|uuid| origins.get(uuid));
         items.push(HistoryItem::User {
-            text: truncate(&text, TEXT_MAX_CHARS),
+            text: text.map(|value| truncate(&value, TEXT_MAX_CHARS)).unwrap_or_default(),
             images,
+            origin,
             timestamp_ms: None,
         });
     }
     items
+}
+
+/// Цифры сжатия контекста из system-строки compact_boundary.
+fn compact_metadata_from_line(line: &Value) -> Option<CompactStats> {
+    if line.get("type").and_then(Value::as_str) != Some("system")
+        || line.get("subtype").and_then(Value::as_str) != Some("compact_boundary")
+    {
+        return None;
+    }
+    let meta = line.get("compactMetadata")?;
+    let stats = CompactStats {
+        pre_tokens: meta.get("preTokens").and_then(Value::as_u64),
+        post_tokens: meta.get("postTokens").and_then(Value::as_u64),
+        duration_ms: meta.get("durationMs").and_then(Value::as_u64),
+    };
+    (stats.pre_tokens.is_some() || stats.post_tokens.is_some() || stats.duration_ms.is_some())
+        .then_some(stats)
 }
 
 /// Изображение из транскрипта как data URL; поддерживается только base64.
@@ -620,7 +688,9 @@ fn user_text(line: &Value) -> Option<String> {
     if line.get("type").and_then(Value::as_str) != Some("user") {
         return None;
     }
-    if line.get("isMeta").and_then(Value::as_bool).unwrap_or(false) {
+    if line.get("isMeta").and_then(Value::as_bool).unwrap_or(false)
+        || line.get("isCompactSummary").and_then(Value::as_bool).unwrap_or(false)
+    {
         return None;
     }
     let content = line.get("message")?.get("content")?;
@@ -684,7 +754,7 @@ mod tests {
             content.push('\n');
         }
         fs::write(&path, content).unwrap();
-        let history = parse_session_history_file_with_chunk(&path, 13).unwrap();
+        let history = parse_session_history_file_with_chunk(&path, 13, &MessageOrigins::default()).unwrap();
         let _ = fs::remove_file(&path);
         assert_eq!(history.items.len(), HISTORY_ITEM_MAX);
         assert_eq!(user_text(&history.items[0]), Some("msg-5"));
@@ -704,7 +774,7 @@ mod tests {
         ]
         .join("\n");
         fs::write(&path, content).unwrap();
-        let history = parse_session_history_file_with_chunk(&path, 7).unwrap();
+        let history = parse_session_history_file_with_chunk(&path, 7, &MessageOrigins::default()).unwrap();
         let _ = fs::remove_file(&path);
         assert_eq!(history.context_used, Some(250));
         assert_eq!(history.context_model.as_deref(), Some("m"));
@@ -717,6 +787,7 @@ mod tests {
             HistoryItem::User { timestamp_ms, .. }
             | HistoryItem::Assistant { timestamp_ms, .. }
             | HistoryItem::CommandOutput { timestamp_ms, .. }
+            | HistoryItem::CompactSummary { timestamp_ms, .. }
             | HistoryItem::Thinking { timestamp_ms, .. }
             | HistoryItem::ToolUse { timestamp_ms, .. }
             | HistoryItem::ToolResult { timestamp_ms, .. } => timestamp_ms.is_some(),
@@ -724,11 +795,45 @@ mod tests {
     }
 
     #[test]
+    fn history_keeps_compact_summary_as_own_kind_with_stats() {
+        let path = temp_history_path("compact-summary");
+        let summary_line = r#"{"type":"user","uuid":"u-summary","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"timestamp":"2026-12-20T22:26:54.000Z","message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context.\n\nSummary:\n1. Дело"}}"#;
+        let content = [
+            user_line("до сжатия"),
+            r#"{"type":"system","subtype":"compact_boundary","timestamp":"2026-12-20T22:26:53.000Z","compactMetadata":{"trigger":"manual","preTokens":711259,"postTokens":17937,"durationMs":26238}}"#.to_string(),
+            summary_line.to_string(),
+            user_line("после сжатия"),
+        ]
+        .join("\n");
+        fs::write(&path, content).unwrap();
+        let history = parse_session_history_file(&path, &MessageOrigins::default()).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(history.items.len(), 3);
+        match &history.items[1] {
+            HistoryItem::CompactSummary { text, compact_stats, timestamp_ms } => {
+                assert!(text.starts_with("This session is being continued"));
+                let stats = compact_stats.as_ref().expect("статистика сжатия");
+                assert_eq!(stats.pre_tokens, Some(711259));
+                assert_eq!(stats.post_tokens, Some(17937));
+                assert_eq!(stats.duration_ms, Some(26238));
+                assert!(timestamp_ms.is_some());
+            }
+            other => panic!("ожидался CompactSummary, получено {other:?}"),
+        }
+        let serialized = serde_json::to_value(&history.items[1]).unwrap();
+        assert_eq!(serialized["kind"], "compact_summary");
+        assert_eq!(serialized["compactStats"]["preTokens"], 711259);
+        // Резюме не претендует на заголовок сессии.
+        let parsed: Value = serde_json::from_str(summary_line).unwrap();
+        assert_eq!(super::user_text(&parsed), None);
+    }
+
+    #[test]
     fn history_local_command_output_keeps_its_own_kind_and_lines() {
         let path = temp_history_path("local-command");
         let line = r#"{"type":"system","subtype":"local_command","timestamp":"2026-12-19T23:50:31.561Z","content":"<local-command-stdout>Usage: /config key=value\n  language=<value>\n</local-command-stdout>"}"#;
         fs::write(&path, line).unwrap();
-        let history = parse_session_history_file(&path).unwrap();
+        let history = parse_session_history_file(&path, &MessageOrigins::default()).unwrap();
         let _ = fs::remove_file(&path);
         assert_eq!(history.items.len(), 1);
         let serialized = serde_json::to_value(&history.items[0]).unwrap();
@@ -740,6 +845,71 @@ mod tests {
             }
             other => panic!("ожидался CommandOutput, получено {other:?}"),
         }
+    }
+
+    #[test]
+    fn history_keeps_image_only_user_message() {
+        let path = temp_history_path("image-only");
+        let line = r#"{"type":"user","timestamp":"2026-12-20T15:16:00.000Z","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}}"#;
+        fs::write(&path, line).unwrap();
+        let history = parse_session_history_file(&path, &MessageOrigins::default()).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(history.items.len(), 1);
+        match &history.items[0] {
+            HistoryItem::User { text, images, timestamp_ms, .. } => {
+                assert!(text.is_empty());
+                assert_eq!(images.as_slice(), ["data:image/png;base64,AAAA"]);
+                assert!(timestamp_ms.is_some());
+            }
+            other => panic!("ожидался User, получено {other:?}"),
+        }
+    }
+
+    #[test]
+    fn history_keeps_image_with_caption_and_skips_tool_results_only() {
+        let path = temp_history_path("image-caption");
+        let content = [
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"смотри"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"BBBB"}}]}}"#.to_string(),
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#.to_string(),
+        ]
+        .join("\n");
+        fs::write(&path, content).unwrap();
+        let history = parse_session_history_file(&path, &MessageOrigins::default()).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(history.items.len(), 2);
+        match &history.items[0] {
+            HistoryItem::User { text, images, .. } => {
+                assert_eq!(text, "смотри");
+                assert_eq!(images.as_slice(), ["data:image/jpeg;base64,BBBB"]);
+            }
+            other => panic!("ожидался User, получено {other:?}"),
+        }
+        // Строка из одних tool_result не превращается в пустой пузырь пользователя.
+        assert!(matches!(&history.items[1], HistoryItem::ToolResult { .. }));
+    }
+
+    #[test]
+    fn history_attaches_remote_origin_by_uuid() {
+        let path = temp_history_path("origin");
+        let content = [
+            r#"{"type":"user","uuid":"u-remote-1","timestamp":"2026-12-20T15:16:00.000Z","message":{"role":"user","content":"привет с телефона"}}"#.to_string(),
+            r#"{"type":"user","uuid":"u-local-1","message":{"role":"user","content":"с компьютера"}}"#.to_string(),
+        ]
+        .join("\n");
+        fs::write(&path, content).unwrap();
+        let origins = MessageOrigins::default();
+        origins.record(
+            "u-remote-1",
+            crate::models::MessageOrigin { ip: "192.168.0.196".to_string(), user_agent: "Chrome".to_string() },
+        );
+        let history = parse_session_history_file(&path, &origins).unwrap();
+        let _ = fs::remove_file(&path);
+        match &history.items[0] {
+            HistoryItem::User { origin: Some(origin), .. } => assert_eq!(origin.ip, "192.168.0.196"),
+            other => panic!("ожидался User с origin, получено {other:?}"),
+        }
+        // Локальное сообщение без записи в origins метки не получает.
+        assert!(matches!(&history.items[1], HistoryItem::User { origin: None, .. }));
     }
 
     #[test]

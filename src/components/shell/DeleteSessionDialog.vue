@@ -1,12 +1,20 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { onBeforeUnmount, onMounted, ref } from "vue";
 
 import { describeError } from "../../lib/api/call";
+import { registerOverlay } from "../../lib/modules/overlay-stack";
 import { removeSession } from "../../lib/modules/session-manager";
 import type { SessionMeta } from "../../lib/types";
 
 const props = defineProps<{ session: SessionMeta }>();
 const emit = defineEmits<{ close: [] }>();
+
+// Диалог - верхний оверлей: Esc закрывает его, даже когда фокус в сайдбаре.
+let disposeOverlay: (() => void) | null = null;
+onMounted(() => {
+  disposeOverlay = registerOverlay(() => emit("close"));
+});
+onBeforeUnmount(() => disposeOverlay?.());
 
 const deleting = ref(false);
 const errorMessage = ref<string | null>(null);

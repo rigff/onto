@@ -1,6 +1,6 @@
 [package]
 name = "onto"
-version = "0.2.2"
+version = "0.3.0"
 description = "Onto - оболочка для сессий Claude Code с голосовым вводом"
 authors = ["rigff"]
 edition = "2021"
@@ -22,6 +22,21 @@ flate2 = "1"
 base64 = "0.22"
 # native-tls на Windows - это schannel: системный TLS без сборки сторонних C-библиотек.
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+# Встроенный веб-сервер для подключения с других устройств: HTTP/WebSocket
+# поверх того же tokio, на котором уже работает Tauri.
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["net", "sync", "time", "rt", "macros"] }
+futures-util = "0.3"
+getrandom = "0.3"
+if-addrs = "0.13"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+# Статика dist/ вшивается в релизный exe; в отладочной сборке читается с диска.
+rust-embed = "8"
+# HTTPS с самоподписанным сертификатом: ring вместо aws-lc-rs, чтобы не
+# тянуть cmake и нативную сборку.
+rcgen = "0.13"
+rustls-pemfile = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 
 [target.'cfg(unix)'.dependencies]
 # Unix: остановка группы процессов claude (сам claude плюс его bash-дети).

@@ -69,7 +69,6 @@ const FALLBACK_MODELS: [(&str, u64); 38] = [
 static CATALOG_CACHE: Mutex<Option<Vec<VoiceModelEntry>>> = Mutex::new(None);
 
 /// Список моделей tinyasr; refresh - перечитать каталог с Hugging Face.
-#[tauri::command]
 pub async fn voice_models_catalog(refresh: bool) -> Result<Vec<VoiceModelEntry>, String> {
     if !refresh {
         if let Some(cached) = cached_catalog() {

@@ -80,4 +80,27 @@ const THEME_OPTIONS: { value: ThemeName; label: string; icon: "sun" | "moon" }[]
   color: var(--accent);
   font-weight: 500;
 }
+
+@media (max-width: 720px) {
+  .section-title {
+    font-size: 16px;
+  }
+
+  .section-hint {
+    margin-bottom: 12px;
+    font-size: 13px;
+  }
+
+  .theme-option {
+    gap: 8px;
+    min-height: 44px;
+    padding: 10px 18px;
+    font-size: 15px;
+  }
+
+  .theme-option svg {
+    width: 17px;
+    height: 17px;
+  }
+}
 </style>

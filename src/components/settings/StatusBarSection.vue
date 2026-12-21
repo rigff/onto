@@ -111,4 +111,43 @@ function onToggle(event: Event): void {
   outline: 1px solid var(--accent);
   outline-offset: 2px;
 }
+
+@media (max-width: 720px) {
+  .section-title {
+    font-size: 16px;
+  }
+
+  .section-hint {
+    margin-bottom: 12px;
+    font-size: 13px;
+  }
+
+  .toggle-row {
+    padding: 12px 14px;
+  }
+
+  .toggle-title {
+    font-size: 15px;
+  }
+
+  .toggle-hint {
+    font-size: 13px;
+  }
+
+  .toggle-switch {
+    width: 44px;
+    height: 26px;
+  }
+
+  .toggle-switch::after {
+    top: 3px;
+    left: 3px;
+    width: 20px;
+    height: 20px;
+  }
+
+  .toggle-input:checked + .toggle-switch::after {
+    transform: translateX(18px);
+  }
+}
 </style>

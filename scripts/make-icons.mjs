@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import { sampleDropIconPixel } from "./drop-icon.mjs";
 
 const OUT_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "src-tauri", "icons");
+// Иконки веб-версии (PWA-манифест и значок на главном экране телефона).
+const WEB_OUT_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "public", "icons");
 
 // Таблица CRC32, одинаковая для всех вызовов.
 const CRC_TABLE = new Uint32Array(256).map((_, index) => {
@@ -130,4 +132,8 @@ const icnsEntries = ICNS_ENTRIES.map(([type, size]) => {
   return [type, icnsPngs.get(size)];
 });
 writeFileSync(join(OUT_DIR, "icon.icns"), makeIcns(icnsEntries));
-console.log("Иконки записаны в", OUT_DIR);
+mkdirSync(WEB_OUT_DIR, { recursive: true });
+writeFileSync(join(WEB_OUT_DIR, "icon-192.png"), makePng(192));
+writeFileSync(join(WEB_OUT_DIR, "icon-512.png"), makePng(512));
+writeFileSync(join(WEB_OUT_DIR, "apple-touch-icon.png"), makePng(180));
+console.log("Иконки записаны в", OUT_DIR, "и", WEB_OUT_DIR);

@@ -119,4 +119,30 @@ function cancel(): void {
   color: var(--text);
   background: var(--hover);
 }
+
+@media (max-width: 720px) {
+  .title-text {
+    font-size: 16px;
+  }
+
+  .title-input {
+    min-width: 0;
+    width: 100%;
+    padding: 6px 8px;
+    font-size: 16px;
+  }
+
+  /* Карандаш на тач-экране не прячем за наведением: переименование
+     доступно всегда, площадка удобна для пальца. */
+  .rename {
+    padding: 8px;
+    margin: -6px 0;
+    opacity: 1;
+  }
+
+  .rename svg {
+    width: 14px;
+    height: 14px;
+  }
+}
 </style>

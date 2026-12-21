@@ -1,16 +1,61 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 
 import type { IconName } from "../../lib/modules/icons";
 import { countTasks } from "../../lib/modules/task-tracker";
-import type { TaskItem } from "../../lib/types";
+import type { SessionTab, TaskItem } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import RollingCount from "../ui/RollingCount.vue";
 
-const props = defineProps<{ tasks: TaskItem[] }>();
+const props = defineProps<{ tab: SessionTab }>();
 
-const collapsed = ref(false);
-const counts = computed(() => countTasks(props.tasks));
+/** Свернутость запоминается: по умолчанию панель задач свернута, чтобы
+ *  не отнимать высоту у ленты; на узком экране и при запросе решения
+ *  сворачивается принудительно. */
+const COLLAPSED_KEY = "onto.tasks-collapsed";
+const COMPACT_QUERY = "(max-width: 720px)";
+
+function loadCollapsed(): boolean {
+  try {
+    return localStorage.getItem(COLLAPSED_KEY) !== "off";
+  } catch {
+    return true;
+  }
+}
+
+const collapsed = ref(loadCollapsed());
+const compact = ref(window.matchMedia(COMPACT_QUERY).matches);
+const media = window.matchMedia(COMPACT_QUERY);
+const onMediaChange = (event: MediaQueryListEvent): void => {
+  compact.value = event.matches;
+};
+media.addEventListener("change", onMediaChange);
+onBeforeUnmount(() => media.removeEventListener("change", onMediaChange));
+
+watch(collapsed, (value) => {
+  try {
+    localStorage.setItem(COLLAPSED_KEY, value ? "on" : "off");
+  } catch {
+    // Переполнение хранилища не критично: панель просто не запомнится.
+  }
+});
+watch(
+  compact,
+  (value) => {
+    if (value) collapsed.value = true;
+  },
+  { immediate: true },
+);
+watch(
+  () => props.tab.pendingPermission !== null,
+  (pending) => {
+    if (pending) collapsed.value = true;
+  },
+  { immediate: true },
+);
+
+const tasks = computed(() => props.tab.tasks);
+const counts = computed(() => countTasks(props.tab.tasks));
 
 function statusIcon(status: TaskItem["status"]): IconName {
   if (status === "completed") return "check";
@@ -159,5 +204,17 @@ function statusIcon(status: TaskItem["status"]): IconName {
 .panel-slide-leave-to {
   opacity: 0;
   transform: translateY(8px);
+}
+
+@media (max-width: 720px) {
+  /* На телефоне свернутая панель задач - одна компактная строка. */
+  .tasks-panel {
+    padding: 3px 12px;
+  }
+
+  .tasks-header {
+    min-height: 30px;
+    font-size: 13px;
+  }
 }
 </style>

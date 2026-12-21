@@ -1,9 +1,19 @@
 import { ref, watch, type WatchStopHandle } from "vue";
 
 import { describeError } from "../api/call";
+import { isTauri } from "../api/transport";
 import { ensureAsrReady, startRecognition, type RecognizerSession } from "../modules/asr";
 
 const CHUNK_SAMPLES = 640; // 40 мс при 16 кГц - длина чанка tinyasr
+
+/** Захват микрофона и AudioWorklet работают только в защищенном контексте
+ *  (HTTPS или localhost); окно Tauri всегда считается доверенным. */
+export const voiceCaptureAvailable =
+  isTauri() ||
+  (typeof window !== "undefined" &&
+    window.isSecureContext &&
+    typeof navigator.mediaDevices?.getUserMedia === "function");
+const INSECURE_VOICE_ERROR = "Голосовой ввод доступен только по HTTPS (или на localhost)";
 
 /**
  * Ворклет ресемплинга микрофона в 16 кГц моно. Грузится из Blob, потому что
@@ -102,6 +112,10 @@ export function useVoiceInput() {
   async function start(onDone: (text: string) => void): Promise<void> {
     if (recording.value || preparing.value) return;
     errorMessage.value = null;
+    if (!voiceCaptureAvailable) {
+      errorMessage.value = INSECURE_VOICE_ERROR;
+      return;
+    }
     // Прошлый транскрипт не должен мелькать или вернуться в поле ввода.
     clearTranscriptTimer();
     latestTranscript = "";

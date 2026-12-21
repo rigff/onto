@@ -1,15 +1,22 @@
-//! Команды Tauri: тонкая прослойка между фронтендом и модулями ядра.
+//! Команды Tauri: тонкая прослойка между окном приложения и модулями ядра.
+//! Общую логику те же модули отдают веб-серверу (web/rpc.rs), поэтому здесь
+//! только разбор параметров окна и вызов ядра.
+
+use std::sync::Arc;
 
 use tauri::ipc::Channel;
-use tauri::{AppHandle, State};
+use tauri::State;
 
-use crate::claude::{session_process::SessionProcessManager, session_store};
+use crate::claude::session_process::ChannelEventSink;
+use crate::claude::session_store;
+use crate::context::AppContext;
 use crate::local_commands::{self, LocalCommand};
 use crate::models::{
     ImageAttachment, LiveSessionInfo, SessionEvent, SessionHistory, SessionMeta, SessionStartRequest,
 };
 use crate::path_search;
 use crate::task_output;
+use crate::workspace::WorkspaceTab;
 
 // Команды, читающие диск (список сессий, история, скан команд, логи, картинки),
 // уходят в отдельный поток: синхронная команда выполняется на главном потоке
@@ -23,8 +30,12 @@ pub async fn list_sessions(limit: usize) -> Result<Vec<SessionMeta>, String> {
 }
 
 #[tauri::command]
-pub async fn session_history(session_id: String) -> Result<SessionHistory, String> {
-    tauri::async_runtime::spawn_blocking(move || session_store::session_history(&session_id))
+pub async fn session_history(
+    ctx: State<'_, Arc<AppContext>>,
+    session_id: String,
+) -> Result<SessionHistory, String> {
+    let origins = Arc::clone(&ctx.origins);
+    tauri::async_runtime::spawn_blocking(move || session_store::session_history(&session_id, &origins))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -67,96 +78,169 @@ fn read_image_data_url_blocking(path: &str) -> Result<String, String> {
     ))
 }
 
+/// Подписчик окна приложения: одно окно - один подписчик на все его вкладки.
+fn window_subscriber_id(window: &tauri::WebviewWindow) -> String {
+    format!("tauri:{}", window.label())
+}
+
 #[tauri::command]
 pub fn start_session(
-    app: AppHandle,
-    state: State<'_, SessionProcessManager>,
+    ctx: State<'_, Arc<AppContext>>,
+    window: tauri::WebviewWindow,
     request: SessionStartRequest,
     events: Channel<SessionEvent>,
 ) -> Result<(), String> {
-    state.start(
-        &app,
+    let sink = Arc::new(ChannelEventSink::new(events));
+    ctx.manager.start(
         &request.session_id,
         &request.cwd,
         request.resume,
         request.model.as_deref(),
         request.allow_bypass_permissions,
-        events,
+        window_subscriber_id(&window),
+        sink,
     )
 }
 
 #[tauri::command]
-pub fn stop_session(state: State<'_, SessionProcessManager>, session_id: String) -> Result<(), String> {
-    state.stop(&session_id)
+pub fn stop_session(
+    ctx: State<'_, Arc<AppContext>>,
+    window: tauri::WebviewWindow,
+    session_id: String,
+) -> Result<(), String> {
+    ctx.manager.stop(&session_id, &window_subscriber_id(&window))
+}
+
+/// Вкладка окна слушает события сессии, даже пока процесс не запущен:
+/// если сессию запустят с телефона или другого устройства, она оживет и в
+/// окне, а не останется серой.
+#[tauri::command]
+pub fn watch_session(
+    ctx: State<'_, Arc<AppContext>>,
+    window: tauri::WebviewWindow,
+    session_id: String,
+    events: Channel<SessionEvent>,
+) -> Result<(), String> {
+    let sink = Arc::new(ChannelEventSink::new(events));
+    ctx.manager.watch(&session_id, window_subscriber_id(&window), sink);
+    Ok(())
+}
+
+/// Общий список закрепленных вкладок: одинаковый у окна и веб-клиентов.
+#[tauri::command]
+pub fn workspace_tabs(ctx: State<'_, Arc<AppContext>>) -> Vec<WorkspaceTab> {
+    ctx.workspace.snapshot()
+}
+
+#[tauri::command]
+pub fn workspace_add_tab(
+    ctx: State<'_, Arc<AppContext>>,
+    tab: WorkspaceTab,
+) -> Result<Vec<WorkspaceTab>, String> {
+    ctx.workspace.add(tab)
+}
+
+#[tauri::command]
+pub fn workspace_remove_tab(
+    ctx: State<'_, Arc<AppContext>>,
+    session_id: String,
+) -> Result<Vec<WorkspaceTab>, String> {
+    ctx.workspace.remove(&session_id)
+}
+
+#[tauri::command]
+pub fn workspace_rename_tab(
+    ctx: State<'_, Arc<AppContext>>,
+    session_id: String,
+    title: String,
+) -> Result<Vec<WorkspaceTab>, String> {
+    ctx.workspace.rename(&session_id, &title)
+}
+
+/// Полная замена списка: переезд вкладок окна из старого localStorage.
+#[tauri::command]
+pub fn workspace_replace_tabs(
+    ctx: State<'_, Arc<AppContext>>,
+    tabs: Vec<WorkspaceTab>,
+) -> Result<Vec<WorkspaceTab>, String> {
+    ctx.workspace.replace(tabs)
 }
 
 /// Живые процессы сессий: после перезагрузки окна фронтенд возвращает
 /// вкладкам статус "идет ответ" и снова слушает их события.
 #[tauri::command]
-pub fn live_sessions(state: State<'_, SessionProcessManager>) -> Vec<LiveSessionInfo> {
-    state.live_sessions()
+pub fn live_sessions(ctx: State<'_, Arc<AppContext>>) -> Vec<LiveSessionInfo> {
+    ctx.manager.live_sessions()
 }
 
 #[tauri::command]
 pub fn send_user_message(
-    state: State<'_, SessionProcessManager>,
+    ctx: State<'_, Arc<AppContext>>,
     session_id: String,
     uuid: String,
     text: String,
     images: Option<Vec<ImageAttachment>>,
 ) -> Result<(), String> {
-    state.send_message(&session_id, &uuid, &text, &images.unwrap_or_default())
+    // Сообщение из окна хоста: метка удаленного устройства не нужна.
+    ctx.manager
+        .send_message(&session_id, &uuid, &text, &images.unwrap_or_default(), None)
+}
+
+/// Удаленные веб-клиенты, подключенные сейчас (для индикатора в окне хоста).
+#[tauri::command]
+pub fn remote_clients(ctx: State<'_, Arc<AppContext>>) -> Vec<crate::remote_clients::RemoteClient> {
+    ctx.remote_clients.snapshot()
 }
 
 #[tauri::command]
 pub fn answer_permission(
-    state: State<'_, SessionProcessManager>,
+    ctx: State<'_, Arc<AppContext>>,
     session_id: String,
     allow: bool,
 ) -> Result<(), String> {
-    state.answer_permission(&session_id, allow)
+    ctx.manager.answer_permission(&session_id, allow)
 }
 
 #[tauri::command]
 pub fn answer_user_question(
-    state: State<'_, SessionProcessManager>,
+    ctx: State<'_, Arc<AppContext>>,
     session_id: String,
     answers: serde_json::Value,
 ) -> Result<(), String> {
-    state.answer_question(&session_id, answers)
+    ctx.manager.answer_question(&session_id, answers)
 }
 
 #[tauri::command]
-pub fn interrupt_session(state: State<'_, SessionProcessManager>, session_id: String) -> Result<(), String> {
-    state.interrupt(&session_id)
+pub fn interrupt_session(ctx: State<'_, Arc<AppContext>>, session_id: String) -> Result<(), String> {
+    ctx.manager.interrupt(&session_id)
 }
 
 #[tauri::command]
 pub fn set_permission_mode(
-    state: State<'_, SessionProcessManager>,
+    ctx: State<'_, Arc<AppContext>>,
     session_id: String,
     mode: String,
 ) -> Result<(), String> {
-    state.set_permission_mode(&session_id, &mode)
+    ctx.manager.set_permission_mode(&session_id, &mode)
 }
 
 #[tauri::command]
 pub fn set_model(
-    state: State<'_, SessionProcessManager>,
+    ctx: State<'_, Arc<AppContext>>,
     session_id: String,
     model: String,
 ) -> Result<(), String> {
-    state.set_model(&session_id, &model)
+    ctx.manager.set_model(&session_id, &model)
 }
 
 /// Останавливает фоновый процесс задачи через control-запрос stop_task.
 #[tauri::command]
 pub fn stop_background_task(
-    state: State<'_, SessionProcessManager>,
+    ctx: State<'_, Arc<AppContext>>,
     session_id: String,
     task_id: String,
 ) -> Result<(), String> {
-    state.stop_task(&session_id, &task_id)
+    ctx.manager.stop_task(&session_id, &task_id)
 }
 
 /// Хвост лог-файла фонового процесса (последние 64 КБ).
@@ -189,4 +273,34 @@ pub fn home_dir() -> Result<String, String> {
     session_store::home_dir()
         .map(|path| path.to_string_lossy().to_string())
         .ok_or_else(|| "Не удалось определить домашний каталог".to_string())
+}
+
+/// Открывает внешнюю ссылку системным браузером (только окно приложения).
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    crate::external_url::open_external_url(url)
+}
+
+/// Открывает каталог в системном проводнике (только окно приложения).
+#[tauri::command]
+pub fn open_in_explorer(path: String) -> Result<(), String> {
+    crate::file_manager::open_in_explorer(path)
+}
+
+/// Выполняет shell-команду из строки ввода с "!"; общая логика с веб-API.
+#[tauri::command]
+pub async fn run_shell_command(cwd: String, command: String) -> Result<crate::shell_command::ShellCommandResult, String> {
+    crate::shell_command::run_shell_command(cwd, command).await
+}
+
+/// Каталог голосовых моделей tinyasr; общая логика с веб-API.
+#[tauri::command]
+pub async fn voice_models_catalog(refresh: bool) -> Result<Vec<crate::voice_models::VoiceModelEntry>, String> {
+    crate::voice_models::voice_models_catalog(refresh).await
+}
+
+/// Версия приложения из Cargo.toml: общая для окна и веб-клиентов.
+#[tauri::command]
+pub fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
 }

@@ -1,4 +1,12 @@
-import type { DisplayMessage, SessionEventPayload, SessionTab, TurnStats } from "../types";
+import type {
+  CompactStats,
+  DisplayMessage,
+  MessageOrigin,
+  SessionEventPayload,
+  SessionTab,
+  SubagentRun,
+  TurnStats,
+} from "../types";
 import {
   applyNotificationMessage,
   applySystemTaskEvent,
@@ -6,6 +14,7 @@ import {
   markRunningTasksStopped,
   registerBackgroundResult,
 } from "./background-tasks";
+import { isCompactSummaryText } from "./compact-summary";
 import { findModelOption, findModelOptionByResolved } from "./models";
 import {
   describeTaskNotification,
@@ -56,6 +65,97 @@ function findToolUse(tab: SessionTab, toolUseId: string): DisplayMessage | undef
   return found;
 }
 
+// --- Подагенты ---
+
+const SUBAGENT_EVENT_KINDS: ReadonlySet<SessionEventPayload["kind"]> = new Set([
+  "assistant",
+  "user",
+  "stream_event",
+  "result",
+]);
+
+function parentToolUseIdOf(event: SessionEventPayload): string | null {
+  if (!SUBAGENT_EVENT_KINDS.has(event.kind)) return null;
+  const data = event.data as { parent_tool_use_id?: unknown } | undefined;
+  const parent = data?.parent_tool_use_id;
+  return typeof parent === "string" && parent.length > 0 ? parent : null;
+}
+
+function stripParentToolUseId(data: unknown): unknown {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+  const rest = { ...(data as Record<string, unknown>) };
+  delete rest.parent_tool_use_id;
+  return rest;
+}
+
+/** Сессия-накопитель подагента: те же обработчики событий, что у основной. */
+function createSubagentLog(toolUseId: string): SessionTab {
+  return {
+    id: `subagent-${toolUseId}`,
+    cwd: "",
+    title: "",
+    pinned: false,
+    hasTranscript: false,
+    running: true,
+    busy: false,
+    messages: [],
+    queued: [],
+    pendingCommands: [],
+    streamingText: null,
+    streamingThinking: null,
+    tasks: [],
+    backgroundTasks: [],
+    toolTaskIds: [],
+    pendingPermission: null,
+    outcome: null,
+  };
+}
+
+function ensureSubagentRun(owner: DisplayMessage, toolUseId: string): SubagentRun {
+  if (!owner.subagent) {
+    owner.subagent = { toolUseId, status: "running", log: createSubagentLog(toolUseId) };
+  }
+  return owner.subagent;
+}
+
+/**
+ * События подагента CLI присылает с parent_tool_use_id запустившего вызова
+ * (Task/Agent). В основной диалог они не попадают: копятся в логе подагента
+ * на карточке запуска, там же их usage и счетчики, а не у сессии.
+ */
+function routeSubagentEvent(tab: SessionTab, event: SessionEventPayload): boolean {
+  const parentId = parentToolUseIdOf(event);
+  if (!parentId) return false;
+  const owner = findToolUse(tab, parentId);
+  if (!owner) return true;
+  const run = ensureSubagentRun(owner, parentId);
+  applySessionEvent(run.log, { ...event, data: stripParentToolUseId(event.data) });
+  if (event.kind === "result") {
+    const result = event.data as ResultMessage;
+    run.status = result.is_error ? "error" : "done";
+    run.log.running = false;
+  }
+  return true;
+}
+
+function finishSubagentRun(tab: SessionTab, toolUseId: string | undefined, isError: boolean): void {
+  if (!toolUseId) return;
+  const run = findToolUse(tab, toolUseId)?.subagent;
+  if (!run) return;
+  run.status = isError ? "error" : "done";
+  run.log.busy = false;
+  run.log.running = false;
+}
+
+function stopSubagentRuns(tab: SessionTab): void {
+  for (const message of tab.messages) {
+    if (message.subagent?.status !== "running") continue;
+    message.subagent.status = "error";
+    message.subagent.log.busy = false;
+    message.subagent.log.running = false;
+  }
+}
+
 /**
  * Применяет одно событие процесса Claude к состоянию вкладки.
  * Чистая функция: не трогает бэкенд, только мутирует переданный tab.
@@ -65,6 +165,9 @@ function findToolUse(tab: SessionTab, toolUseId: string): DisplayMessage | undef
  * финализирует без дубликатов.
  */
 export function applySessionEvent(tab: SessionTab, event: SessionEventPayload): void {
+  // События подагента (parent_tool_use_id) не идут в основной диалог: они
+  // копятся в карточке запустившего инструмента и не трогают контекст сессии.
+  if (routeSubagentEvent(tab, event)) return;
   const firstNewMessage = tab.messages.length;
   switch (event.kind) {
     case "system":
@@ -94,12 +197,14 @@ export function applySessionEvent(tab: SessionTab, event: SessionEventPayload): 
       tab.busy = false;
       tab.turnStartedAt = undefined;
       tab.allowBypassPermissions = false;
+      tab.pendingPermission = null;
       tab.pendingPermissionMode = undefined;
       tab.modelSwitchWhileBusy = false;
       // Процесс умер: недоставленные сообщения очереди уже не обработаются.
       tab.queued = [];
       tab.pendingCommands = [];
       markRunningTasksStopped(tab);
+      stopSubagentRuns(tab);
       finalizeThinking(tab);
       finalizeText(tab);
       break;
@@ -143,6 +248,7 @@ interface SystemMessage {
   status?: string;
   permissionMode?: string;
   estimated_tokens?: number;
+  compactMetadata?: CompactStats;
 }
 
 interface StreamEventEnvelope {
@@ -193,6 +299,10 @@ interface UserMessage {
 interface UserMessageEnvelope {
   uuid?: string;
   message?: UserMessage;
+  /** Удаленное устройство-отправитель: сервер прикладывает к эху. */
+  origin?: MessageOrigin;
+  /** Резюме после /compact: флаг есть в транскрипте, в потоке может не быть. */
+  isCompactSummary?: boolean;
 }
 
 interface ResultMessage {
@@ -236,6 +346,19 @@ function applySystemEvent(tab: SessionTab, system: SystemMessage): void {
   if (system.subtype === "thinking_tokens") {
     tab.thinkingTokens = system.estimated_tokens ?? tab.thinkingTokens;
   }
+  // Сжатие контекста: цифры пригодятся карточке резюме, которое придет следом.
+  if (system.subtype === "compact_boundary") {
+    tab.pendingCompactStats = readCompactStats(system.compactMetadata);
+  }
+}
+
+function readCompactStats(meta?: CompactStats): CompactStats | undefined {
+  if (!meta) return undefined;
+  const stats: CompactStats = {};
+  if (typeof meta.preTokens === "number") stats.preTokens = meta.preTokens;
+  if (typeof meta.postTokens === "number") stats.postTokens = meta.postTokens;
+  if (typeof meta.durationMs === "number") stats.durationMs = meta.durationMs;
+  return Object.keys(stats).length > 0 ? stats : undefined;
 }
 
 function applyStreamEvent(tab: SessionTab, streamEvent: StreamEvent): void {
@@ -403,10 +526,34 @@ function applyContextUsage(tab: SessionTab, message: AssistantMessage): void {
 function applyUserMessage(tab: SessionTab, envelope: UserMessageEnvelope): void {
   // Эхо нашего сообщения из stdin: CLI прислал его, когда реально дошел до
   // него в очереди - переносим пузырь из очереди в историю чата.
-  if (envelope.uuid && releaseQueuedMessage(tab, envelope.uuid)) {
+  if (envelope.uuid && releaseQueuedMessage(tab, envelope.uuid, envelope.origin)) {
     return;
   }
+  // Свое сообщение (или чип команды) уже показано оптимистично под тем же
+  // id: его эхо не обрабатываем второй раз, но метку удаленного устройства
+  // с эха переносим на уже показанный пузырь.
+  if (envelope.uuid) {
+    const existing = tab.messages.find((message) => message.id === envelope.uuid);
+    if (existing) {
+      if (envelope.origin && !existing.origin) existing.origin = envelope.origin;
+      return;
+    }
+  }
   const content = envelope.message?.content;
+  const compactSummary = compactSummaryFromEnvelope(envelope, content);
+  if (compactSummary !== null) {
+    pushCompactSummary(tab, envelope.uuid ?? `compact-${Date.now()}`, compactSummary);
+    return;
+  }
+  if (envelope.uuid) {
+    // Эхо сообщения, отправленного с другого устройства или вкладки:
+    // показываем такой же пузырь, как у отправителя, с меткой устройства.
+    const echo = foreignUserEcho(content);
+    if (echo) {
+      pushForeignUserEcho(tab, envelope.uuid, echo, envelope.origin);
+      return;
+    }
+  }
   if (typeof content === "string") {
     pushNotification(tab, content);
     return;
@@ -431,11 +578,114 @@ function applyUserMessage(tab: SessionTab, envelope: UserMessageEnvelope): void 
       isError: raw.is_error === true,
       toolUseId: raw.tool_use_id,
     });
+    finishSubagentRun(tab, raw.tool_use_id, raw.is_error === true);
   }
 }
 
+/**
+ * Резюме контекста после /compact. В потоке CLI не присылает флаг
+ * isCompactSummary (он остается в транскрипте), поэтому узнаем резюме по
+ * неизменному вступлению; флаг проверяем тоже - на случай, если появится.
+ */
+function compactSummaryFromEnvelope(
+  envelope: UserMessageEnvelope,
+  content: unknown,
+): string | null {
+  const text = typeof content === "string" ? content : userContentText(content);
+  if (text === null) return null;
+  return envelope.isCompactSummary === true || isCompactSummaryText(text) ? text : null;
+}
+
+function userContentText(content: unknown): string | null {
+  if (!Array.isArray(content)) return null;
+  const texts = (content as { type?: string; text?: string }[])
+    .filter((block) => block.type === "text" && typeof block.text === "string")
+    .map((block) => block.text ?? "");
+  return texts.length > 0 ? texts.join("\n") : null;
+}
+
+/** Показывает резюме свернутой карточкой, а не пузырем пользователя. */
+function pushCompactSummary(tab: SessionTab, id: string, text: string): void {
+  const compactStats = tab.pendingCompactStats;
+  tab.pendingCompactStats = undefined;
+  tab.messages.push({ id, kind: "compact_summary", text, compactStats });
+}
+
+/** Эхо чужого пользовательского сообщения: текст с картинками или команда. */
+type ForeignEcho =
+  | { kind: "message"; text: string; images?: string[] }
+  | { kind: "command"; label: string };
+
+/**
+ * Разбирает content эха пользовательского сообщения. Служебные тексты
+ * (вызовы слеш-команд в теге <command-name>, вывод локальных команд,
+ * уведомления) возвращают null: их разбирает pushNotification.
+ */
+function foreignUserEcho(content: unknown): ForeignEcho | null {
+  if (typeof content === "string") {
+    if (isSlashCommandInput(content)) {
+      // Команда, отправленная с другого устройства: покажем чип без дубля.
+      return { kind: "command", label: normalizeCommandText(content) };
+    }
+    return isServiceUserText(content) ? null : { kind: "message", text: content };
+  }
+  if (!Array.isArray(content)) return null;
+  const texts: string[] = [];
+  const images: string[] = [];
+  for (const block of content as {
+    type?: string;
+    text?: string;
+    source?: { media_type?: string; data?: string };
+  }[]) {
+    if (block.type === "text" && typeof block.text === "string") texts.push(block.text);
+    if (block.type === "image" && block.source?.data) {
+      images.push(`data:${block.source.media_type ?? "image/png"};base64,${block.source.data}`);
+    }
+  }
+  if (texts.length === 0 && images.length === 0) return null;
+  const text = texts.join("\n");
+  if (texts.length > 0 && isServiceUserText(text)) return null;
+  return { kind: "message", text, images: images.length > 0 ? images : undefined };
+}
+
+/** Показывает эхо чужого сообщения: команда - чип, текст - пузырь. */
+function pushForeignUserEcho(
+  tab: SessionTab,
+  uuid: string,
+  echo: ForeignEcho,
+  origin?: MessageOrigin,
+): void {
+  if (echo.kind === "command") {
+    handleCommandEcho(tab, echo.label);
+    return;
+  }
+  tab.messages.push({
+    id: uuid,
+    kind: "user",
+    text: echo.text,
+    images: echo.images,
+    origin,
+    timestampMs: Date.now(),
+  });
+  if (tab.title === NEW_SESSION_TITLE) {
+    const title = deriveSessionTitle(echo.text);
+    if (title) tab.title = title;
+  }
+}
+
+/** Тексты user-событий, которые не являются сообщением человека. */
+function isServiceUserText(text: string): boolean {
+  const trimmed = text.trimStart();
+  if (trimmed.startsWith("<")) return true;
+  return (
+    parseLocalCommandOutput(text) !== null ||
+    parseInterruptMessage(text) !== null ||
+    isApiErrorMessage(text)
+  );
+}
+
 /** Сообщение из очереди дошло до Claude: пузырь встает в историю. */
-function releaseQueuedMessage(tab: SessionTab, uuid: string): boolean {
+function releaseQueuedMessage(tab: SessionTab, uuid: string, origin?: MessageOrigin): boolean {
   const index = tab.queued.findIndex((message) => message.id === uuid);
   if (index < 0) return false;
   const [queued] = tab.queued.splice(index, 1);
@@ -448,6 +698,7 @@ function releaseQueuedMessage(tab: SessionTab, uuid: string): boolean {
       kind: "user",
       text: queued.text,
       images: queued.images,
+      origin,
     });
     if (tab.title === NEW_SESSION_TITLE) {
       const title = deriveSessionTitle(queued.text);
@@ -691,6 +942,14 @@ interface ControlResponseEnvelope {
 function applyControlResponse(tab: SessionTab, envelope: ControlResponseEnvelope): void {
   const response = envelope.response;
   if (!response) return;
+  // На запрос разрешения ответили (кнопкой или с другого устройства): CLI
+  // эхом возвращает control_response всем подписчикам сессии. Снимать
+  // карточку на stream_event/assistant/user нельзя: хвост стрима
+  // (content_block_stop, message_delta, message_stop) приходит после
+  // control_request и стирал бы только что показанную карточку.
+  if (tab.pendingPermission && response.request_id === tab.pendingPermission.requestId) {
+    tab.pendingPermission = null;
+  }
   if (response.subtype === "success") {
     applyInitializeResponse(response.request_id, response.response);
     if (tab.pendingPermissionMode && response.request_id === `set-mode-${tab.id}`) {

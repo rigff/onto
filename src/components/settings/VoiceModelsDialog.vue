@@ -101,4 +101,36 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   background: var(--hover-strong);
   color: var(--text);
 }
+
+@media (max-width: 720px) {
+  .backdrop {
+    align-items: stretch;
+    padding: 0;
+  }
+
+  .dialog {
+    width: 100%;
+    height: 100%;
+    max-height: 100%;
+    border-radius: 0;
+    border: none;
+  }
+
+  .dialog-header {
+    padding: 16px 14px 0;
+  }
+
+  .dialog-title {
+    font-size: 18px;
+  }
+
+  .dialog-subtitle {
+    font-size: 13px;
+  }
+
+  .dialog-close {
+    width: 42px;
+    height: 42px;
+  }
+}
 </style>

@@ -3,17 +3,28 @@
 // а без задач - глагол фазы, который меняется по ходу времени.
 
 import type { SessionTab } from "../types";
+import { formatElapsedSeconds } from "./timestamps";
 import { toolActivityVerb } from "./tool-activity";
 
 export type TurnPhase = "thinking" | "writing" | "running" | "waiting";
 
 export interface TurnActivity {
   phase: TurnPhase;
+  /** Русская подпись фазы для меты статус-бара. */
+  phaseLabel: string;
   label: string;
   elapsedSeconds: number;
-  /** Время как в CLI: "4s", "1m 5s". */
+  /** Время в русских единицах, как в ленте: "4с", "1м 5с". */
   elapsedLabel: string;
 }
+
+/** Подписи фаз: сырой enum в статус-бар не показываем. */
+export const TURN_PHASE_LABELS: Record<TurnPhase, string> = {
+  thinking: "размышляет",
+  writing: "пишет ответ",
+  running: "работает",
+  waiting: "ожидание",
+};
 
 export const SPINNER_FRAMES = ["·", "✢", "✳", "✶", "✻", "✽"];
 
@@ -32,7 +43,13 @@ export function resolveTurnActivity(tab: SessionTab, nowMs: number): TurnActivit
   const activeTool = unresolvedToolName(tab);
   const phase = resolvePhase(tab, activeTool);
   const label = resolveLabel(tab, phase, activeTool, elapsedSeconds);
-  return { phase, label, elapsedSeconds, elapsedLabel: formatElapsed(elapsedSeconds) };
+  return {
+    phase,
+    phaseLabel: TURN_PHASE_LABELS[phase],
+    label,
+    elapsedSeconds,
+    elapsedLabel: formatElapsed(elapsedSeconds),
+  };
 }
 
 function resolvePhase(tab: SessionTab, activeTool: string | null): TurnPhase {
@@ -76,16 +93,8 @@ function unresolvedToolName(tab: SessionTab): string | null {
   return null;
 }
 
+/** Время хода в тех же русских единицах, что и длительности в ленте. */
 export function formatElapsed(seconds: number): string {
-  const total = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
-  if (total < 60) return `${total}s`;
-  const minutes = Math.floor(total / 60);
-  if (minutes < 60) return `${minutes}m ${total % 60}s`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ${minutes % 60}m`;
-  const days = Math.floor(hours / 24);
-  if (days < 365) return `${days}d ${hours % 24}h`;
-  const years = Math.floor(days / 365);
-  if (years > 9999) return ">9999y";
-  return `${years}y ${days - years * 365}d`;
+  const safe = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
+  return formatElapsedSeconds(safe * 1000);
 }

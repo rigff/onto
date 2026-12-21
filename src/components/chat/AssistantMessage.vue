@@ -327,4 +327,27 @@ onMounted(attachCopyButtons);
     opacity: 0.7;
   }
 }
+
+@media (max-width: 720px) {
+  .message-time {
+    font-size: 12px;
+  }
+
+  .assistant-message.error .content {
+    font-size: 14px;
+  }
+
+  .content :deep(pre),
+  .content :deep(code),
+  .content :deep(table) {
+    font-size: 14px;
+  }
+
+  /* Широкие таблицы markdown листаются по горизонтали, не ломая ленту. */
+  .content :deep(table) {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}
 </style>
