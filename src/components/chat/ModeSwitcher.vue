@@ -41,7 +41,7 @@ async function choose(mode: PermissionMode): Promise<void> {
     >
       <span class="mode-dot" />
       <span class="mode-label">{{ permissionModeLabel(current) }}</span>
-      <Icon name="chevron" :size="12" :rotate="90" />
+      <Icon name="chevron" :size="12" :rotate="open ? 270 : 90" />
     </button>
     <div v-if="open" class="mode-backdrop" @click="open = false" />
     <Transition name="mode-pop">
@@ -109,11 +109,20 @@ async function choose(mode: PermissionMode): Promise<void> {
   color: var(--mode-color);
   font-size: 12px;
   white-space: nowrap;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s ease;
 }
 
 .mode-button:hover {
   background: var(--surface-high);
   border-color: var(--border);
+}
+
+.mode-button:active {
+  transform: scale(0.96);
 }
 
 .mode-backdrop {
@@ -161,6 +170,7 @@ async function choose(mode: PermissionMode): Promise<void> {
   border: none;
   border-radius: 6px;
   text-align: left;
+  transition: background-color 0.12s ease;
 }
 
 .mode-item:hover {
@@ -227,6 +237,12 @@ async function choose(mode: PermissionMode): Promise<void> {
 
   .mode-hint {
     font-size: 13px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mode-button:active {
+    transform: none;
   }
 }
 </style>

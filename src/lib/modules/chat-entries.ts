@@ -8,7 +8,7 @@ export type ChatEntry =
   | { kind: "message"; key: string; message: DisplayMessage }
   | { kind: "toolCall"; key: string; message: DisplayMessage; result?: DisplayMessage }
   | { kind: "toolGroup"; key: string; items: DisplayMessage[] }
-  | { kind: "activityGroup"; key: string; items: DisplayMessage[] };
+  | { kind: "activityGroup"; key: string; items: DisplayMessage[]; live: boolean };
 
 export interface BuildChatEntriesOptions {
   collapseMode: ActivityCollapseMode;
@@ -128,7 +128,13 @@ export function buildChatEntries(
       (options.collapseMode === "completed-turn" && (!options.liveTurn || !inLiveTurn));
     const collapse = meaningfulCount >= 2 && hasThinking && collapseByMode;
     if (collapse) {
-      result.push({ kind: "activityGroup", key: `activity-${items[0]?.id ?? ""}`, items });
+      // Открытый хвост живого хода - единственная группа, которая еще растет.
+      result.push({
+        kind: "activityGroup",
+        key: `activity-${items[0]?.id ?? ""}`,
+        items,
+        live: !closed && options.liveTurn,
+      });
       return;
     }
     for (const entry of buildFlatEntries(items)) {

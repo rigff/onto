@@ -6,12 +6,14 @@ import { renderMarkdown, renderMarkdownFresh, renderStreamingMarkdownBlocks } fr
 import { splitMermaidFences } from "../../lib/modules/mermaid";
 import { showTurnCost } from "../../lib/modules/status-bar-settings";
 import { formatClock, formatDuration } from "../../lib/modules/timestamps";
+import type { MessageFileEntry } from "../../lib/modules/message-files";
 import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import ImageViewer from "./ImageViewer.vue";
 import MermaidBlock from "./MermaidBlock.vue";
+import MessageFileList from "./MessageFileList.vue";
 
-const props = defineProps<{ message: DisplayMessage }>();
+const props = defineProps<{ message: DisplayMessage; files?: MessageFileEntry[] }>();
 const contentElement = useTemplateRef<HTMLDivElement>("contentElement");
 const openedImage = ref<string | null>(null);
 
@@ -141,6 +143,7 @@ onMounted(attachCopyButtons);
       </div>
       <span v-if="message.streaming" class="cursor" />
       <span v-if="metaLabel" class="message-time">{{ metaLabel }}</span>
+      <MessageFileList v-if="files && files.length > 0" :files="files" :message-id="message.id" />
     </div>
     <ImageViewer v-if="openedImage" :src="openedImage" @close="openedImage = null" />
   </div>
@@ -165,23 +168,23 @@ onMounted(attachCopyButtons);
 }
 
 .assistant-message.error .message-time {
-  color: var(--danger);
-  opacity: 0.7;
+  color: var(--text-faint);
 }
 
-/* Ошибка (в т.ч. "API Error" из транскрипта) - заметный красный баннер. */
+/* Ошибка (в т.ч. "API Error" из транскрипта): спокойная подложка и тонкая
+   красная рамка, красный остается у иконки, текст читается обычным цветом. */
 .assistant-message.error {
   display: flex;
   align-items: flex-start;
   gap: 10px;
   padding: 10px 14px;
-  background: var(--danger-soft);
-  border: 1px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
   border-radius: var(--radius);
 }
 
 .assistant-message.error .content {
-  color: var(--danger);
+  color: var(--text);
   font-size: 13px;
 }
 

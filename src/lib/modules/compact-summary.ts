@@ -2,7 +2,7 @@
 // с пометкой isCompactSummary (в транскрипте) и isSynthetic (в потоке).
 // Это не сообщение пользователя, поэтому показываем его свернутой карточкой.
 
-import type { CompactStats } from "../types";
+import type { CompactStats, DisplayMessage } from "../types";
 import { formatTokenCount } from "./context-window";
 import { formatDuration } from "./timestamps";
 
@@ -54,4 +54,35 @@ export function compactSummaryStatsLabel(stats?: CompactStats): string {
   }
   if (stats.durationMs !== undefined) parts.push(formatDuration(stats.durationMs));
   return parts.join(" · ");
+}
+
+/**
+ * Порядок блока сжатия в ленте: сначала чип /compact, потом резюме и вывод
+ * команды. В транскрипте CLI пишет резюме раньше строки команды, а в потоке
+ * с другого устройства эхо команды приходит позже вывода: чип, оказавшийся
+ * после резюме, возвращаем на место перед ним.
+ */
+export function orderCompactBlock(messages: DisplayMessage[]): DisplayMessage[] {
+  const ordered = [...messages];
+  for (let index = 0; index < ordered.length; index++) {
+    if (ordered[index]?.kind !== "compact_summary") continue;
+    const slot = compactCommandSlotAfter(ordered, index);
+    if (slot < 0) continue;
+    const [chip] = ordered.splice(slot, 1);
+    if (chip) ordered.splice(index, 0, chip);
+  }
+  return ordered;
+}
+
+/** Ближайший чип /compact после резюме: между ними только вывод команды. */
+function compactCommandSlotAfter(messages: DisplayMessage[], summaryIndex: number): number {
+  for (let index = summaryIndex + 1; index < messages.length; index++) {
+    const message = messages[index];
+    if (!message) return -1;
+    if (message.kind === "command") {
+      return message.text.trim() === "/compact" ? index : -1;
+    }
+    if (message.kind !== "command_output" && message.kind !== "notification") return -1;
+  }
+  return -1;
 }

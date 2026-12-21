@@ -100,11 +100,19 @@ watch([activeTabId, settingsTabActive, settingsTabOpen], async () => {
   color: var(--text-dim);
   border-radius: 12px;
   padding: 6px 10px;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s ease;
 }
 
 .sidebar-toggle:hover {
   background: var(--hover-strong);
   color: var(--text);
+}
+
+.sidebar-toggle:active {
+  transform: scale(0.94);
 }
 
 .tabs {
@@ -122,11 +130,19 @@ watch([activeTabId, settingsTabActive, settingsTabOpen], async () => {
   color: var(--text-dim);
   border-radius: 12px;
   padding: 6px 12px;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s ease;
 }
 
 .new-tab:hover {
   background: var(--hover-strong);
   color: var(--text);
+}
+
+.new-tab:active {
+  transform: scale(0.94);
 }
 
 .settings-toggle {
@@ -138,6 +154,14 @@ watch([activeTabId, settingsTabActive, settingsTabOpen], async () => {
   color: var(--text-dim);
   border-radius: 12px;
   padding: 6px 10px;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s ease;
+}
+
+.settings-toggle:active {
+  transform: scale(0.94);
 }
 
 /* Индикатор подключений стоит справа от шестеренки, если он виден. */
@@ -207,6 +231,14 @@ watch([activeTabId, settingsTabActive, settingsTabOpen], async () => {
   .new-tab svg {
     width: 19px;
     height: 19px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-toggle:active,
+  .new-tab:active,
+  .settings-toggle:active {
+    transform: none;
   }
 }
 </style>

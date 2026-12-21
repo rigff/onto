@@ -52,16 +52,34 @@ function sessionStatus(session: SessionMeta): TabStatus | null {
   return statusBySession.value.get(session.id) ?? null;
 }
 
-/** В свернутой группе видно, что внутри есть работа или ждущий ответ. */
-function groupAlert(cwd: string): "question" | "working" | null {
-  let working = false;
+/** Статус папки: самый срочный из статусов ее сессий, тем же порядком, что
+ *  у вкладки, - вопрос, работа, ошибка, завершенный ход. */
+type GroupAlertStatus = Exclude<TabStatus, "idle">;
+
+const GROUP_ALERT_PRIORITY: readonly GroupAlertStatus[] = ["question", "working", "error", "done"];
+const GROUP_ALERT_TITLES: Record<GroupAlertStatus, string> = {
+  question: "Есть сессия, ждущая ответа",
+  working: "Есть работающая сессия",
+  error: "В папке есть сессия с ошибкой",
+  done: "В папке есть завершенная сессия",
+};
+
+function groupAlert(cwd: string): GroupAlertStatus | null {
   const group = groups.value.find((item) => item.cwd === cwd);
+  let alert: GroupAlertStatus | null = null;
   for (const session of group?.sessions ?? []) {
     const status = statusBySession.value.get(session.id);
-    if (status === "question") return "question";
-    if (status === "working") working = true;
+    if (!status || status === "idle") continue;
+    if (alert === null || GROUP_ALERT_PRIORITY.indexOf(status) < GROUP_ALERT_PRIORITY.indexOf(alert)) {
+      alert = status;
+    }
   }
-  return working ? "working" : null;
+  return alert;
+}
+
+function groupAlertTitle(cwd: string): string {
+  const alert = groupAlert(cwd);
+  return alert ? GROUP_ALERT_TITLES[alert] : "";
 }
 
 /** Проводник есть только на машине с приложением: в браузере кнопки нет. */
@@ -373,7 +391,7 @@ function onKeydown(event: KeyboardEvent): void {
               v-if="groupAlert(group.cwd)"
               class="group-alert"
               :class="groupAlert(group.cwd)"
-              :title="groupAlert(group.cwd) === 'question' ? 'Есть сессия, ждущая ответа' : 'Есть работающая сессия'"
+              :title="groupAlertTitle(group.cwd)"
             />
             <span class="group-count">{{ group.sessions.length }}</span>
           </button>
@@ -503,10 +521,19 @@ function onKeydown(event: KeyboardEvent): void {
   background: transparent;
   border: none;
   color: var(--text-faint);
+  transition:
+    color 0.15s ease,
+    background-color 0.15s ease,
+    opacity 0.15s ease,
+    transform 0.12s ease;
 }
 
 .refresh:hover {
   color: var(--text);
+}
+
+.refresh:not(:disabled):active {
+  transform: scale(0.9);
 }
 
 .sidebar-header-actions {
@@ -525,12 +552,21 @@ function onKeydown(event: KeyboardEvent): void {
   border: none;
   border-radius: 6px;
   color: var(--text-faint);
+  transition:
+    color 0.15s ease,
+    background-color 0.15s ease,
+    transform 0.12s ease;
 }
 
 .sidebar-settings:hover,
 .sidebar-close:hover {
   color: var(--text);
   background: var(--hover-strong);
+}
+
+.sidebar-settings:active,
+.sidebar-close:active {
+  transform: scale(0.9);
 }
 
 .refresh:disabled {
@@ -568,10 +604,18 @@ function onKeydown(event: KeyboardEvent): void {
   background: var(--surface-high);
   color: var(--text);
   font-size: 12px;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    transform 0.12s ease;
 }
 
 .sidebar-retry:hover {
   border-color: var(--border-strong);
+}
+
+.sidebar-retry:active {
+  transform: scale(0.95);
 }
 
 .sidebar-filter {
@@ -586,6 +630,12 @@ function onKeydown(event: KeyboardEvent): void {
   border-radius: 6px;
   outline: none;
   font-size: 13px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.sidebar-filter-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 .sidebar-filter-input:focus {
@@ -631,10 +681,22 @@ function onKeydown(event: KeyboardEvent): void {
      обрезал нижние выносные элементы букв (p, g, y). */
   line-height: 1.4;
   text-align: left;
+  transition: color 0.15s ease, padding-right 0.15s ease;
 }
 
-/* При наведении на папку шарик со счетчиком отъезжает влево, а на его
-   месте у правого края выплывают кнопки новой сессии и открытия проводника. */
+/* При наведении на папку содержимое строки уступает место справа кнопкам
+   новой сессии и проводника: счетчик сдвигается вместе с текстом, не
+   наезжая на название папки. */
+.group-row:hover .group-header,
+.group-row:has(.group-new:focus-visible) .group-header,
+.group-row:has(.group-open:focus-visible) .group-header {
+  padding-right: 58px;
+}
+
+.group-row.no-explorer:hover .group-header,
+.group-row.no-explorer:has(.group-new:focus-visible) .group-header {
+  padding-right: 34px;
+}
 .group-new,
 .group-open {
   position: absolute;
@@ -669,12 +731,6 @@ function onKeydown(event: KeyboardEvent): void {
   transform: translateY(-50%) scale(1);
 }
 
-.group-row:hover .group-count,
-.group-row:has(.group-new:focus-visible) .group-count,
-.group-row:has(.group-open:focus-visible) .group-count {
-  transform: translateX(-52px);
-}
-
 .group-new:hover,
 .group-open:hover {
   color: var(--text);
@@ -684,11 +740,6 @@ function onKeydown(event: KeyboardEvent): void {
 /* Без кнопки проводника (браузер) новая сессия встает к самому краю. */
 .group-row.no-explorer .group-new {
   right: 4px;
-}
-
-.group-row.no-explorer:hover .group-count,
-.group-row.no-explorer:has(.group-new:focus-visible) .group-count {
-  transform: translateX(-30px);
 }
 
 .group-header:hover {
@@ -725,7 +776,8 @@ function onKeydown(event: KeyboardEvent): void {
   white-space: nowrap;
 }
 
-/* В свернутой группе точка показывает, что внутри идет работа или ждет ответ. */
+/* Точка у папки повторяет цвета статусов сессий: ждет ответа, идет работа,
+   ошибка или ход завершен. */
 .group-alert {
   width: 7px;
   height: 7px;
@@ -739,6 +791,14 @@ function onKeydown(event: KeyboardEvent): void {
 
 .group-alert.question {
   background: var(--warning);
+}
+
+.group-alert.error {
+  background: var(--danger);
+}
+
+.group-alert.done {
+  background: var(--green);
 }
 
 /* Цифры по центру капсулы: line-height равен высоте, а не flex-центровка
@@ -758,13 +818,14 @@ function onKeydown(event: KeyboardEvent): void {
   font-size: 11px;
   line-height: 16px;
   font-variant-numeric: tabular-nums;
-  transition: transform 0.15s ease;
+  flex-shrink: 0;
 }
 
 .session-item {
   display: flex;
   align-items: center;
   border-radius: 8px;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .session-item:hover {
@@ -796,6 +857,16 @@ function onKeydown(event: KeyboardEvent): void {
   border-radius: 6px;
   color: var(--text-faint);
   opacity: 0;
+  transition:
+    opacity 0.15s ease,
+    color 0.15s ease,
+    background-color 0.15s ease,
+    transform 0.12s ease;
+}
+
+.session-rename:active,
+.session-delete:active {
+  transform: scale(0.9);
 }
 
 .session-item:hover .session-rename,
@@ -951,7 +1022,7 @@ function onKeydown(event: KeyboardEvent): void {
   .group-header {
     min-height: 44px;
     gap: 8px;
-    padding: 8px 40px 8px 8px;
+    padding: 8px 80px 8px 8px;
     font-size: 15px;
   }
 
@@ -988,11 +1059,15 @@ function onKeydown(event: KeyboardEvent): void {
     padding-right: 44px;
   }
 
-  /* Сдвиг счетчика за наведением на тач-экране не нужен. */
-  .group-row:hover .group-count,
-  .group-row:has(.group-new:focus-visible) .group-count,
-  .group-row:has(.group-open:focus-visible) .group-count {
-    transform: none;
+  .group-row:hover .group-header,
+  .group-row:has(.group-new:focus-visible) .group-header,
+  .group-row:has(.group-open:focus-visible) .group-header {
+    padding-right: 80px;
+  }
+
+  .group-row.no-explorer:hover .group-header,
+  .group-row.no-explorer:has(.group-new:focus-visible) .group-header {
+    padding-right: 44px;
   }
 
   .group-new svg,
@@ -1041,6 +1116,17 @@ function onKeydown(event: KeyboardEvent): void {
   .sidebar-empty {
     padding: 14px;
     font-size: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .refresh:not(:disabled):active,
+  .sidebar-settings:active,
+  .sidebar-close:active,
+  .sidebar-retry:active,
+  .session-rename:active,
+  .session-delete:active {
+    transform: none;
   }
 }
 </style>

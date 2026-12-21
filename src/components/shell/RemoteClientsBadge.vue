@@ -67,6 +67,15 @@ function connectedAt(timestampMs: number): string {
   border-radius: 12px;
   background: transparent;
   color: var(--text-dim);
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease,
+    transform 0.12s ease;
+}
+
+.remote-badge:active {
+  transform: scale(0.94);
 }
 
 .remote-badge:hover,
@@ -149,5 +158,11 @@ function connectedAt(timestampMs: number): string {
   font-size: 11px;
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remote-badge:active {
+    transform: none;
+  }
 }
 </style>

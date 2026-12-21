@@ -108,6 +108,11 @@ function cancel(): void {
   border-radius: 4px;
   color: var(--text-faint);
   opacity: 0;
+  transition:
+    opacity 0.15s ease,
+    color 0.15s ease,
+    background-color 0.15s ease,
+    transform 0.12s ease;
 }
 
 .session-title:hover .rename,
@@ -118,6 +123,10 @@ function cancel(): void {
 .rename:hover {
   color: var(--text);
   background: var(--hover);
+}
+
+.rename:active {
+  transform: scale(0.9);
 }
 
 @media (max-width: 720px) {
@@ -143,6 +152,12 @@ function cancel(): void {
   .rename svg {
     width: 14px;
     height: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rename:active {
+    transform: none;
   }
 }
 </style>

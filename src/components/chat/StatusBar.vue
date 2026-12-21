@@ -21,7 +21,11 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
     <TurnStatus v-if="turnActive" :tab="tab" />
     <span v-else class="status-state"><span class="status-dot" />ожидает</span>
     <span class="status-spacer" />
+    <!-- Правый кластер через TransitionGroup: когда появляется или исчезает
+         кнопка фоновых процессов, соседи плавно съезжают, а не телепортируются. -->
+    <TransitionGroup name="status-item" tag="div" class="status-right">
     <button
+      key="autoscroll"
       class="autoscroll-toggle"
       :class="{ active: autoScrollEnabled }"
       :title="autoScrollEnabled ? 'Автоскролл включён (клик - выключить)' : 'Автоскролл выключен (клик - включить)'"
@@ -29,11 +33,12 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
     >
       <Icon name="arrowDown" :size="12" />
     </button>
-    <ModeSwitcher :tab="tab" />
-    <ContextMeter :tab="tab" />
+    <ModeSwitcher key="mode" :tab="tab" />
+    <ContextMeter key="context" :tab="tab" />
     <!-- Фоновые процессы у самого правого края: широкий поповер раскрывается
          влево и не упирается в границу области сессии даже в узком окне. -->
-    <BackgroundProcesses v-if="tab.backgroundTasks.length > 0" :tab="tab" />
+    <BackgroundProcesses v-if="tab.backgroundTasks.length > 0" key="background" :tab="tab" />
+    </TransitionGroup>
   </footer>
 </template>
 
@@ -74,6 +79,42 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
   min-width: 0;
 }
 
+.status-right {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.status-right > * {
+  flex-shrink: 0;
+}
+
+/* Появление и исчезновение кнопки фоновых процессов: сама кнопка мягко
+   проявляется, оставшиеся элементы плавно едут на освободившееся место. */
+.status-item-move {
+  transition: transform 0.22s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.status-item-enter-active,
+.status-item-leave-active {
+  transition: opacity 0.16s ease, transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.status-item-enter-from,
+.status-item-leave-to {
+  opacity: 0;
+  transform: scale(0.8) translateX(6px);
+}
+
+.status-item-leave-active {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  translate: 0 -50%;
+}
+
 .autoscroll-toggle {
   display: inline-flex;
   align-items: center;
@@ -86,6 +127,15 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
   border-radius: 6px;
   background: transparent;
   color: var(--text-faint);
+  transition:
+    color 0.15s ease,
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    transform 0.12s ease;
+}
+
+.autoscroll-toggle:active {
+  transform: scale(0.9);
 }
 
 .autoscroll-toggle:hover {
@@ -108,6 +158,10 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
     min-height: 42px;
     padding: 4px 10px;
     font-size: 13px;
+  }
+
+  .status-right {
+    gap: 6px;
   }
 
   /* На телефоне главная подпись статуса забирает свободную ширину:
@@ -136,6 +190,18 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
   .autoscroll-toggle svg {
     width: 15px;
     height: 15px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .autoscroll-toggle:active {
+    transform: none;
+  }
+
+  .status-item-move,
+  .status-item-enter-active,
+  .status-item-leave-active {
+    transition: none;
   }
 }
 </style>

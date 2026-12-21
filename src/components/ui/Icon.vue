@@ -29,5 +29,13 @@ withDefaults(defineProps<{ name: IconName; size?: number; rotate?: number }>(), 
 .icon {
   display: block;
   flex-shrink: 0;
+  /* Поворот шевронов (раскрытие карточек, меню) плавный, а не скачком. */
+  transition: transform 0.15s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .icon {
+    transition: none;
+  }
 }
 </style>

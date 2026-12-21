@@ -34,6 +34,7 @@ import Icon from "../ui/Icon.vue";
   white-space: nowrap;
   max-width: 240px;
   flex-shrink: 0;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .settings-tab:hover {
@@ -88,11 +89,19 @@ import Icon from "../ui/Icon.vue";
   border-radius: 8px;
   padding: 2px;
   margin-right: 4px;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s ease;
 }
 
 .settings-tab-close:hover {
   background: var(--hover-strong);
   color: var(--text);
+}
+
+.settings-tab-close:active {
+  transform: scale(0.88);
 }
 
 @media (max-width: 720px) {
@@ -121,6 +130,12 @@ import Icon from "../ui/Icon.vue";
   .settings-tab-close svg {
     width: 15px;
     height: 15px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-tab-close:active {
+    transform: none;
   }
 }
 </style>

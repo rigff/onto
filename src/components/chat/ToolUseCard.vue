@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref } from "vue";
 
+import { useStickyHeader } from "../../lib/composables/useStickyHeader";
 import { errorsLabel, stepsLabel, summarizeActivity } from "../../lib/modules/activity-summary";
 import { isChatExpanded, rememberChatExpanded } from "../../lib/modules/chat-expanded";
 import { formatDuration } from "../../lib/modules/timestamps";
@@ -16,6 +17,7 @@ const SubagentLog = defineAsyncComponent(() => import("./SubagentLog.vue"));
 const props = defineProps<{ message: DisplayMessage; result?: DisplayMessage }>();
 
 const expanded = ref(isChatExpanded(props.message.id));
+const { bindHeader, headerStyle, revealHeaderAfterCollapse } = useStickyHeader();
 // Пока инструмент стримится, ввод еще не разобран: не подсовываем "null"
 // в тело и title, а показываем ожидание разбора.
 const pending = computed(() => props.message.input === undefined);
@@ -35,8 +37,10 @@ const running = computed(() => !pending.value && props.message.durationMs === un
 const failed = computed(() => props.result?.isError === true);
 
 function toggle(): void {
+  const collapsing = expanded.value;
   expanded.value = !expanded.value;
   rememberChatExpanded(props.message.id, expanded.value);
+  if (collapsing) void revealHeaderAfterCollapse();
 }
 
 /** Цвет инструмента по семейству: как подсветка в терминале. */
@@ -76,9 +80,11 @@ const subagentBadge = computed(() => {
 </script>
 
 <template>
-  <div class="tool-use" :class="{ error: failed }">
+  <div class="tool-use" :class="{ error: failed, expanded }">
     <button
+      :ref="bindHeader"
       class="tool-header"
+      :style="headerStyle"
       :title="pending ? 'Ввод ещё не разобран' : (view.title ?? view.summary)"
       :aria-expanded="expanded"
       @click="toggle"
@@ -120,7 +126,9 @@ const subagentBadge = computed(() => {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface);
-  overflow: hidden;
+  /* clip обрезает скругленные углы, но, в отличие от hidden, не делает
+     карточку скролл-контейнером: иначе липкая шапка не прилипала бы к ленте. */
+  overflow: clip;
 }
 
 .tool-use.error {
@@ -128,18 +136,25 @@ const subagentBadge = computed(() => {
 }
 
 .tool-header {
+  position: sticky;
   display: flex;
   align-items: center;
   gap: 6px;
   width: 100%;
   padding: 7px 12px;
-  background: transparent;
+  /* Непрозрачный фон: под прилипшей шапкой проезжает тело карточки. */
+  background: var(--surface);
   border: none;
   color: var(--text-dim);
   font-family: var(--mono);
   font-size: 13px;
   text-align: left;
   overflow: hidden;
+}
+
+/* Линия между шапкой и телом остается на шапке, чтобы не уезжать с телом. */
+.tool-use.expanded > .tool-header {
+  border-bottom: 1px solid var(--border);
 }
 
 .tool-header:hover {
@@ -270,7 +285,6 @@ const subagentBadge = computed(() => {
 }
 
 .tool-body {
-  border-top: 1px solid var(--border);
   background: var(--bg);
 }
 

@@ -21,7 +21,7 @@ const TITLE_MAX_CHARS: usize = 48;
 const META_SCAN_LINES: usize = 200;
 const META_CACHE_MAX: usize = 512;
 const SESSION_PATH_CACHE_MAX: usize = 1024;
-const HISTORY_ITEM_MAX: usize = 2000;
+const HISTORY_PAGE_ITEMS: usize = 2000;
 const TEXT_MAX_CHARS: usize = 20_000;
 // Резюме компактизации пользователь копирует целиком, поэтому не режем его
 // по общему лимиту сообщений.
@@ -129,24 +129,45 @@ pub fn list_sessions(limit: usize) -> Result<Vec<SessionMeta>, String> {
 
 /// История сессии для отображения в чате и контекст последнего вызова модели.
 /// origins подставляет метки удаленных устройств-отправителей по uuid строк.
-pub fn session_history(session_id: &str, origins: &MessageOrigins) -> Result<SessionHistory, String> {
+/// before_offset - курсор более ранней страницы (earlierOffset прошлого ответа).
+pub fn session_history(
+    session_id: &str,
+    origins: &MessageOrigins,
+    before_offset: Option<u64>,
+) -> Result<SessionHistory, String> {
     let path = find_session_file(session_id).ok_or_else(|| "Сессия не найдена в хранилище".to_string())?;
-    parse_session_history_file(&path, origins).map_err(|error| error.to_string())
+    parse_history_batch(&path, TAIL_CHUNK_BYTES, origins, before_offset, before_offset.is_none())
+        .map_err(|error| error.to_string())
 }
 
 const TAIL_CHUNK_BYTES: usize = 256 * 1024;
 
 /// История читается с конца файла: в длинных сессиях нужны последние
 /// элементы, а разбор всего транскрипта - самая долгая часть открытия.
+/// Обертки нужны тестам: боевой путь ходит через session_history с курсором.
+#[cfg(test)]
 fn parse_session_history_file(path: &Path, origins: &MessageOrigins) -> std::io::Result<SessionHistory> {
-    parse_session_history_file_with_chunk(path, TAIL_CHUNK_BYTES, origins)
+    parse_history_batch(path, TAIL_CHUNK_BYTES, origins, None, true)
 }
 
+#[cfg(test)]
 fn parse_session_history_file_with_chunk(
     path: &Path,
     chunk_bytes: usize,
     origins: &MessageOrigins,
 ) -> std::io::Result<SessionHistory> {
+    parse_history_batch(path, chunk_bytes, origins, None, true)
+}
+
+fn parse_history_batch(
+    path: &Path,
+    chunk_bytes: usize,
+    origins: &MessageOrigins,
+    before_offset: Option<u64>,
+    with_context: bool,
+) -> std::io::Result<SessionHistory> {
+    let file_len = std::fs::metadata(path)?.len();
+    let end_offset = before_offset.unwrap_or(file_len).min(file_len);
     let mut groups: Vec<Vec<HistoryItem>> = Vec::new();
     let mut collected = 0usize;
     let mut context_used: Option<u64> = None;
@@ -157,30 +178,41 @@ fn parse_session_history_file_with_chunk(
     // Где лежит резюме компактизации: статистика сжатия придет из строки
     // compact_boundary, которая в файле стоит перед ним.
     let mut compact_slot: Option<(usize, usize)> = None;
-    read_tail_lines(path, chunk_bytes, |line| {
+    let mut stopped_at: Option<u64> = None;
+    read_lines_backwards(path, end_offset, chunk_bytes, |line_start, line| {
         // Служебные строки (progress, snapshot) пропускаем без разбора JSON.
         let Some(line_type) = declared_line_type(line) else { return true };
         if !matches!(line_type, "user" | "assistant" | "system") {
             return true;
         }
         let Ok(value) = serde_json::from_slice::<Value>(line) else { return true };
-        // Идем от новых строк к старым: первый найденный usage - последний вызов.
-        if let Some(usage) = context_usage_from_line(&value) {
-            if context_used.is_none() {
-                context_input = Some(usage.input);
-                context_cache_read = Some(usage.cache_read);
-                context_cache_creation = Some(usage.cache_creation);
+        let compact_stats = compact_metadata_from_line(&value);
+        // Сжатие контекста: если более поздних вызовов модели еще нет, размер
+        // контекста - post_tokens из compact_boundary, а разбивка устарела.
+        if let Some(stats) = &compact_stats {
+            if with_context && context_used.is_none() {
+                context_used = stats.post_tokens;
             }
-            context_used.get_or_insert(usage.used);
-            if context_model.is_none() {
-                context_model = usage.model;
+        }
+        // Идем от новых строк к старым: первый найденный usage - последний вызов.
+        if with_context {
+            if let Some(usage) = context_usage_from_line(&value) {
+                if context_used.is_none() {
+                    context_input = Some(usage.input);
+                    context_cache_read = Some(usage.cache_read);
+                    context_cache_creation = Some(usage.cache_creation);
+                }
+                context_used.get_or_insert(usage.used);
+                if context_model.is_none() {
+                    context_model = usage.model;
+                }
             }
         }
         let timestamp_ms = value.get("timestamp").and_then(Value::as_str).and_then(parse_timestamp_ms);
         let mut group = history_items_from_line(&value, origins);
         // При чтении с конца compact_boundary встречается уже после резюме.
         if let Some((group_index, item_index)) = compact_slot {
-            if let Some(stats) = compact_metadata_from_line(&value) {
+            if let Some(stats) = compact_stats {
                 if let Some(HistoryItem::CompactSummary { compact_stats, .. }) =
                     groups.get_mut(group_index).and_then(|group| group.get_mut(item_index))
                 {
@@ -206,18 +238,20 @@ fn parse_session_history_file_with_chunk(
         if let Some(item_index) = summary_index {
             compact_slot = Some((group_index, item_index));
         }
-        collected < HISTORY_ITEM_MAX
+        if collected >= HISTORY_PAGE_ITEMS {
+            stopped_at = Some(line_start);
+            return false;
+        }
+        true
     })?;
-    let mut items: Vec<HistoryItem> = Vec::with_capacity(collected.min(HISTORY_ITEM_MAX));
+    let mut items: Vec<HistoryItem> = Vec::with_capacity(collected);
     for mut group in groups.into_iter().rev() {
         items.append(&mut group);
     }
-    if items.len() > HISTORY_ITEM_MAX {
-        let excess = items.len() - HISTORY_ITEM_MAX;
-        items.drain(..excess);
-    }
+    let earlier_offset = stopped_at.filter(|offset| *offset > 0);
     Ok(SessionHistory {
         items,
+        earlier_offset,
         context_used,
         context_model,
         context_input,
@@ -226,14 +260,16 @@ fn parse_session_history_file_with_chunk(
     })
 }
 
-/// Отдает непустые строки файла от конца к началу; false из visit - стоп.
-fn read_tail_lines(
+/// Отдает непустые строки файла от end_offset к началу; visit получает
+/// смещение начала строки в файле. false из visit - остановиться.
+fn read_lines_backwards(
     path: &Path,
+    end_offset: u64,
     chunk_bytes: usize,
-    mut visit: impl FnMut(&[u8]) -> bool,
+    mut visit: impl FnMut(u64, &[u8]) -> bool,
 ) -> std::io::Result<()> {
     let mut file = File::open(path)?;
-    let mut position = file.metadata()?.len();
+    let mut position = end_offset;
     let mut carry: Vec<u8> = Vec::new();
     while position > 0 {
         let size = std::cmp::min(position, chunk_bytes as u64) as usize;
@@ -243,13 +279,20 @@ fn read_tail_lines(
         file.read_exact(&mut buffer)?;
         buffer.extend_from_slice(&carry);
         let parts: Vec<&[u8]> = buffer.split(|&byte| byte == b'\n').collect();
+        let mut starts = Vec::with_capacity(parts.len());
+        let mut rel = 0usize;
+        for part in &parts {
+            starts.push(position + rel as u64);
+            rel += part.len() + 1;
+        }
         // При чтении с середины файла первый кусок - недочитанное начало строки.
         let first_complete = if position > 0 { 1 } else { 0 };
-        for line in parts[first_complete..].iter().rev() {
+        for index in (first_complete..parts.len()).rev() {
+            let line = parts[index];
             if line.is_empty() {
                 continue;
             }
-            if !visit(line) {
+            if !visit(starts[index], line) {
                 return Ok(());
             }
         }
@@ -567,32 +610,36 @@ fn history_items_from_user(line: &Value, origins: &MessageOrigins) -> Vec<Histor
     // Сообщение может быть из одних картинок без подписи: пузырь с
     // изображениями тоже часть истории, а не только текстовое сообщение.
     if text.is_some() || !images.is_empty() {
-        let origin = line
-            .get("uuid")
-            .and_then(Value::as_str)
-            .and_then(|uuid| origins.get(uuid));
+        let uuid = line.get("uuid").and_then(Value::as_str).map(str::to_string);
+        let origin = uuid.as_deref().and_then(|value| origins.get(value));
         items.push(HistoryItem::User {
             text: text.map(|value| truncate(&value, TEXT_MAX_CHARS)).unwrap_or_default(),
             images,
             origin,
+            uuid,
             timestamp_ms: None,
         });
     }
     items
 }
 
-/// Цифры сжатия контекста из system-строки compact_boundary.
+/// Цифры сжатия контекста из system-строки compact_boundary. Транскрипт
+/// пишет их в camelCase (compactMetadata), а поток CLI - в snake_case:
+/// принимаем оба варианта.
 fn compact_metadata_from_line(line: &Value) -> Option<CompactStats> {
     if line.get("type").and_then(Value::as_str) != Some("system")
         || line.get("subtype").and_then(Value::as_str) != Some("compact_boundary")
     {
         return None;
     }
-    let meta = line.get("compactMetadata")?;
+    let meta = line.get("compactMetadata").or_else(|| line.get("compact_metadata"))?;
+    let number = |camel: &str, snake: &str| {
+        meta.get(camel).or_else(|| meta.get(snake)).and_then(Value::as_u64)
+    };
     let stats = CompactStats {
-        pre_tokens: meta.get("preTokens").and_then(Value::as_u64),
-        post_tokens: meta.get("postTokens").and_then(Value::as_u64),
-        duration_ms: meta.get("durationMs").and_then(Value::as_u64),
+        pre_tokens: number("preTokens", "pre_tokens"),
+        post_tokens: number("postTokens", "post_tokens"),
+        duration_ms: number("durationMs", "duration_ms"),
     };
     (stats.pre_tokens.is_some() || stats.post_tokens.is_some() || stats.duration_ms.is_some())
         .then_some(stats)
@@ -746,20 +793,28 @@ mod tests {
     }
 
     #[test]
-    fn history_keeps_last_items_of_long_transcript() {
+    fn history_keeps_last_page_and_paginates_to_beginning() {
         let path = temp_history_path("long");
+        let total = HISTORY_PAGE_ITEMS + 5;
         let mut content = String::new();
-        for index in 0..(HISTORY_ITEM_MAX + 5) {
+        for index in 0..total {
             content.push_str(&user_line(&format!("msg-{index}")));
             content.push('\n');
         }
         fs::write(&path, content).unwrap();
         let history = parse_session_history_file_with_chunk(&path, 13, &MessageOrigins::default()).unwrap();
-        let _ = fs::remove_file(&path);
-        assert_eq!(history.items.len(), HISTORY_ITEM_MAX);
+        assert_eq!(history.items.len(), HISTORY_PAGE_ITEMS);
         assert_eq!(user_text(&history.items[0]), Some("msg-5"));
-        let last = format!("msg-{}", HISTORY_ITEM_MAX + 4);
-        assert_eq!(user_text(&history.items[HISTORY_ITEM_MAX - 1]), Some(last.as_str()));
+        let last = format!("msg-{}", total - 1);
+        assert_eq!(user_text(&history.items[HISTORY_PAGE_ITEMS - 1]), Some(last.as_str()));
+        let cursor = history.earlier_offset.expect("курсор более ранней страницы");
+        let earlier = parse_history_batch(&path, 13, &MessageOrigins::default(), Some(cursor), false).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(earlier.items.len(), 5);
+        assert_eq!(user_text(&earlier.items[0]), Some("msg-0"));
+        assert_eq!(user_text(&earlier.items[4]), Some("msg-4"));
+        assert!(earlier.earlier_offset.is_none());
+        assert!(earlier.context_used.is_none());
     }
 
     #[test]
@@ -826,6 +881,58 @@ mod tests {
         // Резюме не претендует на заголовок сессии.
         let parsed: Value = serde_json::from_str(summary_line).unwrap();
         assert_eq!(super::user_text(&parsed), None);
+    }
+
+    #[test]
+    fn history_after_compact_reports_post_compact_context() {
+        let path = temp_history_path("compact-context");
+        let summary_line = r#"{"type":"user","uuid":"u-summary","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"timestamp":"2026-12-21T00:13:55.075Z","message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context.\n\nSummary:\n1. Дело"}}"#;
+        let content = [
+            user_line("до сжатия"),
+            assistant_line("ответ", 677298),
+            r#"{"type":"system","subtype":"compact_boundary","timestamp":"2026-12-21T00:13:55.075Z","compactMetadata":{"trigger":"manual","preTokens":677298,"postTokens":13506,"durationMs":30643}}"#.to_string(),
+            summary_line.to_string(),
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>Caveat</local-command-caveat>"}}"#.to_string(),
+            r#"{"type":"user","timestamp":"2026-12-21T00:13:24.433Z","message":{"role":"user","content":"<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>"}}"#.to_string(),
+            r#"{"type":"user","timestamp":"2026-12-21T00:13:55.805Z","message":{"role":"user","content":"<local-command-stdout>Compacted Tip: You have access to Sonnet 1M with 5x more context</local-command-stdout>"}}"#.to_string(),
+        ]
+        .join("\n");
+        fs::write(&path, content).unwrap();
+        let history = parse_session_history_file(&path, &MessageOrigins::default()).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(history.context_used, Some(13506));
+        assert_eq!(history.context_model.as_deref(), Some("m"));
+        assert_eq!(history.context_input, None);
+        assert_eq!(history.context_cache_read, None);
+        assert_eq!(history.context_cache_creation, None);
+    }
+
+    #[test]
+    fn history_after_compact_prefers_newer_model_call() {
+        let path = temp_history_path("compact-newer");
+        let content = [
+            assistant_line("старый ответ", 677298),
+            r#"{"type":"system","subtype":"compact_boundary","timestamp":"2026-12-21T00:13:55.075Z","compactMetadata":{"preTokens":677298,"postTokens":13506,"durationMs":30643}}"#.to_string(),
+            assistant_line("новый ответ", 9000),
+        ]
+        .join("\n");
+        fs::write(&path, content).unwrap();
+        let history = parse_session_history_file(&path, &MessageOrigins::default()).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(history.context_used, Some(9000));
+        assert_eq!(history.context_input, Some(9000));
+    }
+
+    #[test]
+    fn compact_boundary_reads_both_metadata_spellings() {
+        let camel: Value = serde_json::from_str(r#"{"type":"system","subtype":"compact_boundary","compactMetadata":{"preTokens":10,"postTokens":2,"durationMs":3}}"#).unwrap();
+        let snake: Value = serde_json::from_str(r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"pre_tokens":10,"post_tokens":2,"duration_ms":3}}"#).unwrap();
+        for line in [&camel, &snake] {
+            let stats = compact_metadata_from_line(line).expect("статистика сжатия");
+            assert_eq!(stats.pre_tokens, Some(10));
+            assert_eq!(stats.post_tokens, Some(2));
+            assert_eq!(stats.duration_ms, Some(3));
+        }
     }
 
     #[test]
@@ -905,11 +1012,17 @@ mod tests {
         let history = parse_session_history_file(&path, &origins).unwrap();
         let _ = fs::remove_file(&path);
         match &history.items[0] {
-            HistoryItem::User { origin: Some(origin), .. } => assert_eq!(origin.ip, "192.168.0.196"),
+            HistoryItem::User { origin: Some(origin), uuid, .. } => {
+                assert_eq!(origin.ip, "192.168.0.196");
+                assert_eq!(uuid.as_deref(), Some("u-remote-1"));
+            }
             other => panic!("ожидался User с origin, получено {other:?}"),
         }
         // Локальное сообщение без записи в origins метки не получает.
-        assert!(matches!(&history.items[1], HistoryItem::User { origin: None, .. }));
+        assert!(matches!(
+            &history.items[1],
+            HistoryItem::User { origin: None, uuid: Some(uuid), .. } if uuid == "u-local-1"
+        ));
     }
 
     #[test]

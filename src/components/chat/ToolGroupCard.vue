@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 
+import { useStickyHeader } from "../../lib/composables/useStickyHeader";
 import { actionsLabel, errorsLabel, summarizeActivity } from "../../lib/modules/activity-summary";
 import {
   expandAllGroups,
@@ -22,6 +23,7 @@ const groupKey = computed(() => `group-${props.items[0]?.id ?? ""}`);
 const expanded = ref(
   isChatExpanded(groupKey.value) || props.items.some((item) => isChatExpanded(item.id)),
 );
+const { bindHeader, headerStyle, revealHeaderAfterCollapse } = useStickyHeader();
 
 function setExpanded(next: boolean): void {
   expanded.value = next;
@@ -33,7 +35,9 @@ function onToggle(event: MouseEvent): void {
     toggleAllChatGroups(!expanded.value);
     return;
   }
+  const collapsing = expanded.value;
   setExpanded(!expanded.value);
+  if (collapsing) void revealHeaderAfterCollapse();
 }
 
 watch(expandAllGroups, (signal) => {
@@ -107,8 +111,15 @@ const headerTitle = computed(() => {
 </script>
 
 <template>
-  <div class="tool-group">
-    <button class="group-header" :title="headerTitle" :aria-expanded="expanded" @click="onToggle">
+  <div class="tool-group" :class="{ expanded }">
+    <button
+      :ref="bindHeader"
+      class="group-header"
+      :style="headerStyle"
+      :title="headerTitle"
+      :aria-expanded="expanded"
+      @click="onToggle"
+    >
       <Icon class="chevron row-icon" name="chevron" :size="12" :rotate="expanded ? 90 : 0" />
       <span class="group-summary">
         <TransitionGroup name="group-chip" tag="span">
@@ -144,22 +155,31 @@ const headerTitle = computed(() => {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface);
-  overflow: hidden;
+  /* clip обрезает скругленные углы, но, в отличие от hidden, не делает
+     карточку скролл-контейнером: иначе липкая шапка не прилипала бы к ленте. */
+  overflow: clip;
 }
 
 .group-header {
+  position: sticky;
   display: flex;
   align-items: center;
   gap: 8px;
   width: 100%;
   padding: 7px 12px;
-  background: transparent;
+  /* Непрозрачный фон: под прилипшей шапкой проезжает тело группы. */
+  background: var(--surface);
   border: none;
   color: var(--text-dim);
   font-family: var(--mono);
   font-size: 13px;
   text-align: left;
   overflow: hidden;
+}
+
+/* Линия между шапкой и телом остается на шапке, чтобы не уезжать с телом. */
+.tool-group.expanded > .group-header {
+  border-bottom: 1px solid var(--border);
 }
 
 .group-header:hover {
@@ -247,7 +267,6 @@ const headerTitle = computed(() => {
 }
 
 .group-body {
-  border-top: 1px solid var(--border);
   background: var(--strip);
   padding: 8px;
   display: flex;

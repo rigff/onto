@@ -7,7 +7,7 @@ import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import ImageViewer from "./ImageViewer.vue";
 
-const props = defineProps<{ message: DisplayMessage }>();
+const props = defineProps<{ message: DisplayMessage; fresh?: boolean }>();
 
 const openedImage = ref<string | null>(null);
 /** Метка удаленного отправителя: подпись устройства и подсказка с адресом. */
@@ -17,7 +17,7 @@ const origin = computed(() =>
 </script>
 
 <template>
-  <div class="user-message">
+  <div class="user-message" :class="{ fresh }">
     <div class="bubble">
       <div v-if="message.images?.length" class="images">
         <button
@@ -49,6 +49,23 @@ const origin = computed(() =>
   flex-direction: column;
   align-items: flex-end;
   gap: 2px;
+}
+
+/* Свежее свое сообщение мягко подъезжает снизу, а не возникает рывком. */
+.user-message.fresh {
+  transform-origin: right bottom;
+  animation: user-message-in 0.22s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+@keyframes user-message-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 .message-meta {
@@ -149,6 +166,12 @@ const origin = computed(() =>
   .image {
     max-width: 200px;
     max-height: 200px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .user-message.fresh {
+    animation: none;
   }
 }
 </style>

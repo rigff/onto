@@ -4,6 +4,7 @@ import { onMounted, ref } from "vue";
 import { appVersion } from "../../lib/api/app";
 import ThemeSection from "./ThemeSection.vue";
 import ActivitySection from "./ActivitySection.vue";
+import MessageFilesSection from "./MessageFilesSection.vue";
 import StatusBarSection from "./StatusBarSection.vue";
 import VoiceModelsDialog from "./VoiceModelsDialog.vue";
 import VoiceModelsSetting from "./VoiceModelsSetting.vue";
@@ -33,6 +34,7 @@ onMounted(() => {
       <div class="settings-content">
         <ThemeSection />
         <ActivitySection />
+        <MessageFilesSection />
         <StatusBarSection />
         <VoiceModelsSetting @open="voiceModelsDialogOpen = true" />
         <WebAccessSection />

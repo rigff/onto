@@ -50,6 +50,10 @@ pub enum HistoryItem {
         /// Удаленный клиент, отправивший сообщение; None - локальное окно.
         #[serde(skip_serializing_if = "Option::is_none")]
         origin: Option<MessageOrigin>,
+        /// uuid строки транскрипта: живое эхо по нему узнает уже загруженное
+        /// сообщение и не показывает его вторым пузырем.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uuid: Option<String>,
         #[serde(rename = "timestampMs")]
         timestamp_ms: Option<i64>,
     },
@@ -119,7 +123,12 @@ impl HistoryItem {
 #[serde(rename_all = "camelCase")]
 pub struct SessionHistory {
     pub items: Vec<HistoryItem>,
-    /// Токены последнего вызова (input плюс кэш); None, пока usage не найден.
+    /// Смещение в файле транскрипта, с которого читается более ранняя
+    /// страница истории; None - дочитано до самого начала файла.
+    #[serde(rename = "earlierOffset", skip_serializing_if = "Option::is_none")]
+    pub earlier_offset: Option<u64>,
+    /// Токены последнего вызова (input плюс кэш) либо размер контекста после
+    /// сжатия; None, пока данных еще нет.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_used: Option<u64>,
     /// Имя модели последнего вызова: по нему фронтенд узнает размер окна.

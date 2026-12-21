@@ -33,15 +33,24 @@ pub async fn list_sessions(limit: usize) -> Result<Vec<SessionMeta>, String> {
 pub async fn session_history(
     ctx: State<'_, Arc<AppContext>>,
     session_id: String,
+    before_offset: Option<u64>,
 ) -> Result<SessionHistory, String> {
     let origins = Arc::clone(&ctx.origins);
-    tauri::async_runtime::spawn_blocking(move || session_store::session_history(&session_id, &origins))
-        .await
-        .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        session_store::session_history(&session_id, &origins, before_offset)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub async fn delete_session(session_id: String) -> Result<(), String> {
+pub async fn delete_session(
+    ctx: State<'_, Arc<AppContext>>,
+    session_id: String,
+) -> Result<(), String> {
+    // Транскрипт мог остаться у живого процесса (вкладка уже закрыта, но
+    // закрытие вкладки сессию не останавливает): гасим его перед удалением.
+    ctx.manager.stop_process(&session_id);
     tauri::async_runtime::spawn_blocking(move || session_store::delete_session(&session_id))
         .await
         .map_err(|error| error.to_string())?
@@ -123,6 +132,17 @@ pub fn watch_session(
 ) -> Result<(), String> {
     let sink = Arc::new(ChannelEventSink::new(events));
     ctx.manager.watch(&session_id, window_subscriber_id(&window), sink);
+    Ok(())
+}
+
+/// Вкладка закрылась: окно отписывается от событий сессии, процесс живет.
+#[tauri::command]
+pub fn unwatch_session(
+    ctx: State<'_, Arc<AppContext>>,
+    window: tauri::WebviewWindow,
+    session_id: String,
+) -> Result<(), String> {
+    ctx.manager.unwatch(&session_id, &window_subscriber_id(&window));
     Ok(())
 }
 
@@ -285,6 +305,14 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 #[tauri::command]
 pub fn open_in_explorer(path: String) -> Result<(), String> {
     crate::file_manager::open_in_explorer(path)
+}
+
+/// Кладет выбранные файлы в системный буфер обмена как список файлов.
+#[tauri::command]
+pub fn copy_files_to_clipboard(
+    paths: Vec<String>,
+) -> Result<crate::file_clipboard::CopiedFilesResult, String> {
+    crate::file_clipboard::copy_files_to_clipboard(paths)
 }
 
 /// Выполняет shell-команду из строки ввода с "!"; общая логика с веб-API.

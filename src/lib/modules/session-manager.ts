@@ -1,6 +1,6 @@
 import { computed, reactive, ref, watch } from "vue";
 
-import { onEventSocketOpen, onWorkspaceTabs } from "../api/transport";
+import { isTauri, onEventSocketOpen, onWorkspaceTabs } from "../api/transport";
 import { randomUuid } from "./uuid";
 import {
   answerPermission,
@@ -17,9 +17,11 @@ import {
   startSession,
   stopBackgroundTask,
   stopSession,
+  unwatchSession,
   watchSession,
   type LiveSessionInfo,
   type SessionEventEnvelope,
+  type SessionHistory,
   type WireImage,
 } from "../api/sessions";
 import { describeError } from "../api/call";
@@ -48,7 +50,7 @@ import {
   setCustomSessionTitle,
   UNTITLED_SESSION,
 } from "./session-titles";
-import type { DisplayMessage, HistoryItem, SessionMeta, SessionTab } from "../types";
+import type { ContextBreakdown, DisplayMessage, HistoryItem, SessionMeta, SessionTab } from "../types";
 import {
   describeTaskNotification,
   isApiErrorMessage,
@@ -74,6 +76,8 @@ import {
   type LocalSlashCommand,
 } from "./slash-commands";
 import { formatContextReport, formatModelReport } from "./local-command-replies";
+import { orderCompactBlock } from "./compact-summary";
+import { mergeHistoryAndLive } from "./history-merge";
 import { applyTaskToolResult, applyTaskToolUse } from "./task-tracker";
 import { loadHomeDir } from "./home-dir";
 import { isShellCommandInput, shellCommandOf, formatShellContext, parseBashHistoryMessage, type BashHistoryEntry } from "./shell-commands";
@@ -125,22 +129,24 @@ function startSessionWithEvents(
   return startSession(request, handleSessionEvent);
 }
 
+let initialSyncComplete = false;
+
 /** Восстановление рабочего пространства и подписка на события при старте. */
 export async function initSessionManager(): Promise<void> {
   // Общий список вкладок с хоста: что открыто на основной машине или
   // добавлено другим устройством, зеркалится во всех окнах.
   onWorkspaceTabs(applyWorkspaceTabs);
   // Переподключение WebSocket (сон телефона, обрыв сети): заново следим за
-  // вкладками, подписываемся на живые процессы и обновляем списки.
+  // вкладками, подписываемся на живые процессы и догоняем пропущенное.
+  // Первое открытие сокета совпадает со стартом, его ведет начальная загрузка.
   onEventSocketOpen(() => {
-    watchOpenTabs();
-    void refreshWorkspaceTabs();
-    void restoreLiveSessions();
-    void refreshRecentSessions();
+    if (!initialSyncComplete) return;
+    void resyncAfterReconnect();
   });
   await refreshRecentSessions();
   await restoreWorkspaceTabs();
   await restoreLiveSessions();
+  initialSyncComplete = true;
   void loadLocalCommands();
   // Каталог моделей приходит с первым initialize: вкладки, открытые до него,
   // получают выбор по истории или модель по умолчанию, чтобы шапка не врала.
@@ -234,6 +240,9 @@ export async function openSession(meta: SessionMeta): Promise<void> {
     title: sessionDisplayTitle(meta.id, meta.title),
     hasTranscript: true,
   });
+  // Сначала подписка на события, потом история: живое сообщение, пришедшее
+  // во время чтения истории, не потеряется.
+  await waitForTabWatch(tab.id);
   await loadHistory(tab);
   // Сессия может быть живой (идет ход на другом устройстве): подписываемся
   // на ее события, чтобы видеть живой поток, а не только историю с диска.
@@ -302,9 +311,13 @@ export function renameSession(sessionId: string, title: string): void {
 /** Удаляет сессию с диска: закрывает вкладку и обновляет список. */
 export async function removeSession(sessionId: string): Promise<void> {
   if (tabs.some((tab) => tab.id === sessionId)) {
-    // Сначала останавливаем процесс, потом удаляем файл транскрипта.
     await closeTab(sessionId);
   }
+  // Процесс мог остаться живым после закрытия вкладки (закрытие вкладки
+  // сессию не останавливает): перед удалением файла гасим его явно.
+  await stopSession(sessionId).catch(() => {
+    // Процесс уже завершился сам.
+  });
   await requestDeleteSession(sessionId);
   forgetSessionModel(sessionId);
   await refreshRecentSessions();
@@ -352,15 +365,21 @@ export async function closeTab(id: string): Promise<void> {
   const closed = tabs.find((tab) => tab.id === id);
   if (!closed) return;
   const pinned = closed.pinned;
-  removeTabLocally(id, false);
-  if (pinned) {
+  if (!isTauri() && hostWorkspaceIds.has(id)) {
+    // Удаленное устройство закрывает вкладку только у себя: список хоста
+    // не меняется, вкладка скрыта здесь, пока хост сам ее не уберет.
+    hostWorkspaceIds.delete(id);
+    locallyClosedHostIds.add(id);
+  }
+  removeTabLocally(id);
+  if (pinned && isTauri()) {
     // Закрепленная вкладка уходит из общего списка: остальные устройства
     // закроют ее у себя по рассылке рабочего пространства.
     void workspaceRemoveTab(id).catch(() => {});
   }
   try {
-    // Для неживой сессии это просто снятие наблюдателя за событиями.
-    await stopSession(id);
+    // Закрытие вкладки - не остановка сессии: просто отписываемся от событий.
+    await unwatchSession(id);
   } catch {
     // Процесс уже мог завершиться сам; вкладку все равно убираем.
   }
@@ -380,6 +399,10 @@ async function clearToNewSession(tab: SessionTab): Promise<void> {
   const cwd = tab.cwd;
   const modelChoice = tab.modelChoice;
   await closeTab(tab.id);
+  // /clear заводит новую сессию: старый процесс больше не нужен.
+  await stopSession(tab.id).catch(() => {
+    // Процесс уже завершился сам.
+  });
   createTab({
     id: randomUuid(),
     cwd,
@@ -836,6 +859,7 @@ function createTab(init: {
     running: false,
     busy: false,
     messages: [],
+    historyOffset: null,
     queued: [],
     pendingCommands: [],
     streamingText: null,
@@ -855,7 +879,7 @@ function createTab(init: {
   }
   // Вкладка следит за сессией, даже пока процесс не запущен: если его
   // запустит другое устройство, события придут и в нее.
-  watchTab(tab.id);
+  void watchTab(tab.id);
   return tab;
 }
 
@@ -902,6 +926,9 @@ async function ensureProcess(tab: SessionTab): Promise<void> {
 function pinTab(tab: SessionTab): void {
   if (tab.pinned) return;
   tab.pinned = true;
+  // На удаленном устройстве закрепление остается локальным: пространство
+  // вкладок ведет окно на основной машине.
+  if (!isTauri()) return;
   pendingWorkspaceAdds.add(tab.id);
   void workspaceAddTab({ id: tab.id, cwd: tab.cwd, title: tab.title })
     .catch(() => {
@@ -912,6 +939,8 @@ function pinTab(tab: SessionTab): void {
 
 /** Имя вкладки в общем списке следует за переименованием или ai-title. */
 function syncTabTitleToWorkspace(tab: SessionTab): void {
+  // Удаленное устройство не переименовывает вкладки хоста.
+  if (!isTauri()) return;
   void workspaceRenameTab(tab.id, tab.title).catch(() => {
     // Общий список обновится при следующем изменении или переподключении.
   });
@@ -927,26 +956,25 @@ function pushError(tab: SessionTab, text: string): void {
   });
 }
 
-async function loadHistory(tab: SessionTab): Promise<boolean> {
+async function loadHistory(
+  tab: SessionTab,
+  options: { allowMissing?: boolean } = {},
+): Promise<boolean> {
+  const liveStart = tab.messages.length;
   try {
     const history = await sessionHistory(tab.id);
-    tab.messages = history.items.flatMap(toDisplayMessages);
-    applyHistoryTimings(tab.messages);
+    const fromDisk = orderCompactBlock(history.items.flatMap((item, index) => toDisplayMessages(item, index)));
+    applyHistoryTimings(fromDisk);
+    // Пока читалась история, вкладка могла получить живые события (ход с
+    // другого устройства): склеиваем их со снимком с диска без дублей.
+    const liveMessages = tab.messages.slice(liveStart);
+    tab.messages = mergeHistoryAndLive(fromDisk, liveMessages);
+    tab.historyOffset = history.earlierOffset ?? null;
     // Контекст последнего вызова модели с диска: виден сразу при открытии.
     if (history.contextUsed) {
       tab.contextUsed = history.contextUsed;
-      tab.contextModel = history.contextModel;
-      if (
-        history.contextInput !== undefined ||
-        history.contextCacheRead !== undefined ||
-        history.contextCacheCreation !== undefined
-      ) {
-        tab.contextBreakdown = {
-          input: history.contextInput ?? 0,
-          cacheRead: history.contextCacheRead ?? 0,
-          cacheCreation: history.contextCacheCreation ?? 0,
-        };
-      }
+      if (history.contextModel) tab.contextModel = history.contextModel;
+      tab.contextBreakdown = historyBreakdown(history);
     }
     // Сессия без сохраненного выбора: восстанавливаем модель по истории.
     if (!tab.modelChoice) restoreModelChoice(tab, history.contextModel);
@@ -962,13 +990,66 @@ async function loadHistory(tab: SessionTab): Promise<boolean> {
         applyTaskToolResult(tab, item.toolUseId, item.text);
       }
     }
+    for (const message of liveMessages) {
+      if (message.kind === "tool_use") {
+        applyTaskToolUse(tab, message.toolUseId, message.toolName ?? message.text, message.input);
+      }
+      if (message.kind === "tool_result") {
+        applyTaskToolResult(tab, message.toolUseId, message.text);
+      }
+    }
     return true;
-  } catch {
+  } catch (error) {
+    // Вкладка из списка хоста может быть новой сессией, транскрипт которой
+    // CLI еще не успел создать: живые события наполнят ленту сами.
+    const missingNewTranscript =
+      options.allowMissing === true &&
+      describeError(error).includes("Сессия не найдена в хранилище");
     // Сбой чтения не стирает прежнюю переписку: при первой загрузке
     // показываем ошибку в ленте, при перечитывании - ошибку у шапки.
-    if (tab.messages.length === 0) pushError(tab, "Не удалось прочитать историю сессии с диска");
+    if (!missingNewTranscript && tab.messages.length === 0) {
+      pushError(tab, "Не удалось прочитать историю сессии с диска");
+    }
     return false;
   }
+}
+
+/** Догружает более раннюю страницу истории с диска и кладет ее в начало
+ *  ленты. Массив меняется на месте, чтобы лента не сбросилась вниз. */
+export async function loadEarlierHistory(tab: SessionTab): Promise<number> {
+  const offset = tab.historyOffset;
+  if (offset === undefined || offset === null) return 0;
+  try {
+    const history = await sessionHistory(tab.id, offset);
+    const idPrefix = `before-${offset}-`;
+    const older = orderCompactBlock(
+      history.items.flatMap((item, index) => toDisplayMessages(item, index, idPrefix)),
+    );
+    applyHistoryTimings(older);
+    tab.historyOffset = history.earlierOffset ?? null;
+    if (older.length === 0) return 0;
+    tab.messages.unshift(...older);
+    return older.length;
+  } catch {
+    return 0;
+  }
+}
+
+/** Разбивка контекста последнего вызова из истории: после сжатия ее нет,
+ *  свежая появится со следующим вызовом модели. */
+function historyBreakdown(history: SessionHistory): ContextBreakdown | undefined {
+  if (
+    history.contextInput === undefined &&
+    history.contextCacheRead === undefined &&
+    history.contextCacheCreation === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    input: history.contextInput ?? 0,
+    cacheRead: history.contextCacheRead ?? 0,
+    cacheCreation: history.contextCacheCreation ?? 0,
+  };
 }
 
 /** Последняя смена модели командой /model в истории, если она есть. */
@@ -1047,23 +1128,24 @@ function toWireImage(dataUrl: string): WireImage {
 }
 
 /** История: обычная запись - одно сообщение, bash-режим - чип и вывод. */
-function toDisplayMessages(item: HistoryItem, index: number): DisplayMessage[] {
+function toDisplayMessages(item: HistoryItem, index: number, idPrefix = ""): DisplayMessage[] {
   if (item.kind === "user") {
     const bash = parseBashHistoryMessage(item.text);
-    if (bash) return bashEntryToMessages(bash, item.timestampMs ?? undefined, index);
+    if (bash) return bashEntryToMessages(bash, item.timestampMs ?? undefined, index, idPrefix);
   }
-  return [toDisplayMessage(item, index)];
+  return [toDisplayMessage(item, index, idPrefix)];
 }
 
 function bashEntryToMessages(
   entry: BashHistoryEntry,
   timestampMs: number | undefined,
   index: number,
+  idPrefix = "",
 ): DisplayMessage[] {
   const messages: DisplayMessage[] = [];
   if (entry.command !== undefined) {
     messages.push({
-      id: `history-${index}-bash-command`,
+      id: `${idPrefix}history-${index}-bash-command`,
       kind: "shell_command",
       text: entry.command,
       timestampMs,
@@ -1074,7 +1156,7 @@ function bashEntryToMessages(
       .filter((part) => part.length > 0)
       .join("\n");
     messages.push({
-      id: `history-${index}-bash-output`,
+      id: `${idPrefix}history-${index}-bash-output`,
       kind: "shell",
       text,
       exitCode: entry.exitCode,
@@ -1085,14 +1167,14 @@ function bashEntryToMessages(
   return messages;
 }
 
-function toDisplayMessage(item: HistoryItem, index: number): DisplayMessage {
+function toDisplayMessage(item: HistoryItem, index: number, idPrefix = ""): DisplayMessage {
   const timestampMs = item.timestampMs ?? undefined;
   switch (item.kind) {
     case "user": {
       const notification = parseTaskNotification(item.text);
       if (notification) {
         return {
-          id: `history-${index}`,
+          id: `${idPrefix}history-${index}`,
           kind: "notification",
           text: describeTaskNotification(notification),
           timestampMs,
@@ -1101,7 +1183,7 @@ function toDisplayMessage(item: HistoryItem, index: number): DisplayMessage {
       const command = parseSlashCommandMessage(item.text);
       if (command) {
         return {
-          id: `history-${index}`,
+          id: `${idPrefix}history-${index}`,
           kind: "command",
           text: formatSlashCommand(command),
           timestampMs,
@@ -1109,19 +1191,21 @@ function toDisplayMessage(item: HistoryItem, index: number): DisplayMessage {
       }
       const localOutput = parseLocalCommandOutput(item.text);
       if (localOutput !== null) {
-        return { id: `history-${index}`, kind: "command_output", text: localOutput, timestampMs };
+        return { id: `${idPrefix}history-${index}`, kind: "command_output", text: localOutput, timestampMs };
       }
       const interrupted = parseInterruptMessage(item.text);
       if (interrupted) {
-        return { id: `history-${index}`, kind: "notification", text: interrupted, timestampMs };
+        return { id: `${idPrefix}history-${index}`, kind: "notification", text: interrupted, timestampMs };
       }
       if (isApiErrorMessage(item.text)) {
-        return { id: `history-${index}`, kind: "assistant", text: item.text, isError: true, timestampMs };
+        return { id: `${idPrefix}history-${index}`, kind: "assistant", text: item.text, isError: true, timestampMs };
       }
       const images = item.images ?? [];
       const text = images.length > 0 ? stripImagePlaceholders(item.text) : item.text;
       return {
-        id: `history-${index}`,
+        // uuid из транскрипта совпадает с uuid живого эха: сообщение не
+        // задваивается, если эхо пришло после загрузки истории.
+        id: item.uuid ?? `${idPrefix}history-${index}`,
         kind: "user",
         text,
         images: images.length > 0 ? images : undefined,
@@ -1131,7 +1215,7 @@ function toDisplayMessage(item: HistoryItem, index: number): DisplayMessage {
     }
     case "assistant":
       return {
-        id: `history-${index}`,
+        id: `${idPrefix}history-${index}`,
         kind: "assistant",
         text: item.text,
         // Ошибка API в транскрипте - обычная assistant-строка: помечаем.
@@ -1139,20 +1223,20 @@ function toDisplayMessage(item: HistoryItem, index: number): DisplayMessage {
         timestampMs,
       };
     case "command_output":
-      return { id: `history-${index}`, kind: "command_output", text: item.text, timestampMs };
+      return { id: `${idPrefix}history-${index}`, kind: "command_output", text: item.text, timestampMs };
     case "compact_summary":
       return {
-        id: `history-${index}`,
+        id: `${idPrefix}history-${index}`,
         kind: "compact_summary",
         text: item.text,
         compactStats: item.compactStats,
         timestampMs,
       };
     case "thinking":
-      return { id: `history-${index}`, kind: "thinking", text: item.text, timestampMs };
+      return { id: `${idPrefix}history-${index}`, kind: "thinking", text: item.text, timestampMs };
     case "tool_use":
       return {
-        id: `history-${index}`,
+        id: `${idPrefix}history-${index}`,
         kind: "tool_use",
         text: item.name,
         toolName: item.name,
@@ -1162,7 +1246,7 @@ function toDisplayMessage(item: HistoryItem, index: number): DisplayMessage {
       };
     case "tool_result":
       return {
-        id: `history-${index}`,
+        id: `${idPrefix}history-${index}`,
         kind: "tool_result",
         text: item.text,
         isError: item.isError,
@@ -1185,16 +1269,36 @@ const LEGACY_TABS_KEY = "onto.open-tabs";
 /** Вкладки, чье добавление в общий список еще в пути: рассылка от другого
  *  устройства, пришедшая раньше ответа, не должна их закрывать. */
 const pendingWorkspaceAdds = new Set<string>();
+/** Вкладки, пришедшие из общего списка хоста: веб-клиент их зеркалит, но
+ *  добавления и закрытия на этом устройстве в список хоста не уходят. */
+const hostWorkspaceIds = new Set<string>();
+/** Вкладки хоста, закрытые на этом устройстве: скрыты, пока хост сам не
+ *  уберет их из рабочего пространства. */
+const locallyClosedHostIds = new Set<string>();
+/** Подписки вкладок на события сессии: по ним ждем готовности перед чтением
+ *  истории, чтобы живые события не потерялись. */
+const tabWatchPromises = new Map<string, Promise<void>>();
 
 /** Вкладка следит за событиями сессии, даже пока процесса нет. */
-function watchTab(tabId: string): void {
-  void watchSession(tabId, handleSessionEvent).catch(() => {
-    // Подписка повторится при переподключении WebSocket (watchOpenTabs).
-  });
+function watchTab(tabId: string): Promise<void> {
+  let promise: Promise<void>;
+  promise = watchSession(tabId, handleSessionEvent)
+    .catch(() => {
+      // Подписка повторится при переподключении WebSocket (watchOpenTabs).
+    })
+    .finally(() => {
+      if (tabWatchPromises.get(tabId) === promise) tabWatchPromises.delete(tabId);
+    });
+  tabWatchPromises.set(tabId, promise);
+  return promise;
 }
 
-function watchOpenTabs(): void {
-  for (const tab of tabs) watchTab(tab.id);
+function waitForTabWatch(tabId: string): Promise<void> {
+  return tabWatchPromises.get(tabId) ?? watchTab(tabId);
+}
+
+async function watchOpenTabs(): Promise<void> {
+  await Promise.all(tabs.map((tab) => watchTab(tab.id)));
 }
 
 /**
@@ -1210,17 +1314,27 @@ async function restoreWorkspaceTabs(): Promise<void> {
     return;
   }
   const legacy = readLegacyTabs();
+  const localLegacy: WorkspaceTab[] = [];
   if (legacy.length > 0) {
-    if (remote.length === 0) {
-      try {
-        remote = await workspaceReplaceTabs(legacy);
-      } catch {
-        remote = legacy;
+    if (isTauri()) {
+      if (remote.length === 0) {
+        try {
+          remote = await workspaceReplaceTabs(legacy);
+        } catch {
+          remote = legacy;
+        }
+      }
+    } else {
+      // Браузер на другом устройстве не меняет пространство хоста: старые
+      // вкладки этого браузера остаются его собственными вкладками.
+      for (const entry of legacy) {
+        if (!remote.some((item) => item.id === entry.id)) localLegacy.push(entry);
       }
     }
     localStorage.removeItem(LEGACY_TABS_KEY);
   }
   const restored = remote.map((entry) => {
+    if (!isTauri()) hostWorkspaceIds.add(entry.id);
     // Рассылка рабочего пространства могла создать вкладку раньше, чем
     // завершилась стартовая загрузка списка: дубль не создаем.
     const existing = tabs.find((tab) => tab.id === entry.id);
@@ -1234,10 +1348,24 @@ async function restoreWorkspaceTabs(): Promise<void> {
       activate: false,
     });
   });
+  for (const entry of localLegacy) {
+    if (tabs.some((tab) => tab.id === entry.id)) continue;
+    restored.push(
+      createTab({
+        id: entry.id,
+        cwd: entry.cwd,
+        title: sessionDisplayTitle(entry.id, entry.title),
+        hasTranscript: true,
+        pinned: true,
+        activate: false,
+      }),
+    );
+  }
   activeTabId.value = restored[0]?.id ?? null;
-  // Истории грузятся параллельно: чтение идет в фоновом потоке бэкенда,
-  // а последовательный обход вкладок складывал бы их времена.
-  await Promise.all(restored.map((tab) => loadHistory(tab)));
+  // Подписка раньше истории: иначе живое сообщение, пришедшее во время ее
+  // чтения, потерялось бы. Истории грузятся параллельно.
+  await Promise.all(restored.map((tab) => waitForTabWatch(tab.id)));
+  await Promise.all(restored.map((tab) => loadHistory(tab, { allowMissing: true })));
 }
 
 /** Закрепленные вкладки окна из старого localStorage (до общего списка). */
@@ -1261,7 +1389,7 @@ function readLegacyTabs(): WorkspaceTab[] {
   }
 }
 
-/** Догоняет общий список вкладок после переподключения WebSocket. */
+/** Догоняет список вкладок хоста после переподключения WebSocket. */
 async function refreshWorkspaceTabs(): Promise<void> {
   try {
     applyWorkspaceTabs(await workspaceTabs());
@@ -1276,20 +1404,22 @@ async function refreshWorkspaceTabs(): Promise<void> {
  * Фоновые вкладки не перехватывают активность.
  */
 function applyWorkspaceTabs(remote: WorkspaceTab[]): void {
+  if (!isTauri()) {
+    applyRemoteWorkspaceTabs(remote);
+    return;
+  }
   const remoteIds = new Set(remote.map((entry) => entry.id));
   for (const tab of [...tabs]) {
     if (!tab.pinned || remoteIds.has(tab.id) || pendingWorkspaceAdds.has(tab.id)) continue;
-    removeTabLocally(tab.id, true);
+    removeTabLocally(tab.id);
+    void unwatchSession(tab.id).catch(() => {
+      // Сессия уже завершилась или процесс остановлен другим клиентом.
+    });
   }
   for (const entry of remote) {
     const existing = tabs.find((tab) => tab.id === entry.id);
     if (existing) {
-      existing.pinned = true;
-      if (!existing.cwd) existing.cwd = entry.cwd;
-      const nextTitle = sessionDisplayTitle(entry.id, entry.title);
-      if (!customSessionTitle(existing.id) && nextTitle && existing.title !== nextTitle) {
-        existing.title = nextTitle;
-      }
+      mergeWorkspaceTab(existing, entry);
       continue;
     }
     const tab = createTab({
@@ -1298,27 +1428,148 @@ function applyWorkspaceTabs(remote: WorkspaceTab[]): void {
       title: sessionDisplayTitle(entry.id, entry.title),
       hasTranscript: true,
       pinned: true,
-      activate: false,
+      // Вкладка хоста становится активной, только если на этом устройстве
+      // ничего не открыто: иначе она не перехватывает фокус.
+      activate: activeTabId.value === null,
     });
-    // История и подписка на живой процесс: вкладка с другого устройства
-    // ведет себя так же, как открытая здесь.
-    void loadHistory(tab).then(() => attachIfLive(tab));
+    void prepareWorkspaceTab(tab);
   }
 }
 
-/** Убирает вкладку из локального списка; с stopProcess клиент еще и
- *  отписывается от событий (процесс умирает у последнего подписчика). */
-function removeTabLocally(id: string, stopProcess: boolean): void {
+/**
+ * Веб-клиент только зеркалит вкладки хоста. Локальные вкладки рассылка не
+ * трогает; закрытая здесь вкладка хоста скрывается, пока хост сам не уберет
+ * ее из пространства или не откроет заново.
+ */
+function applyRemoteWorkspaceTabs(remote: WorkspaceTab[]): void {
+  const remoteIds = new Set(remote.map((entry) => entry.id));
+  for (const id of [...locallyClosedHostIds]) {
+    if (!remoteIds.has(id)) locallyClosedHostIds.delete(id);
+  }
+  for (const tab of [...tabs]) {
+    if (!hostWorkspaceIds.has(tab.id) || remoteIds.has(tab.id)) continue;
+    hostWorkspaceIds.delete(tab.id);
+    // Вкладка ушла из пространства хоста: закрываем ее только у себя,
+    // не останавливая сессию на хосте.
+    removeTabLocally(tab.id);
+    void unwatchSession(tab.id).catch(() => {
+      // Сессия уже завершилась или процесс остановлен другим клиентом.
+    });
+  }
+  for (const entry of remote) {
+    if (locallyClosedHostIds.has(entry.id)) continue;
+    hostWorkspaceIds.add(entry.id);
+    const existing = tabs.find((tab) => tab.id === entry.id);
+    if (existing) {
+      mergeWorkspaceTab(existing, entry);
+      continue;
+    }
+    const tab = createTab({
+      id: entry.id,
+      cwd: entry.cwd,
+      title: sessionDisplayTitle(entry.id, entry.title),
+      hasTranscript: true,
+      pinned: true,
+      activate: activeTabId.value === null,
+    });
+    void prepareWorkspaceTab(tab);
+  }
+}
+
+/** Обновляет уже открытую вкладку данными из списка хоста. */
+function mergeWorkspaceTab(tab: SessionTab, entry: WorkspaceTab): void {
+  tab.pinned = true;
+  if (!tab.cwd) tab.cwd = entry.cwd;
+  const nextTitle = sessionDisplayTitle(entry.id, entry.title);
+  if (!customSessionTitle(tab.id) && nextTitle && tab.title !== nextTitle) {
+    tab.title = nextTitle;
+  }
+}
+
+/** Подписка, история и подключение к живому процессу для вкладки из списка
+ *  хоста: подписка идет раньше истории, чтобы не потерять живые события. */
+async function prepareWorkspaceTab(tab: SessionTab): Promise<void> {
+  await waitForTabWatch(tab.id);
+  await loadHistory(tab, { allowMissing: true });
+  await attachIfLive(tab);
+}
+
+/** Убирает вкладку из локального списка; отписку от событий сессии
+ *  каждый вызывающий делает сам (она не останавливает процесс). */
+function removeTabLocally(id: string): void {
   const index = tabs.findIndex((tab) => tab.id === id);
   if (index < 0) return;
   tabs.splice(index, 1);
   if (activeTabId.value === id) {
     activeTabId.value = tabs[Math.min(index, tabs.length - 1)]?.id ?? null;
   }
-  if (stopProcess) {
-    void stopSession(id).catch(() => {
-      // Сессия уже завершилась или процесс остановлен другим клиентом.
+}
+
+let resyncInFlight: Promise<void> | null = null;
+
+/**
+ * После обрыва связи: события, пришедшие пока сокет молчал, в ленту не
+ * попадут, поэтому перечитываем историю с диска и сверяем очередь.
+ */
+async function resyncAfterReconnect(): Promise<void> {
+  if (resyncInFlight) return resyncInFlight;
+  resyncInFlight = (async () => {
+    const existingIds = new Set(tabs.map((tab) => tab.id));
+    await watchOpenTabs();
+    await restoreLiveSessions();
+    await refreshWorkspaceTabs();
+    const existing = tabs.filter((tab) => existingIds.has(tab.id));
+    await Promise.all(existing.map((tab) => resyncTabHistory(tab)));
+    await refreshRecentSessions();
+  })().finally(() => {
+    resyncInFlight = null;
+  });
+  return resyncInFlight;
+}
+
+/** Склеивает ленту с историей с диска: пропущенные ходы и эхо очереди
+ *  восстанавливаются, живые и локальные сообщения не теряются. */
+async function resyncTabHistory(tab: SessionTab): Promise<void> {
+  const liveStart = tab.messages.length;
+  try {
+    const history = await sessionHistory(tab.id);
+    const fromDisk = orderCompactBlock(
+      history.items.flatMap((item, index) => toDisplayMessages(item, index)),
+    );
+    applyHistoryTimings(fromDisk);
+    // Старый снимок ленты заменяет история с диска, а живые события,
+    // пришедшие пока читалась история, доклеиваются без дублей.
+    const liveMessages = tab.messages.slice(liveStart);
+    tab.messages = mergeHistoryAndLive(fromDisk, liveMessages);
+    tab.historyOffset = history.earlierOffset ?? null;
+    if (history.contextUsed) {
+      tab.contextUsed = history.contextUsed;
+      if (history.contextModel) tab.contextModel = history.contextModel;
+      tab.contextBreakdown = historyBreakdown(history);
+    }
+    // Очередь обрабатывается по порядку: если uuid из нее уже есть в
+    // истории, оно и все более ранние (склеенная пачка) обработаны.
+    const historyUuids = new Set(
+      history.items.flatMap((item) => (item.kind === "user" && item.uuid ? [item.uuid] : [])),
+    );
+    let processed = -1;
+    tab.queued.forEach((message, index) => {
+      if (historyUuids.has(message.id)) processed = index;
     });
+    if (processed >= 0) tab.queued = tab.queued.slice(processed + 1);
+    // Чипы команд, уже попавшие в историю, подтверждены: их эхо не ждем.
+    const diskCommands = new Set(
+      fromDisk.flatMap((message) =>
+        message.kind === "command" ? [normalizeCommandText(message.text)] : [],
+      ),
+    );
+    if (diskCommands.size > 0) {
+      tab.pendingCommands = tab.pendingCommands.filter(
+        (label) => !diskCommands.has(normalizeCommandText(label)),
+      );
+    }
+  } catch {
+    // Сеть снова пропала или транскрипта еще нет: живое состояние сохраняем.
   }
 }
 
@@ -1391,6 +1642,15 @@ function attachLiveTab(tab: SessionTab, info: LiveSessionInfo): Promise<void> {
     tab.busy = true;
     tab.turnStartedAt = info.busySinceMs;
     tab.outcome = null;
+  } else {
+    // Процесс жив, но хода нет: завершение хода могло пройти без нас
+    // (обрыв связи), иначе вкладка навсегда останется со спиннером.
+    tab.busy = false;
+    tab.turnStartedAt = undefined;
+    tab.streamingText = null;
+    tab.streamingThinking = null;
+    tab.thinkingTokens = 0;
+    tab.pendingPermission = null;
   }
   return startSessionWithEvents({
     sessionId: tab.id,

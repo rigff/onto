@@ -37,6 +37,7 @@ pub fn spawn_stdout_reader(
             let mut parsed = serde_json::from_str::<Value>(&line).unwrap_or_else(|_| {
                 json!({ "type": "raw", "text": line })
             });
+            manager.register_user_echo(&session_id, &mut parsed);
             attach_message_origin(&manager, &mut parsed);
             handle_control_requests(&manager, &session_id, &parsed);
             let kind = envelope_kind(&parsed);

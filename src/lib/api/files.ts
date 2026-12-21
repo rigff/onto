@@ -10,6 +10,20 @@ export function openInExplorer(path: string): Promise<void> {
   return call<void>("open_in_explorer", { path });
 }
 
+/** Итог копирования файлов в системный буфер обмена. */
+export interface CopiedFilesResult {
+  /** Сколько существующих файлов легло в буфер. */
+  copied: number;
+  /** Пути, которых нет на диске: они пропущены. */
+  missing: string[];
+}
+
+/** Кладет существующие файлы в системный буфер обмена как список файлов
+ *  (вставка в Telegram, Проводник, Finder). Только окно приложения. */
+export function copyFilesToClipboard(paths: string[]): Promise<CopiedFilesResult> {
+  return call<CopiedFilesResult>("copy_files_to_clipboard", { paths });
+}
+
 /** Каталог в серверном списке выбора рабочей папки (веб-клиент). */
 export interface DirectoryEntry {
   name: string;

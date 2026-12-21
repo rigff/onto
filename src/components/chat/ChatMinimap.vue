@@ -202,7 +202,9 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  z-index: 4;
+  /* Выше липких шапок карточек (корень - 6): иначе они перекрывают
+     превью хода при наведении на штрих мини-карты. */
+  z-index: 8;
   pointer-events: none;
 }
 

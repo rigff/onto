@@ -23,7 +23,6 @@ use crate::local_commands;
 use crate::models::{ImageAttachment, MessageOrigin, SessionStartRequest};
 use crate::path_search;
 use crate::task_output;
-use crate::workspace::WorkspaceTab;
 use crate::{model_download, shell_command, voice_models};
 
 /// Идентификатор вкладки браузера, присланный вместе с командой.
@@ -54,6 +53,14 @@ struct LimitArgs {
 #[serde(rename_all = "camelCase")]
 struct SessionIdArgs {
     session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionHistoryArgs {
+    session_id: String,
+    #[serde(default)]
+    before_offset: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -154,25 +161,6 @@ struct DirectoryArgs {
     path: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AddTabArgs {
-    tab: WorkspaceTab,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RenameTabArgs {
-    session_id: String,
-    title: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReplaceTabsArgs {
-    tabs: Vec<WorkspaceTab>,
-}
-
 /// Точка входа: разбирает имя команды и упаковывает ответ.
 pub async fn handle(
     State(state): State<WebState>,
@@ -204,14 +192,20 @@ async fn dispatch(
             to_json(blocking(move || session_store::list_sessions(limit)).await?)
         }
         "session_history" => {
-            let args: SessionIdArgs = parse_args(args)?;
+            let args: SessionHistoryArgs = parse_args(args)?;
             let session_id = args.session_id;
+            let before_offset = args.before_offset;
             let origins = Arc::clone(&ctx.origins);
-            to_json(blocking(move || session_store::session_history(&session_id, &origins)).await?)
+            to_json(
+                blocking(move || session_store::session_history(&session_id, &origins, before_offset))
+                    .await?,
+            )
         }
         "delete_session" => {
             let args: SessionIdArgs = parse_args(args)?;
             let session_id = args.session_id;
+            // Живой процесс мог остаться без подписчиков: гасим перед удалением.
+            ctx.manager.stop_process(&session_id);
             to_json(blocking(move || session_store::delete_session(&session_id)).await?)
         }
         "start_session" => {
@@ -253,23 +247,17 @@ async fn dispatch(
             ctx.manager.watch(&args.session_id, ws_subscriber_id(&client), sink);
             to_json(())
         }
-        "workspace_tabs" => to_json(ctx.workspace.snapshot()),
-        "workspace_add_tab" => {
-            let args: AddTabArgs = parse_args(args)?;
-            to_json(ctx.workspace.add(args.tab)?)
-        }
-        "workspace_remove_tab" => {
+        "unwatch_session" => {
             let args: SessionIdArgs = parse_args(args)?;
-            to_json(ctx.workspace.remove(&args.session_id)?)
+            // Вкладка закрыта на этом устройстве: отписываемся от событий,
+            // не останавливая сессию на хосте.
+            let client = client_id(headers)?;
+            ctx.manager.unwatch(&args.session_id, &ws_subscriber_id(&client));
+            to_json(())
         }
-        "workspace_rename_tab" => {
-            let args: RenameTabArgs = parse_args(args)?;
-            to_json(ctx.workspace.rename(&args.session_id, &args.title)?)
-        }
-        "workspace_replace_tabs" => {
-            let args: ReplaceTabsArgs = parse_args(args)?;
-            to_json(ctx.workspace.replace(args.tabs)?)
-        }
+        // Рабочее пространство ведет окно на основной машине: веб-клиенты
+        // получают список только на чтение и не меняют вкладки хоста.
+        "workspace_tabs" => to_json(ctx.workspace.snapshot()),
         "live_sessions" => to_json(ctx.manager.live_sessions()),
         "remote_clients" => to_json(ctx.remote_clients.snapshot()),
         "send_user_message" => {

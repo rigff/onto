@@ -5,6 +5,9 @@ import { autoScrollEnabled } from "../../lib/composables/useAutoScroll";
 import { activityCollapseMode } from "../../lib/modules/chat-activity";
 import { buildChatEntries, type ChatEntry } from "../../lib/modules/chat-entries";
 import { buildChatTurns } from "../../lib/modules/chat-minimap";
+import { buildMessageFiles, filterMessageFiles, type MessageFileEntry } from "../../lib/modules/message-files";
+import { messageFilesSource, showMessageFiles } from "../../lib/modules/message-files-settings";
+import { loadEarlierHistory } from "../../lib/modules/session-manager";
 import type { DisplayMessage, SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import ActivityGroupCard from "./ActivityGroupCard.vue";
@@ -38,6 +41,17 @@ const ENTRY_PAGE_SIZE = 120;
 let navigating = false;
 let navigateTimer: number | undefined;
 let prepending = false;
+/** Свежее пользовательское сообщение: короткий вход снизу при появлении. */
+const freshMessageId = ref<string | null>(null);
+let freshTimer: number | undefined;
+
+function markFreshUserMessage(id: string): void {
+  window.clearTimeout(freshTimer);
+  freshMessageId.value = id;
+  freshTimer = window.setTimeout(() => {
+    if (freshMessageId.value === id) freshMessageId.value = null;
+  }, 500);
+}
 // Окно отрисованных записей [windowStart, windowEnd); windowEnd = null -
 // до самого конца, новые сообщения появляются сами.
 const windowStart = ref(0);
@@ -53,6 +67,7 @@ const streamingThinkingMessage = computed<DisplayMessage | null>(() => {
     id: block.id,
     kind: "thinking",
     streaming: true,
+    timestampMs: block.startedAt,
     get text() {
       return block.text;
     },
@@ -77,6 +92,18 @@ const entries = computed<ChatEntry[]>(() =>
 /** Маркеры ходов для мини-карты справа. */
 const turnMarkers = computed(() => buildChatTurns(props.tab.messages));
 
+/** Файлы под каждым ответом агента: из вызовов инструментов и из текста. */
+const messageFilesById = computed(() => {
+  if (!showMessageFiles.value) return new Map<string, MessageFileEntry[]>();
+  return buildMessageFiles(props.tab.messages, props.tab.cwd);
+});
+
+function filesForMessage(message: DisplayMessage): MessageFileEntry[] {
+  const files = messageFilesById.value.get(message.id);
+  if (!files || files.length === 0) return [];
+  return filterMessageFiles(files, messageFilesSource.value);
+}
+
 const visibleEntries = computed<ChatEntry[]>(() => {
   const all = entries.value;
   const start = Math.min(windowStart.value, all.length);
@@ -85,6 +112,13 @@ const visibleEntries = computed<ChatEntry[]>(() => {
 });
 
 const hiddenEarlierCount = computed(() => Math.min(windowStart.value, entries.value.length));
+const hasEarlierHistory = computed(() => (props.tab.historyOffset ?? null) !== null);
+const showEarlierLabel = computed(() =>
+  hiddenEarlierCount.value > 0
+    ? `Показать более ранние сообщения · скрыто ${hiddenEarlierCount.value}`
+    : "Показать более ранние сообщения",
+);
+let loadingOlderHistory = false;
 
 function resetToTail(): void {
   windowStart.value = Math.max(0, entries.value.length - ENTRY_PAGE_SIZE);
@@ -111,14 +145,48 @@ async function prependEarlierPage(): Promise<void> {
   prepending = false;
 }
 
+/** Догружает более раннюю страницу истории с диска, не сдвигая текущий вид. */
+async function ensureOlderHistoryPage(): Promise<boolean> {
+  const element = listElement.value;
+  if (!element || loadingOlderHistory || !hasEarlierHistory.value) return false;
+  loadingOlderHistory = true;
+  try {
+    const entriesBefore = entries.value.length;
+    const heightBefore = element.scrollHeight;
+    const added = await loadEarlierHistory(props.tab);
+    if (added === 0) return false;
+    const addedEntries = entries.value.length - entriesBefore;
+    if (addedEntries > 0) {
+      windowStart.value += addedEntries;
+      if (windowEnd.value !== null) windowEnd.value += addedEntries;
+      await nextTick();
+      element.scrollTop += element.scrollHeight - heightBefore;
+    }
+    return true;
+  } finally {
+    loadingOlderHistory = false;
+  }
+}
+
+async function loadMoreEarlier(): Promise<void> {
+  if (prepending) return;
+  if (windowStart.value > 0) {
+    await prependEarlierPage();
+    return;
+  }
+  if (loadingOlderHistory) return;
+  const loaded = await ensureOlderHistoryPage();
+  if (loaded && windowStart.value > 0) await prependEarlierPage();
+}
+
 function showEarlier(): void {
-  void prependEarlierPage();
+  void loadMoreEarlier();
 }
 
 /** Догружает записи у верхнего и нижнего края окна по мере прокрутки. */
 function expandWindowForViewport(element: HTMLElement): void {
-  if (element.scrollTop < SCROLL_EDGE_PX && windowStart.value > 0) {
-    void prependEarlierPage();
+  if (element.scrollTop < SCROLL_EDGE_PX && (windowStart.value > 0 || hasEarlierHistory.value)) {
+    void loadMoreEarlier();
   }
   if (
     windowEnd.value !== null &&
@@ -192,6 +260,7 @@ function onMinimapNavigate(): void {
 
 onBeforeUnmount(() => {
   window.clearTimeout(navigateTimer);
+  window.clearTimeout(freshTimer);
   cancelAnimationFrame(scrollFrame);
 });
 
@@ -221,6 +290,10 @@ function jumpToBottom(): void {
 
 onMounted(scrollToBottom);
 
+// Последний id ленты: по нему отличаем новое сообщение внизу от догрузки
+// более ранней истории в начало (там последний id не меняется).
+let observedLastMessageId: string | null = props.tab.messages.at(-1)?.id ?? null;
+
 // Следим за любым ростом контента: новые сообщения и стриминг текста или
 // размышлений. Свое сообщение - всегда вниз; остальное - только если
 // включен автоскролл и пользователь не отлистал вверх.
@@ -233,8 +306,14 @@ watch(
   (current, previous) => {
     const length = current[0] ?? 0;
     const previousLength = previous[0] ?? 0;
+    const grew = length > previousLength;
     const last = props.tab.messages[props.tab.messages.length - 1];
-    if (length > previousLength && (last?.kind === "user" || last?.kind === "compact_summary")) {
+    const lastId = last?.id ?? null;
+    const appended = grew && lastId !== observedLastMessageId;
+    observedLastMessageId = lastId;
+    if (grew && !appended) return;
+    if (appended && (last?.kind === "user" || last?.kind === "compact_summary")) {
+      if (last.kind === "user") markFreshUserMessage(last.id);
       stickToBottom.value = true;
       resetToTail();
       scheduleScrollToBottom();
@@ -251,8 +330,12 @@ watch(
   <div class="message-area">
     <div ref="listElement" class="message-list" @scroll.passive="onScroll">
       <div class="message-column">
-        <button v-if="hiddenEarlierCount > 0" class="show-earlier" @click="showEarlier">
-          Показать более ранние сообщения · скрыто {{ hiddenEarlierCount }}
+        <button
+          v-if="hiddenEarlierCount > 0 || hasEarlierHistory"
+          class="show-earlier"
+          @click="showEarlier"
+        >
+          {{ showEarlierLabel }}
         </button>
         <template v-for="entry in visibleEntries" :key="entry.key">
           <ToolGroupCard
@@ -260,7 +343,11 @@ watch(
             :id="`chat-msg-${entry.items[0]?.id ?? entry.key}`"
             :items="entry.items"
           />
-          <ActivityGroupCard v-else-if="entry.kind === 'activityGroup'" :items="entry.items" />
+          <ActivityGroupCard
+            v-else-if="entry.kind === 'activityGroup'"
+            :items="entry.items"
+            :live="entry.live"
+          />
           <ToolUseCard
             v-else-if="entry.kind === 'toolCall'"
             :id="`chat-msg-${entry.message.id}`"
@@ -272,11 +359,13 @@ watch(
               v-if="entry.message.kind === 'user'"
               :id="`chat-msg-${entry.message.id}`"
               :message="entry.message"
+              :fresh="entry.message.id === freshMessageId"
             />
             <AssistantMessage
               v-else-if="entry.message.kind === 'assistant'"
               :id="`chat-msg-${entry.message.id}`"
               :message="entry.message"
+              :files="filesForMessage(entry.message)"
             />
             <ThinkingBlock
               v-else-if="entry.message.kind === 'thinking'"
@@ -330,9 +419,11 @@ watch(
     </div>
     <!-- Кнопка живет в правой полке, между контентом и рейкой мини-карты,
          и не перекрывает сообщения. -->
-    <button v-if="!stickToBottom" class="scroll-bottom" title="Прокрутить вниз" @click="jumpToBottom">
-      <Icon name="arrowDown" :size="16" />
-    </button>
+    <Transition name="scroll-bottom">
+      <button v-if="!stickToBottom" class="scroll-bottom" title="Прокрутить вниз" @click="jumpToBottom">
+        <Icon name="arrowDown" :size="16" />
+      </button>
+    </Transition>
     <ChatMinimap
       v-if="turnMarkers.length > 1"
       :markers="turnMarkers"
@@ -352,6 +443,9 @@ watch(
 }
 
 .message-list {
+  /* Верхний отступ ленты: липкие шапки карточек вычитают его, чтобы
+     прилипать к самому верху видимой области, а не под ним. */
+  --sticky-pad: 16px;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -418,6 +512,27 @@ watch(
   background: var(--surface-high);
 }
 
+/* Кнопка «вниз» появляется и исчезает мягко, а не рывком. */
+.scroll-bottom-enter-active,
+.scroll-bottom-leave-active {
+  transition:
+    opacity 0.16s ease,
+    transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.scroll-bottom-enter-from,
+.scroll-bottom-leave-to {
+  opacity: 0;
+  transform: scale(0.75) translateY(6px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scroll-bottom-enter-from,
+  .scroll-bottom-leave-to {
+    transform: none;
+  }
+}
+
 /* Узкая колонка: полка под мини-карту не нужна, она убирается совсем. */
 @container (max-width: 560px) {
   .message-list {
@@ -437,6 +552,7 @@ watch(
 /* Телефон: поля ленты поуже, кнопка прокрутки вниз крупнее для пальца. */
 @container (max-width: 480px) {
   .message-list {
+    --sticky-pad: 12px;
     padding: 12px 2px 12px 12px;
   }
 

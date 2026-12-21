@@ -79,13 +79,76 @@ impl SessionEventBus {
     }
 }
 
+/// Отправленное пользователем сообщение, еще не подтвержденное эхом CLI.
+/// CLI склеивает сообщения, пришедшие во время хода, в один user-кадр с
+/// uuid последнего, поэтому храним блоки content каждого сообщения.
+struct SentUserMessage {
+    uuid: String,
+    content: Vec<Value>,
+    echoed: bool,
+}
+
+/// Очередь отправленных сообщений сессии: по эху CLI определяем, какие из
+/// них обработаны и не осталось ли еще хода (для busy_since_ms).
+#[derive(Default)]
+struct PendingSends {
+    messages: Vec<SentUserMessage>,
+}
+
+impl PendingSends {
+    fn add(&mut self, uuid: String, content: Vec<Value>) {
+        self.messages.push(SentUserMessage { uuid, content, echoed: false });
+    }
+
+    /// Разбирает replay-эхо: если content кадра склеен из нескольких
+    /// отправленных подряд сообщений, возвращает их uuid и снимает пачку с
+    /// ожидания. Одиночное эхо только помечается подтвержденным: CLI шлет
+    /// его и для сообщений, которые вот-вот склеит со следующими.
+    fn register_echo(&mut self, uuid: &str, content: &[Value]) -> Option<Vec<String>> {
+        let index = self.messages.iter().rposition(|message| message.uuid == uuid)?;
+        let mut continuous: Vec<Value> = Vec::new();
+        let mut batch_start: Option<usize> = None;
+        for start in (0..=index).rev() {
+            let mut next = self.messages[start].content.clone();
+            next.extend(continuous);
+            continuous = next;
+            if continuous == content {
+                batch_start = Some(start);
+            }
+        }
+        if let Some(start) = batch_start {
+            if index > start {
+                let batch = self.messages[start..=index]
+                    .iter()
+                    .map(|message| message.uuid.clone())
+                    .collect();
+                self.messages.drain(start..=index);
+                return Some(batch);
+            }
+        }
+        // Одиночное эхо (включая переписанный CLI ввод слеш-команды):
+        // подтверждаем отправку, окончательно ее уберет result хода.
+        if let Some(message) = self.messages.get_mut(index) {
+            message.echoed = true;
+        }
+        None
+    }
+
+    /// Result закрыл ход: подтвержденные эхом сообщения больше не ждут.
+    /// true - остались отправления, которые CLI еще обработает (очередь).
+    fn finish_turn(&mut self) -> bool {
+        self.messages.retain(|message| !message.echoed);
+        !self.messages.is_empty()
+    }
+}
+
 /// Живой процесс сессии: для управления хватает stdin и pid.
 struct RunningSession {
     stdin: std::process::ChildStdin,
     pid: u32,
-    /// Сколько ходов отправлено, но еще не завершено результатом: по нему
-    /// фронтенд после перезагрузки окна понимает, что ответ еще идет.
-    pending_turns: usize,
+    /// Отправленные сообщения до подтверждения эхом CLI: по ним после
+    /// перезагрузки окна понятно, идет ли еще ответ.
+    pending_sends: PendingSends,
     /// Когда отправлен первый незавершенный ход (мс UNIX-эпохи); None - хода нет.
     busy_since_ms: Option<i64>,
     /// Процесс запущен с --allow-dangerously-skip-permissions.
@@ -208,7 +271,7 @@ impl SessionProcessManager {
             RunningSession {
                 stdin,
                 pid,
-                pending_turns: 0,
+                pending_sends: PendingSends::default(),
                 busy_since_ms: None,
                 allow_bypass_permissions,
                 stop_requested: stop_requested.clone(),
@@ -240,29 +303,67 @@ impl SessionProcessManager {
         if let Some(origin) = origin {
             self.origins.record(uuid, origin);
         }
-        self.write_frame(session_id, &protocol::user_message(uuid, text, images))?;
-        self.mark_turn_sent(session_id);
+        let frame = protocol::user_message(uuid, text, images);
+        self.write_frame(session_id, &frame)?;
+        self.mark_turn_sent(session_id, uuid, &frame);
         Ok(())
     }
 
     /// Отмечает отправленный ход: результат придет отдельным событием.
-    fn mark_turn_sent(&self, session_id: &str) {
+    fn mark_turn_sent(&self, session_id: &str, uuid: &str, frame: &Value) {
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(session) = sessions.get_mut(session_id) {
-            if session.pending_turns == 0 {
+            if session.busy_since_ms.is_none() {
                 session.busy_since_ms = Some(now_millis());
             }
-            session.pending_turns += 1;
+            let content = frame
+                .get("message")
+                .and_then(|message| message.get("content"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            session.pending_sends.add(uuid.to_string(), content);
         }
     }
 
-    /// Результат хода пришел из потока: ход завершен (очередной, если их несколько).
+    /// Результат хода пришел из потока. CLI может склеить несколько
+    /// сообщений очереди в один ход: ход закрыт, когда не осталось
+    /// отправлений без replay-эха.
     pub fn mark_turn_finished(&self, session_id: &str) {
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(session) = sessions.get_mut(session_id) {
-            session.pending_turns = session.pending_turns.saturating_sub(1);
-            if session.pending_turns == 0 {
-                session.busy_since_ms = None;
+            let queued_ahead = session.pending_sends.finish_turn();
+            session.busy_since_ms = if queued_ahead { Some(now_millis()) } else { None };
+        }
+    }
+
+    /// Узнает в replay-эхе пользователя склейку очереди CLI: кадр несет
+    /// content всех склеенных сообщений, а uuid - последнего. Помечает кадр
+    /// полем batchUuids, чтобы фронтенд показал один общий пузырь вместо
+    /// отдельных эхо-копий на разных устройствах.
+    pub fn register_user_echo(&self, session_id: &str, parsed: &mut Value) {
+        if parsed.get("type").and_then(Value::as_str) != Some("user")
+            || parsed.get("isReplay").and_then(Value::as_bool) != Some(true)
+        {
+            return;
+        }
+        let Some(uuid) = parsed.get("uuid").and_then(Value::as_str).map(str::to_string) else {
+            return;
+        };
+        let content = parsed
+            .get("message")
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let batch = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(session) = sessions.get_mut(session_id) else { return };
+            session.pending_sends.register_echo(&uuid, &content)
+        };
+        if let (Some(batch), Some(object)) = (batch, parsed.as_object_mut()) {
+            if let Ok(value) = serde_json::to_value(batch) {
+                object.insert("batchUuids".to_string(), value);
             }
         }
     }
@@ -305,10 +406,39 @@ impl SessionProcessManager {
         self.write_frame(session_id, &protocol::set_permission_mode(&format!("set-mode-{session_id}"), mode))
     }
 
+    /// Отписывает клиента от сессии, не останавливая процесс: закрытие
+    /// вкладки не равно остановке сессии. Пустая шина неживой сессии
+    /// удаляется, у живой остается до завершения процесса.
+    pub fn unwatch(&self, session_id: &str, subscriber_id: &str) {
+        let live = self.sessions.lock().unwrap().contains_key(session_id);
+        let mut buses = self.buses.lock().unwrap();
+        let Some(bus) = buses.get(session_id) else {
+            return;
+        };
+        let remaining = bus.remove(subscriber_id);
+        if remaining == 0 && !live {
+            buses.remove(session_id);
+        }
+    }
+
+    /// Останавливает процесс сессии независимо от подписчиков: удаление
+    /// транскрипта не должно оставить процесс, пишущий в удаленный файл.
+    /// Watcher выхода сам уберет сессию и разошлет session_exited.
+    pub fn stop_process(&self, session_id: &str) {
+        let pid = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|session| session.pid);
+        if let Some(pid) = pid {
+            process::kill_process_tree(pid);
+        }
+    }
+
     /// Отписывает клиента от сессии и останавливает процесс, только если
-    /// подписчиков не осталось: закрытие вкладки на телефоне не должно убивать
-    /// сессию, которую прямо сейчас смотрит окно на компьютере. Для сессии
-    /// без живого процесса это просто отписка от будущих событий.
+    /// подписчиков не осталось: явная остановка (перезапуск режима,
+    /// удаление сессии). Для неживой сессии это просто отписка.
     pub fn stop(&self, session_id: &str, subscriber_id: &str) -> Result<(), String> {
         let live = self.sessions.lock().unwrap().contains_key(session_id);
         let remaining = {
@@ -432,6 +562,11 @@ fn spawn_exit_watcher(
         }
         manager.sessions.lock().unwrap().remove(&session_id);
         manager.permissions.forget(&session_id);
+        // Процесс завершился: пустая шина закрытой вкладки больше не нужна.
+        let mut buses = manager.buses.lock().unwrap();
+        if buses.get(&session_id).is_some_and(SessionEventBus::is_empty) {
+            buses.remove(&session_id);
+        }
     });
 }
 
@@ -546,6 +681,20 @@ mod tests {
     }
 
     #[test]
+    fn unwatch_on_idle_session_only_unsubscribes_and_cleans_bus() {
+        let manager = SessionProcessManager::default();
+        let (sink, delivered) = counting_sink();
+        manager.watch("session-1", "ws:a".to_string(), sink);
+        let bus = manager.bus_for("session-1");
+        manager.unwatch("session-1", "ws:a");
+        bus.send(test_event("session-1"));
+        assert_eq!(delivered.load(Ordering::Acquire), 0);
+        assert!(!manager.buses.lock().unwrap().contains_key("session-1"));
+        // Повторная отписка уже без шины ничего не ломает.
+        manager.unwatch("session-1", "ws:a");
+    }
+
+    #[test]
     fn detach_client_drops_its_idle_buses_and_keeps_other_watchers() {
         let manager = SessionProcessManager::default();
         let (sink_phone, phone_count) = counting_sink();
@@ -560,5 +709,51 @@ mod tests {
         let buses = manager.buses.lock().unwrap();
         assert!(buses.contains_key("session-1"));
         assert!(!buses.contains_key("session-2"));
+    }
+
+    fn text_content(text: &str) -> Vec<Value> {
+        vec![serde_json::json!({ "type": "text", "text": text })]
+    }
+
+    #[test]
+    fn coalesced_replay_echo_returns_batch_and_clears_pending() {
+        let mut pending = PendingSends::default();
+        pending.add("a".into(), text_content("a"));
+        pending.add("b".into(), text_content("b"));
+        pending.add("c".into(), text_content("c"));
+        // Одиночные эхо первых двух приходят раньше склеенного кадра.
+        assert_eq!(pending.register_echo("a", &text_content("a")), None);
+        assert_eq!(pending.register_echo("b", &text_content("b")), None);
+        let combined = [
+            serde_json::json!({ "type": "text", "text": "a" }),
+            serde_json::json!({ "type": "text", "text": "b" }),
+            serde_json::json!({ "type": "text", "text": "c" }),
+        ];
+        assert_eq!(
+            pending.register_echo("c", &combined),
+            Some(vec!["a".to_string(), "b".to_string(), "c".to_string()])
+        );
+        assert!(!pending.finish_turn());
+    }
+
+    #[test]
+    fn queued_messages_keep_turn_busy_until_their_batch_finishes() {
+        let mut pending = PendingSends::default();
+        pending.add("first".into(), text_content("first"));
+        assert_eq!(pending.register_echo("first", &text_content("first")), None);
+        pending.add("q".into(), text_content("q"));
+        // Result первого хода пришел до эха очереди: ход еще впереди.
+        assert!(pending.finish_turn());
+        assert_eq!(pending.register_echo("q", &text_content("q")), None);
+        assert!(!pending.finish_turn());
+    }
+
+    #[test]
+    fn rewritten_slash_command_echo_still_confirms_send() {
+        let mut pending = PendingSends::default();
+        pending.add("cmd".into(), text_content("/context"));
+        let rewritten = text_content("<command-name>/context</command-name>");
+        assert_eq!(pending.register_echo("cmd", &rewritten), None);
+        assert!(!pending.finish_turn());
     }
 }

@@ -44,24 +44,26 @@ function choose(value: string): void {
 
 <template>
   <div class="model-switcher">
-    <button class="model-button" title="Сменить модель" @click="toggle">
+    <button class="model-button" title="Сменить модель" :aria-expanded="open" @click="toggle">
       <span class="model-name">{{ tab.model ?? "модель" }}</span>
-      <Icon name="chevron" :size="12" :rotate="90" />
+      <Icon name="chevron" :size="12" :rotate="open ? 270 : 90" />
     </button>
     <div v-if="open" class="model-backdrop" @click="open = false" />
-    <div v-if="open" class="model-menu">
-      <p v-if="modelCatalog.length === 0" class="model-empty">Загрузка списка моделей...</p>
-      <button
-        v-for="model in modelCatalog"
-        :key="model.value"
-        class="model-item"
-        :class="{ active: model.value === currentValue }"
-        @click="choose(model.value)"
-      >
-        <span class="model-item-name">{{ model.displayName }}</span>
-        <span v-if="model.description" class="model-item-desc">{{ model.description }}</span>
-      </button>
-    </div>
+    <Transition name="menu-pop">
+      <div v-if="open" class="model-menu">
+        <p v-if="modelCatalog.length === 0" class="model-empty">Загрузка списка моделей...</p>
+        <button
+          v-for="model in modelCatalog"
+          :key="model.value"
+          class="model-item"
+          :class="{ active: model.value === currentValue }"
+          @click="choose(model.value)"
+        >
+          <span class="model-item-name">{{ model.displayName }}</span>
+          <span v-if="model.description" class="model-item-desc">{{ model.description }}</span>
+        </button>
+      </div>
+    </Transition>
   </div>
 </template>
 
@@ -81,12 +83,21 @@ function choose(value: string): void {
   color: var(--text-faint);
   font-size: 12px;
   white-space: nowrap;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s ease;
 }
 
 .model-button:hover {
   background: var(--hover);
   border-color: var(--border);
   color: var(--text);
+}
+
+.model-button:active {
+  transform: scale(0.96);
 }
 
 .model-backdrop {
@@ -109,6 +120,18 @@ function choose(value: string): void {
   flex-direction: column;
   gap: 2px;
   z-index: 41;
+  transform-origin: top right;
+}
+
+.menu-pop-enter-active,
+.menu-pop-leave-active {
+  transition: opacity 0.16s ease, transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+.menu-pop-enter-from,
+.menu-pop-leave-to {
+  opacity: 0;
+  transform: translateY(-4px) scale(0.98);
 }
 
 .model-empty {
@@ -127,6 +150,7 @@ function choose(value: string): void {
   border: none;
   border-radius: 8px;
   text-align: left;
+  transition: background-color 0.12s ease;
 }
 
 .model-item:hover {
@@ -190,6 +214,12 @@ function choose(value: string): void {
 
   .model-item-desc {
     font-size: 13px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .model-button:active {
+    transform: none;
   }
 }
 </style>

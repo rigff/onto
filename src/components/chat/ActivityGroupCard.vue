@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
+import { useStickyHeader } from "../../lib/composables/useStickyHeader";
 import {
   actionsLabel,
   errorsLabel,
   stepsLabel,
   summarizeActivity,
   thinkingsLabel,
+  toolToneClass,
 } from "../../lib/modules/activity-summary";
 import { activitySummaryStyle } from "../../lib/modules/chat-activity";
 import { buildFlatEntries } from "../../lib/modules/chat-entries";
@@ -18,7 +20,8 @@ import {
   toggleAllChatGroups,
 } from "../../lib/modules/chat-expanded";
 import { formatCount } from "../../lib/modules/format-count";
-import { formatDuration } from "../../lib/modules/timestamps";
+import { formatDuration, formatElapsedSeconds } from "../../lib/modules/timestamps";
+import { runningStep } from "../../lib/modules/tool-activity";
 import { displayToolName } from "../../lib/modules/tool-format";
 import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
@@ -28,7 +31,7 @@ import ToolGroupCard from "./ToolGroupCard.vue";
 import ToolResultCard from "./ToolResultCard.vue";
 import ToolUseCard from "./ToolUseCard.vue";
 
-const props = defineProps<{ items: DisplayMessage[] }>();
+const props = defineProps<{ items: DisplayMessage[]; live?: boolean }>();
 
 const groupKey = computed(() => `activity-${props.items[0]?.id ?? ""}`);
 const summary = computed(() => summarizeActivity(props.items));
@@ -43,6 +46,7 @@ function innerKeys(): string[] {
 // Раскрытие переживает пересборку ленты: если пользователь раскрывал
 // карточку внутри живого хвоста, группа стартует раскрытой.
 const expanded = ref(isChatExpanded(groupKey.value) || innerKeys().some(isChatExpanded));
+const { bindHeader, headerStyle, revealHeaderAfterCollapse } = useStickyHeader();
 
 function setExpanded(next: boolean): void {
   expanded.value = next;
@@ -55,16 +59,79 @@ function onToggle(event: MouseEvent): void {
     toggleAllChatGroups(!expanded.value);
     return;
   }
+  const collapsing = expanded.value;
   setExpanded(!expanded.value);
+  if (collapsing) void revealHeaderAfterCollapse();
 }
 
 watch(expandAllGroups, (signal) => {
   if (signal) setExpanded(signal.expanded);
 });
 
-const durationLabel = computed(() =>
-  summary.value.totalDurationMs > 0 ? formatDuration(summary.value.totalDurationMs) : "",
+/** Живое время: пока ход идет, длительность на шапке тикает раз в секунду. */
+const nowMs = ref(Date.now());
+let tickTimer: number | undefined;
+
+function stopTicker(): void {
+  if (tickTimer !== undefined) window.clearInterval(tickTimer);
+  tickTimer = undefined;
+}
+
+watch(
+  () => props.live === true,
+  (live) => {
+    stopTicker();
+    if (!live) return;
+    nowMs.value = Date.now();
+    tickTimer = window.setInterval(() => {
+      nowMs.value = Date.now();
+    }, 1000);
+  },
+  { immediate: true },
 );
+
+onBeforeUnmount(stopTicker);
+
+/** Текущий незавершенный шаг живого хвоста (с временем начала). */
+const running = computed(() => (props.live ? runningStep(props.items) : null));
+
+/** Что идет в живом хвосте прямо сейчас: инструмент или размышление. */
+const currentStep = computed(() => {
+  const step = running.value;
+  if (!step) return null;
+  if (step.kind === "thinking") return { text: "Думает", tone: undefined };
+  return { text: displayToolName(step.toolName), tone: toolToneClass(step.toolName) };
+});
+
+/** Сумма завершенных шагов плюс живое время текущего незавершенного. */
+const totalDurationMs = computed(() => {
+  const base = summary.value.totalDurationMs;
+  if (!props.live) return base;
+  const startedAt = running.value?.startedAtMs;
+  return startedAt !== undefined ? base + Math.max(0, nowMs.value - startedAt) : base;
+});
+
+const durationLabel = computed(() => {
+  if (totalDurationMs.value <= 0) return "";
+  // В живом заголовке целые секунды тикают ровно раз в секунду.
+  return props.live
+    ? formatElapsedSeconds(totalDurationMs.value)
+    : formatDuration(totalDurationMs.value);
+});
+
+/** Живое время текущего шага: в cli-шапке "Bash 12 с" - секунды именно
+ *  этого вызова, а не сумма всей активности группы. */
+const liveStepDurationMs = computed(() => {
+  const startedAt = running.value?.startedAtMs;
+  return startedAt !== undefined ? Math.max(0, nowMs.value - startedAt) : 0;
+});
+
+const cliDurationLabel = computed(() => {
+  if (props.live && running.value?.startedAtMs !== undefined) {
+    return formatElapsedSeconds(liveStepDurationMs.value);
+  }
+  return durationLabel.value;
+});
 
 /** Часть итоговой подписи: ключ держит элемент при пересборке, значение
  *  прокручивается в RollingCount при изменении. Живые счетчики (токены
@@ -74,6 +141,10 @@ interface SummaryPart {
   text: string;
   live?: boolean;
   title?: string;
+  /** Цветная метка в начале части (имя инструмента), сам текст - обычный. */
+  lead?: string;
+  /** Цветовая метка инструмента (Bash - зеленый, правки - оранжевый). */
+  tone?: string;
 }
 
 const tokensLabel = computed(() =>
@@ -93,15 +164,28 @@ const summaryParts = computed<SummaryPart[]>(() => {
   return parts;
 });
 
-/** Строка в духе терминального Claude Code: "Работал 1м 34с · 3 шага". */
+/** Строка в духе терминального Claude Code: "Работал 1м 34с · 3 шага".
+ *  Пока ход идет, вместо итога - текущий шаг: "Bash 55 с · 25 шагов". */
 const cliParts = computed<SummaryPart[]>(() => {
-  const verb = summary.value.actionCount > 0 ? "Работал" : "Думал";
+  const hasActions = summary.value.actionCount > 0;
+  const fallback = props.live
+    ? hasActions
+      ? "Работает"
+      : "Думает"
+    : hasActions
+      ? "Работал"
+      : "Думал";
+  const current = currentStep.value;
+  const verb = current?.text ?? fallback;
   const parts: SummaryPart[] = [
-    { key: "work", text: durationLabel.value ? `${verb} ${durationLabel.value}` : verb },
+    {
+      key: "work",
+      lead: verb,
+      text: cliDurationLabel.value,
+      tone: current?.tone,
+    },
   ];
-  if (summary.value.actionCount > 0) {
-    parts.push({ key: "steps", text: stepsLabel(summary.value.actionCount) });
-  }
+  if (hasActions) parts.push({ key: "steps", text: stepsLabel(summary.value.actionCount) });
   if (tokensLabel.value) {
     parts.push({ key: "tokens", text: tokensLabel.value, live: true, title: "Оценка токенов размышлений" });
   }
@@ -202,9 +286,11 @@ watch(
 </script>
 
 <template>
-  <div class="activity-group">
+  <div class="activity-group" :class="{ expanded }">
     <button
+      :ref="bindHeader"
       class="activity-header"
+      :style="headerStyle"
       :title="headerTitle"
       :aria-expanded="expanded"
       @click="onToggle"
@@ -231,8 +317,11 @@ watch(
           <template v-for="(part, index) in cliParts" :key="part.key">
             <span v-if="index > 0" class="activity-sep"> · </span>
             <span :title="part.title">
+              <template v-if="part.lead">
+                <RollingCount :value="part.lead" :class="part.tone" /><template v-if="part.text">{{ " " }}</template>
+              </template>
               <template v-if="part.live">{{ part.text }}</template>
-              <RollingCount v-else :value="part.text" />
+              <RollingCount v-else-if="part.text" :value="part.text" />
             </span>
           </template>
         </span>
@@ -293,22 +382,31 @@ watch(
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface);
-  overflow: hidden;
+  /* clip обрезает скругленные углы, но, в отличие от hidden, не делает
+     карточку скролл-контейнером: иначе липкая шапка не прилипала бы к ленте. */
+  overflow: clip;
 }
 
 .activity-header {
+  position: sticky;
   display: flex;
   align-items: center;
   gap: 8px;
   width: 100%;
   padding: 7px 12px;
-  background: transparent;
+  /* Непрозрачный фон: под прилипшей шапкой проезжает тело блока. */
+  background: var(--surface);
   border: none;
   color: var(--text-dim);
   font-family: var(--mono);
   font-size: 13px;
   text-align: left;
   overflow: hidden;
+}
+
+/* Линия между шапкой и телом остается на шапке, чтобы не уезжать с телом. */
+.activity-group.expanded > .activity-header {
+  border-bottom: 1px solid var(--border);
 }
 
 .activity-header:hover {
@@ -371,11 +469,13 @@ watch(
   opacity: 0;
 }
 
-.activity-tool.tone-green {
+.activity-tool.tone-green,
+.tone-green {
   color: var(--green);
 }
 
-.activity-tool.tone-orange {
+.activity-tool.tone-orange,
+.tone-orange {
   color: var(--orange);
 }
 
@@ -429,7 +529,6 @@ watch(
 }
 
 .activity-body {
-  border-top: 1px solid var(--border);
   background: var(--strip);
   padding: 8px;
   display: flex;

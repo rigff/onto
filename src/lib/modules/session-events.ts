@@ -14,7 +14,7 @@ import {
   markRunningTasksStopped,
   registerBackgroundResult,
 } from "./background-tasks";
-import { isCompactSummaryText } from "./compact-summary";
+import { isCompactSummaryText, orderCompactBlock } from "./compact-summary";
 import { findModelOption, findModelOptionByResolved } from "./models";
 import {
   describeTaskNotification,
@@ -248,7 +248,18 @@ interface SystemMessage {
   status?: string;
   permissionMode?: string;
   estimated_tokens?: number;
-  compactMetadata?: CompactStats;
+  /** Цифры сжатия: в транскрипте camelCase, в потоке CLI snake_case. */
+  compactMetadata?: CompactMetadataWire;
+  compact_metadata?: CompactMetadataWire;
+}
+
+interface CompactMetadataWire {
+  preTokens?: number;
+  postTokens?: number;
+  durationMs?: number;
+  pre_tokens?: number;
+  post_tokens?: number;
+  duration_ms?: number;
 }
 
 interface StreamEventEnvelope {
@@ -303,6 +314,13 @@ interface UserMessageEnvelope {
   origin?: MessageOrigin;
   /** Резюме после /compact: флаг есть в транскрипте, в потоке может не быть. */
   isCompactSummary?: boolean;
+  /** Синтетическое служебное user-событие CLI (например, плейсхолдер
+   *  уменьшенной картинки): не реплика и не эхо человека. */
+  isSynthetic?: boolean;
+  /** Служебная мета-строка транскрипта, если флаг доходит и до потока. */
+  isMeta?: boolean;
+  /** uuid сообщений, склеенных CLI в этот кадр очереди (ставит бэкенд). */
+  batchUuids?: string[];
 }
 
 interface ResultMessage {
@@ -346,19 +364,39 @@ function applySystemEvent(tab: SessionTab, system: SystemMessage): void {
   if (system.subtype === "thinking_tokens") {
     tab.thinkingTokens = system.estimated_tokens ?? tab.thinkingTokens;
   }
-  // Сжатие контекста: цифры пригодятся карточке резюме, которое придет следом.
-  if (system.subtype === "compact_boundary") {
-    tab.pendingCompactStats = readCompactStats(system.compactMetadata);
-  }
+  if (system.subtype === "compact_boundary") applyCompactBoundary(tab, system);
 }
 
-function readCompactStats(meta?: CompactStats): CompactStats | undefined {
+/**
+ * Сжатие контекста: цифры уходят карточке резюме, которое придет следом, а
+ * индикатор контекста сразу показывает размер после сжатия. В потоке CLI
+ * поле приходит как compact_metadata в snake_case, в транскрипте и тестах -
+ * compactMetadata в camelCase.
+ */
+function applyCompactBoundary(tab: SessionTab, system: SystemMessage): void {
+  const stats = readCompactStats(system.compactMetadata ?? system.compact_metadata);
+  tab.pendingCompactStats = stats;
+  if (stats?.postTokens === undefined || stats.postTokens <= 0) return;
+  tab.contextUsed = stats.postTokens;
+  // Разбивка по видам токенов устарела: свежая придет со следующим вызовом
+  // модели, а до тех пор индикатор показывает общий размер после сжатия.
+  tab.contextBreakdown = undefined;
+}
+
+function readCompactStats(meta?: CompactMetadataWire): CompactStats | undefined {
   if (!meta) return undefined;
+  const preTokens = finiteNumber(meta.preTokens ?? meta.pre_tokens);
+  const postTokens = finiteNumber(meta.postTokens ?? meta.post_tokens);
+  const durationMs = finiteNumber(meta.durationMs ?? meta.duration_ms);
   const stats: CompactStats = {};
-  if (typeof meta.preTokens === "number") stats.preTokens = meta.preTokens;
-  if (typeof meta.postTokens === "number") stats.postTokens = meta.postTokens;
-  if (typeof meta.durationMs === "number") stats.durationMs = meta.durationMs;
+  if (preTokens !== undefined) stats.preTokens = preTokens;
+  if (postTokens !== undefined) stats.postTokens = postTokens;
+  if (durationMs !== undefined) stats.durationMs = durationMs;
   return Object.keys(stats).length > 0 ? stats : undefined;
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
 function applyStreamEvent(tab: SessionTab, streamEvent: StreamEvent): void {
@@ -524,6 +562,15 @@ function applyContextUsage(tab: SessionTab, message: AssistantMessage): void {
 
 /** User-события в stream-json - это результаты инструментов и уведомления. */
 function applyUserMessage(tab: SessionTab, envelope: UserMessageEnvelope): void {
+  // CLI склеивает сообщения, отправленные во время хода, в один user-кадр:
+  // его uuid - uuid последнего, а content - тексты всей пачки. Отдельные
+  // эхо-пузыри участников заменяем одним общим, как в истории на диске.
+  if (Array.isArray(envelope.batchUuids) && envelope.batchUuids.length > 1) {
+    if (applyBatchedUserEcho(tab, envelope, envelope.batchUuids)) return;
+    const batch = new Set(envelope.batchUuids);
+    tab.queued = tab.queued.filter((message) => !batch.has(message.id));
+    tab.messages = tab.messages.filter((message) => !batch.has(message.id));
+  }
   // Эхо нашего сообщения из stdin: CLI прислал его, когда реально дошел до
   // него в очереди - переносим пузырь из очереди в историю чата.
   if (envelope.uuid && releaseQueuedMessage(tab, envelope.uuid, envelope.origin)) {
@@ -545,7 +592,10 @@ function applyUserMessage(tab: SessionTab, envelope: UserMessageEnvelope): void 
     pushCompactSummary(tab, envelope.uuid ?? `compact-${Date.now()}`, compactSummary);
     return;
   }
-  if (envelope.uuid) {
+  // Синтетические и мета-события CLI (плейсхолдер картинки и т.п.) - не эхо
+  // реплики человека: пузырь отправителя для них не создаем. Дальше они
+  // проходят обычный разбор служебных текстов и не показываются.
+  if (envelope.uuid && envelope.isSynthetic !== true && envelope.isMeta !== true) {
     // Эхо сообщения, отправленного с другого устройства или вкладки:
     // показываем такой же пузырь, как у отправителя, с меткой устройства.
     const echo = foreignUserEcho(content);
@@ -580,6 +630,36 @@ function applyUserMessage(tab: SessionTab, envelope: UserMessageEnvelope): void 
     });
     finishSubagentRun(tab, raw.tool_use_id, raw.is_error === true);
   }
+}
+
+/**
+ * Склеенный кадр очереди: убирает отдельные пузыри и пузыри из очереди всех
+ * участников пачки и показывает один общий пузырь под uuid последнего.
+ * Возвращает false для служебных текстов, которые разбирает обычный путь.
+ */
+function applyBatchedUserEcho(
+  tab: SessionTab,
+  envelope: UserMessageEnvelope,
+  batchUuids: string[],
+): boolean {
+  const echo = foreignUserEcho(envelope.message?.content);
+  if (!echo || echo.kind !== "message") return false;
+  const batch = new Set(batchUuids);
+  tab.queued = tab.queued.filter((message) => !batch.has(message.id));
+  tab.messages = tab.messages.filter((message) => !batch.has(message.id));
+  tab.messages.push({
+    id: envelope.uuid ?? `batch-${Date.now()}`,
+    kind: "user",
+    text: echo.text,
+    images: echo.images,
+    origin: envelope.origin,
+    timestampMs: Date.now(),
+  });
+  if (tab.title === NEW_SESSION_TITLE) {
+    const title = deriveSessionTitle(echo.text);
+    if (title) tab.title = title;
+  }
+  return true;
 }
 
 /**
@@ -643,7 +723,9 @@ function foreignUserEcho(content: unknown): ForeignEcho | null {
     }
   }
   if (texts.length === 0 && images.length === 0) return null;
-  const text = texts.join("\n");
+  // Склеенный кадр очереди история разбирает с двойным переносом между
+  // блоками: держим живой пузырь таким же, чтобы текст не менялся после reload.
+  const text = texts.join("\n\n");
   if (texts.length > 0 && isServiceUserText(text)) return null;
   return { kind: "message", text, images: images.length > 0 ? images : undefined };
 }
@@ -677,6 +759,9 @@ function pushForeignUserEcho(
 function isServiceUserText(text: string): boolean {
   const trimmed = text.trimStart();
   if (trimmed.startsWith("<")) return true;
+  // Плейсхолдер уменьшенной картинки, которую CLI подкладывает модели после
+  // чтения большого скриншота: "[Image: original WxH, displayed at ...]".
+  if (trimmed.startsWith("[Image: original ")) return true;
   return (
     parseLocalCommandOutput(text) !== null ||
     parseInterruptMessage(text) !== null ||
@@ -1022,11 +1107,25 @@ function handleCommandEcho(tab: SessionTab, label: string): void {
       isSlashCommandInput(message.text) && normalizeCommandText(message.text) === normalized,
   );
   if (queuedIndex >= 0) tab.queued.splice(queuedIndex, 1);
-  tab.messages.push({
+  const command: DisplayMessage = {
     id: `command-${Date.now()}-${tab.messages.length}`,
     kind: "command",
     text: label,
-  });
+    timestampMs: Date.now(),
+  };
+  const last = tab.messages[tab.messages.length - 1];
+  if (normalized === "/compact") {
+    tab.messages.push(command);
+    // CLI в потоке присылает эхо /compact уже после резюме и вывода команды:
+    // чип встает на свое место перед блоком сжатия.
+    tab.messages = orderCompactBlock(tab.messages);
+  } else if (last?.kind === "command_output") {
+    // Вывод локальной команды CLI шлет раньше replay-эха: чип встает над
+    // своим выводом, как в истории и у отправителя.
+    tab.messages.splice(tab.messages.length - 1, 0, command);
+  } else {
+    tab.messages.push(command);
+  }
 }
 
 function finalizeThinking(tab: SessionTab): void {

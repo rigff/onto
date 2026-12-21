@@ -46,6 +46,7 @@ const tooltip = computed(() => {
   max-width: 240px;
   min-width: 0;
   flex-shrink: 0;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .tab:hover {
@@ -139,11 +140,19 @@ const tooltip = computed(() => {
   border-radius: 8px;
   padding: 2px;
   margin-right: 4px;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s ease;
 }
 
 .tab-close:hover {
   background: var(--hover-strong);
   color: var(--text);
+}
+
+.tab-close:active {
+  transform: scale(0.88);
 }
 
 @keyframes pulse {
@@ -180,6 +189,12 @@ const tooltip = computed(() => {
   .tab-close svg {
     width: 15px;
     height: 15px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-close:active {
+    transform: none;
   }
 }
 </style>

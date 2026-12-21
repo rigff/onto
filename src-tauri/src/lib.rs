@@ -3,6 +3,7 @@ mod commands;
 mod context;
 mod directory_browse;
 mod external_url;
+mod file_clipboard;
 mod file_manager;
 mod local_commands;
 mod message_origins;
@@ -80,6 +81,7 @@ pub fn run() {
             commands::start_session,
             commands::stop_session,
             commands::watch_session,
+            commands::unwatch_session,
             commands::workspace_tabs,
             commands::workspace_add_tab,
             commands::workspace_remove_tab,
@@ -100,6 +102,7 @@ pub fn run() {
             commands::remote_clients,
             commands::open_external_url,
             commands::open_in_explorer,
+            commands::copy_files_to_clipboard,
             commands::run_shell_command,
             commands::voice_models_catalog,
             commands::app_version,

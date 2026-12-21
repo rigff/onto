@@ -16,6 +16,9 @@
   --accent-soft: rgba(37, 99, 235, 0.1);
   --accent-glow: rgba(37, 99, 235, 0.3);
   --accent-border: rgba(37, 99, 235, 0.35);
+  /* Заливка акцентного действия и текст на ней: белый на #2563eb дает 5.17:1. */
+  --accent-fill: #2563eb;
+  --on-accent: #ffffff;
   --danger: #dc2626;
   --danger-soft: rgba(220, 38, 38, 0.1);
   --warning: #b45309;
@@ -76,6 +79,9 @@
   --accent-soft: rgba(59, 130, 246, 0.16);
   --accent-glow: rgba(59, 130, 246, 0.35);
   --accent-border: rgba(59, 130, 246, 0.4);
+  /* В темной теме заливка тоже #2563eb: белый текст на ней проходит AA. */
+  --accent-fill: #2563eb;
+  --on-accent: #ffffff;
   --danger: #f87171;
   --danger-soft: rgba(248, 113, 113, 0.14);
   --warning: #fbbf24;

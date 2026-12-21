@@ -22,6 +22,7 @@ const streamingThinkingMessage = computed<DisplayMessage | null>(() => {
     id: block.id,
     kind: "thinking",
     streaming: true,
+    timestampMs: block.startedAt,
     get text() {
       return block.text;
     },
@@ -56,7 +57,11 @@ const statusLabel = computed(() =>
     </div>
     <div class="subagent-entries">
       <template v-for="entry in entries" :key="entry.key">
-        <ActivityGroupCard v-if="entry.kind === 'activityGroup'" :items="entry.items" />
+        <ActivityGroupCard
+          v-if="entry.kind === 'activityGroup'"
+          :items="entry.items"
+          :live="entry.live"
+        />
         <ToolGroupCard v-else-if="entry.kind === 'toolGroup'" :items="entry.items" />
         <ToolUseCard
           v-else-if="entry.kind === 'toolCall'"

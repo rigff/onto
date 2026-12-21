@@ -164,6 +164,11 @@ async function reload(): Promise<void> {
   background: transparent;
   color: var(--text-faint);
   opacity: 0;
+  transition:
+    opacity 0.15s ease,
+    color 0.15s ease,
+    background-color 0.15s ease,
+    transform 0.12s ease;
 }
 
 .cwd-row:hover .open-cwd,
@@ -174,6 +179,10 @@ async function reload(): Promise<void> {
 .open-cwd:hover {
   color: var(--text);
   background: var(--hover-strong);
+}
+
+.open-cwd:active {
+  transform: scale(0.9);
 }
 
 .session-actions {
@@ -196,12 +205,22 @@ async function reload(): Promise<void> {
   border: 1px solid transparent;
   border-radius: 6px;
   color: var(--text-faint);
+  transition:
+    color 0.15s ease,
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    opacity 0.15s ease,
+    transform 0.12s ease;
 }
 
 .reload:hover:not(:disabled) {
   color: var(--text);
   background: var(--surface-high);
   border-color: var(--border);
+}
+
+.reload:not(:disabled):active {
+  transform: scale(0.9);
 }
 
 .reload:disabled {
@@ -255,6 +274,13 @@ async function reload(): Promise<void> {
   .open-cwd {
     width: 30px;
     height: 30px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .open-cwd:active,
+  .reload:not(:disabled):active {
+    transform: none;
   }
 }
 </style>

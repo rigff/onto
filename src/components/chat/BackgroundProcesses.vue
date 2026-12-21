@@ -124,6 +124,15 @@ function emptyLabel(): string {
   color: var(--text-faint);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+  transition:
+    color 0.15s ease,
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    transform 0.12s ease;
+}
+
+.bg-toggle:active {
+  transform: scale(0.94);
 }
 
 .bg-toggle:hover,
@@ -215,6 +224,7 @@ function emptyLabel(): string {
   background: transparent;
   color: var(--text-faint);
   font-size: 11px;
+  transition: color 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
 }
 
 .clear-finished:hover {
@@ -236,6 +246,7 @@ function emptyLabel(): string {
   background: transparent;
   color: var(--text-dim);
   font-size: 11px;
+  transition: color 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
 }
 
 .filter-chip:hover {
@@ -270,6 +281,12 @@ function emptyLabel(): string {
 @keyframes pulse {
   50% {
     opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bg-toggle:active {
+    transform: none;
   }
 }
 </style>

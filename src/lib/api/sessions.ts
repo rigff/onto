@@ -16,6 +16,8 @@ export function listSessions(limit: number): Promise<SessionMeta[]> {
 /** История сессии и контекст последнего вызова модели (для сессий с диска). */
 export interface SessionHistory {
   items: HistoryItem[];
+  /** Курсор для чтения более ранней страницы; нет - дочитано до начала. */
+  earlierOffset?: number;
   contextUsed?: number;
   contextModel?: string;
   contextInput?: number;
@@ -24,8 +26,8 @@ export interface SessionHistory {
 }
 
 /** История сессии для показа в чате при возобновлении. */
-export function sessionHistory(sessionId: string): Promise<SessionHistory> {
-  return call<SessionHistory>("session_history", { sessionId });
+export function sessionHistory(sessionId: string, beforeOffset?: number | null): Promise<SessionHistory> {
+  return call<SessionHistory>("session_history", { sessionId, beforeOffset: beforeOffset ?? null });
 }
 
 /** Удаляет транскрипт сессии с диска. */
@@ -54,6 +56,12 @@ export function startSession(
 /** Останавливает процесс сессии вместе с его дочерними процессами. */
 export function stopSession(sessionId: string): Promise<void> {
   return call<void>("stop_session", { sessionId });
+}
+
+/** Отписывает вкладку от событий сессии, не останавливая ее процесс:
+ *  закрытие вкладки не равно остановке сессии. */
+export function unwatchSession(sessionId: string): Promise<void> {
+  return call<void>("unwatch_session", { sessionId });
 }
 
 /**

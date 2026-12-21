@@ -36,7 +36,14 @@ export interface SubagentRun {
 
 /** Один элемент истории сессии, пришедший из бэкенда. */
 export type HistoryItem =
-  | ({ kind: "user"; text: string; images?: string[]; origin?: MessageOrigin } & HistoryTimestamps)
+  | ({
+      kind: "user";
+      text: string;
+      images?: string[];
+      origin?: MessageOrigin;
+      /** uuid строки транскрипта: по нему живое эхо совпадает с историей. */
+      uuid?: string;
+    } & HistoryTimestamps)
   | ({ kind: "assistant"; text: string } & HistoryTimestamps)
   | ({ kind: "command_output"; text: string } & HistoryTimestamps)
   | ({ kind: "compact_summary"; text: string; compactStats?: CompactStats } & HistoryTimestamps)
@@ -168,6 +175,8 @@ export interface SessionTab {
   running: boolean;
   busy: boolean;
   messages: DisplayMessage[];
+  /** Курсор более ранней истории с диска; null - дочитано до начала. */
+  historyOffset?: number | null;
   /** Отправленные во время хода сообщения: CLI обработает их после текущего. */
   queued: QueuedMessage[];
   /** Слеш-команды, уже показанные чипом; CLI-эхо не должно дублировать их. */
