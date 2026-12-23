@@ -1,6 +1,7 @@
-// Дымовой тест конвейера tinyasr вне приложения: проверяет, что wasm
-// инстанцируется с нашими импортами, модели грузятся, а стриминговая сессия
-// принимает аудио и отдает события. Запуск: node scripts/test-asr.mjs
+// Дымовой тест конвейера tinyasr v10 вне приложения: проверяет, что wasm
+// инстанцируется с нашими импортами, модели и tinylid грузятся, а
+// стриминговая сессия с одним языком принимает аудио и отдает события.
+// Запуск: node scripts/test-asr.mjs
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
@@ -10,6 +11,8 @@ const SCRIPT_DIR = fileURLToPath(new URL(".", import.meta.url));
 const PROJECT_ROOT = join(SCRIPT_DIR, "..");
 const MODELS_DIR = join(PROJECT_ROOT, ".tmp-models");
 const BASE_URL = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models";
+const BEAM = 1;
+const SESSION_ERROR_LENGTH = 512;
 
 mkdirSync(MODELS_DIR, { recursive: true });
 
@@ -51,7 +54,8 @@ const x = instance.exports;
 console.log("версия tinyasr:", x.tinyasr_version());
 const asr = await downloadIfMissing("en-ru-uk.tzf");
 const vad = await downloadIfMissing("silero_vad.onnx");
-console.log("модели:", asr.length, "и", vad.length, "байт");
+const lid = await downloadIfMissing("tinylid.bin");
+console.log("модели:", asr.length, ",", vad.length, "и", lid.length, "байт");
 
 const [asrPointer, asrLength] = writeBytes(x, asr);
 const [vadPointer, vadLength] = writeBytes(x, vad);
@@ -62,12 +66,28 @@ if (!models) {
   console.error("модель не загрузилась");
   process.exit(1);
 }
-console.log("chunk_ms:", x.tinyasr_chunk_ms(models), "языков в модели:", x.tinyasr_lang_count(models));
+const languages = [];
+for (let index = 0; index < x.tinyasr_lang_count(models); index += 1) {
+  languages.push(readCString(x, x.tinyasr_lang(models, index)));
+}
+console.log("chunk_ms:", x.tinyasr_chunk_ms(models), "языки модели:", languages.join(","));
 
-const [langsPointer] = writeCString(x, "ru,en");
-const [startLangPointer] = writeCString(x, "ru");
-const session = x.tinyasr_session_new(models, langsPointer, startLangPointer, x.tinyasr_clock(), 1, 0);
-console.log("session ptr:", session);
+// Одна сессия - ровно один язык; список языков теперь ошибка.
+const [langPointer, langLength] = writeCString(x, "ru");
+const sessionError = x.tinyasr_alloc(SESSION_ERROR_LENGTH);
+new Uint8Array(x.memory.buffer, sessionError, SESSION_ERROR_LENGTH)[0] = 0;
+const session = x.tinyasr_session_new(
+  models,
+  langPointer,
+  x.tinyasr_clock(),
+  BEAM,
+  0,
+  sessionError,
+  SESSION_ERROR_LENGTH,
+);
+console.log("session ptr:", session, "ошибка:", JSON.stringify(readCString(x, sessionError)));
+x.tinyasr_dealloc(sessionError, SESSION_ERROR_LENGTH);
+x.tinyasr_dealloc(langPointer, langLength);
 if (!session) {
   console.error("сессия не создалась");
   process.exit(1);
@@ -75,7 +95,7 @@ if (!session) {
 
 // Пять секунд тишины порциями по 640 семплов (40 мс).
 const silence = new Float32Array(640);
-for (let i = 0; i < 125; i += 1) {
+for (let index = 0; index < 125; index += 1) {
   const [pointer, length] = writeBytes(x, new Uint8Array(silence.buffer));
   const result = x.tinyasr_session_push(session, pointer, 640);
   x.tinyasr_dealloc(pointer, length);
@@ -84,5 +104,25 @@ for (let i = 0; i < 125; i += 1) {
 }
 console.log("finish events:", readCString(x, x.tinyasr_session_finish(session)));
 x.tinyasr_session_free(session);
+
+// tinylid: загрузка модели определения языка и предсказание на секунде тишины.
+const lidModelPointer = x.tinylid_alloc(lid.length);
+new Uint8Array(x.memory.buffer, lidModelPointer, lid.length).set(lid);
+const lidModel = x.tinylid_load(lidModelPointer, lid.length);
+x.tinylid_dealloc(lidModelPointer, lid.length);
+if (!lidModel) {
+  console.error("tinylid не загрузился");
+  process.exit(1);
+}
+const lidCount = x.tinylid_num_languages(lidModel);
+const sampleCount = 16000;
+const audioPointer = x.tinylid_alloc(sampleCount * 4);
+const probsPointer = x.tinylid_alloc(lidCount * 4);
+const predictCode = x.tinylid_predict(lidModel, audioPointer, sampleCount, 16000, 0, probsPointer);
+console.log("tinylid языков:", lidCount, "predict rc:", predictCode);
+x.tinylid_dealloc(audioPointer, sampleCount * 4);
+x.tinylid_dealloc(probsPointer, lidCount * 4);
+x.tinylid_free(lidModel);
+
 x.tinyasr_free(models);
 console.log("OK: конвейер работает");

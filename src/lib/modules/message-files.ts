@@ -257,22 +257,33 @@ function addMention(
   if (entry) entry.mentioned = true;
 }
 
-function collectMentionsInto(
-  target: Map<string, MessageFileEntry>,
-  text: string,
-  cwd: string | undefined,
-  knownByName: ReadonlyMap<string, string>,
-): void {
+interface MentionCandidate {
+  raw: string;
+  allowBare: boolean;
+}
+
+interface CachedMentions {
+  text: string;
+  items: MentionCandidate[];
+}
+
+/** Извлеченные из текста ответа кандидаты в файлы: regex-разбор длинных
+ *  ответов кэшируется по объекту сообщения, чтобы пересборка файлов на
+ *  каждое новое событие не пересканировала всю историю заново. */
+const mentionsCache = new WeakMap<DisplayMessage, CachedMentions>();
+
+function extractMentions(text: string): MentionCandidate[] {
   const withoutFences = text.replace(/```[\s\S]*?```/g, " ");
+  const items: MentionCandidate[] = [];
   let match: RegExpExecArray | null;
   const linkPattern = /!?\[[^\]]*\]\(([^)]+)\)/g;
   while ((match = linkPattern.exec(withoutFences)) !== null) {
     const targetText = (match[1] ?? "").trim().replace(/^<|>$/g, "").split(/\s+/)[0] ?? "";
-    addMention(target, targetText, cwd, true, knownByName);
+    items.push({ raw: targetText, allowBare: true });
   }
   const inlinePattern = /`([^`\n]+)`/g;
   while ((match = inlinePattern.exec(withoutFences)) !== null) {
-    addMention(target, match[1] ?? "", cwd, true, knownByName);
+    items.push({ raw: match[1] ?? "", allowBare: true });
   }
   const plain = withoutFences
     .replace(/!?\[[^\]]*\]\([^)]*\)/g, " ")
@@ -281,7 +292,25 @@ function collectMentionsInto(
   while ((match = wordPattern.exec(plain)) !== null) {
     const token = match[0] ?? "";
     if (!/[\\/]/.test(token)) continue;
-    addMention(target, token, cwd, false, knownByName);
+    items.push({ raw: token, allowBare: false });
+  }
+  return items;
+}
+
+function collectMentionsInto(
+  target: Map<string, MessageFileEntry>,
+  message: DisplayMessage,
+  cwd: string | undefined,
+  knownByName: ReadonlyMap<string, string>,
+): void {
+  const text = message.text;
+  let cached = mentionsCache.get(message);
+  if (!cached || cached.text !== text) {
+    cached = { text, items: extractMentions(text) };
+    mentionsCache.set(message, cached);
+  }
+  for (const candidate of cached.items) {
+    addMention(target, candidate.raw, cwd, candidate.allowBare, knownByName);
   }
 }
 
@@ -305,7 +334,7 @@ export function buildMessageFiles(messages: DisplayMessage[], cwd?: string): Map
     }
     if (message.kind !== "assistant") continue;
     const merged = new Map(pendingTools);
-    if (!message.isError) collectMentionsInto(merged, message.text, cwd, knownByName);
+    if (!message.isError) collectMentionsInto(merged, message, cwd, knownByName);
     if (!message.isError && merged.size > 0) result.set(message.id, [...merged.values()]);
     pendingTools = new Map();
   }

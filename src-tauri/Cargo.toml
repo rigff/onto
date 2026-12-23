@@ -1,6 +1,6 @@
 [package]
 name = "onto"
-version = "0.3.1"
+version = "0.3.2"
 description = "Onto - оболочка для сессий Claude Code с голосовым вводом"
 authors = ["rigff"]
 edition = "2021"

@@ -35,6 +35,11 @@ export function deleteSession(sessionId: string): Promise<void> {
   return call<void>("delete_session", { sessionId });
 }
 
+/** Общее ручное имя сессии: сохраняется на хосте и приходит всем устройствам. */
+export function renameSessionTitle(sessionId: string, title: string): Promise<void> {
+  return call<void>("rename_session", { sessionId, title });
+}
+
 /** Запускает процесс Claude для новой сессии либо возобновляет старую.
  *  События процесса приходят в обработчик onEvent: в окне Tauri это канал
  *  IPC, в браузере - общий WebSocket вкладки. */

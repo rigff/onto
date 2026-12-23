@@ -83,6 +83,8 @@ impl WebAccess {
         let ws_clients = Arc::new(WsClients::default());
         ctx.workspace
             .subscribe(Arc::new(events::WsWorkspaceSink::new(Arc::clone(&ws_clients))));
+        ctx.titles
+            .subscribe(Arc::new(events::WsSessionTitlesSink::new(Arc::clone(&ws_clients))));
         Self {
             config: Arc::new(SharedWebConfig::load(config_path)),
             ws_clients,

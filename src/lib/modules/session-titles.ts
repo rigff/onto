@@ -1,9 +1,11 @@
 // Заголовки сессий: короткое имя из первых слов первого сообщения и
 // ручные переименования, которые важнее любого автоматического имени.
+// Ручное имя ведет Claude Code записью custom-title в транскрипте; локальная
+// карта лишь зеркалит его для мгновенного отображения на всех устройствах.
 
 import { reactive } from "vue";
 
-const CUSTOM_TITLES_KEY = "onto.session-titles";
+const LEGACY_TITLES_KEY = "onto.session-titles";
 const TITLE_MAX_WORDS = 6;
 const TITLE_MAX_CHARS = 48;
 
@@ -11,7 +13,7 @@ export const NEW_SESSION_TITLE = "Новая сессия";
 /** Заглушка бэкенда, когда в транскрипте не нашлось ни текста, ни ai-title. */
 export const UNTITLED_SESSION = "Без названия";
 
-const customTitles = reactive<Record<string, string>>(loadCustomTitles());
+const customTitles = reactive<Record<string, string>>({});
 
 /** Ручное имя сессии, если пользователь его задавал. */
 export function customSessionTitle(sessionId: string): string | undefined {
@@ -23,15 +25,41 @@ export function sessionDisplayTitle(sessionId: string, fallback: string): string
   return customTitles[sessionId] ?? fallback;
 }
 
-/** Сохраняет ручное имя; пустая строка возвращает автоматический заголовок. */
+/** Зеркалит ручное имя с хоста; пустая строка убирает локальную запись. */
 export function setCustomSessionTitle(sessionId: string, title: string): void {
   const trimmed = title.trim();
-  if (trimmed) {
-    customTitles[sessionId] = trimmed;
-  } else {
-    delete customTitles[sessionId];
+  if (trimmed) customTitles[sessionId] = trimmed;
+  else delete customTitles[sessionId];
+}
+
+/** Сверяет зеркало с авторитетным списком хоста: сервер главнее локальной копии. */
+export function reconcileCustomTitles(entries: { id: string; title: string }[]): void {
+  for (const entry of entries) {
+    if (entry.title && customTitles[entry.id] && customTitles[entry.id] !== entry.title) {
+      customTitles[entry.id] = entry.title;
+    }
   }
-  persistCustomTitles();
+}
+
+/**
+ * Старые локальные имена из localStorage: один раз забираем их, чтобы
+ * переслать на хост и не потерять имена, данные до общего хранилища.
+ */
+export function takeLegacyCustomTitles(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(LEGACY_TITLES_KEY);
+    if (!raw) return {};
+    localStorage.removeItem(LEGACY_TITLES_KEY);
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const result: Record<string, string> = {};
+    for (const [sessionId, title] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof title === "string" && title.trim().length > 0) result[sessionId] = title.trim();
+    }
+    return result;
+  } catch {
+    return {};
+  }
 }
 
 /** Короткое имя из первых слов сообщения; null, если текста нет. */
@@ -52,26 +80,4 @@ export function deriveSessionTitle(text: string): string | null {
   if (picked.length === 0) return normalized.slice(0, TITLE_MAX_CHARS);
   const joined = picked.join(" ").replace(/[,;:.!?-]+$/u, "");
   return picked.length < words.length ? `${joined}...` : joined;
-}
-
-function loadCustomTitles(): Record<string, string> {
-  try {
-    const raw = JSON.parse(localStorage.getItem(CUSTOM_TITLES_KEY) ?? "null") as unknown;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-    const result: Record<string, string> = {};
-    for (const [sessionId, title] of Object.entries(raw as Record<string, unknown>)) {
-      if (typeof title === "string" && title.trim().length > 0) result[sessionId] = title;
-    }
-    return result;
-  } catch {
-    return {};
-  }
-}
-
-function persistCustomTitles(): void {
-  try {
-    localStorage.setItem(CUSTOM_TITLES_KEY, JSON.stringify(customTitles));
-  } catch {
-    // Переполнение хранилища не критично: имена останутся до перезапуска.
-  }
 }

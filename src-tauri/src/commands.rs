@@ -29,6 +29,16 @@ pub async fn list_sessions(limit: usize) -> Result<Vec<SessionMeta>, String> {
         .map_err(|error| error.to_string())?
 }
 
+/// Ручное имя сессии с любого устройства через механизм Claude Code.
+#[tauri::command]
+pub fn rename_session(
+    ctx: State<'_, Arc<AppContext>>,
+    session_id: String,
+    title: String,
+) -> Result<(), String> {
+    ctx.rename_session(&session_id, &title)
+}
+
 #[tauri::command]
 pub async fn session_history(
     ctx: State<'_, Arc<AppContext>>,

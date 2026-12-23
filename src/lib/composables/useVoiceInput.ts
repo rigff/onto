@@ -14,6 +14,8 @@ export const voiceCaptureAvailable =
     window.isSecureContext &&
     typeof navigator.mediaDevices?.getUserMedia === "function");
 const INSECURE_VOICE_ERROR = "Голосовой ввод доступен только по HTTPS (или на localhost)";
+// Ошибка голосового ввода не должна залипать в поле ввода навсегда.
+const ERROR_VISIBLE_MS = 5000;
 
 /**
  * Ворклет ресемплинга микрофона в 16 кГц моно. Грузится из Blob, потому что
@@ -95,7 +97,25 @@ export function useVoiceInput() {
   // слова не дребезжат, хотя распознавание по-прежнему идет чанками по 40 мс.
   let transcriptTimer: number | undefined;
   let latestTranscript = "";
+  let errorTimer: number | undefined;
   const TRANSCRIPT_UI_INTERVAL_MS = 90;
+
+  function showError(message: string): void {
+    errorMessage.value = message;
+    if (errorTimer !== undefined) window.clearTimeout(errorTimer);
+    errorTimer = window.setTimeout(() => {
+      errorTimer = undefined;
+      errorMessage.value = null;
+    }, ERROR_VISIBLE_MS);
+  }
+
+  function clearError(): void {
+    if (errorTimer !== undefined) {
+      window.clearTimeout(errorTimer);
+      errorTimer = undefined;
+    }
+    errorMessage.value = null;
+  }
 
   function clearTranscriptTimer(): void {
     if (transcriptTimer === undefined) return;
@@ -111,9 +131,9 @@ export function useVoiceInput() {
 
   async function start(onDone: (text: string) => void): Promise<void> {
     if (recording.value || preparing.value) return;
-    errorMessage.value = null;
+    clearError();
     if (!voiceCaptureAvailable) {
-      errorMessage.value = INSECURE_VOICE_ERROR;
+      showError(INSECURE_VOICE_ERROR);
       return;
     }
     // Прошлый транскрипт не должен мелькать или вернуться в поле ввода.
@@ -169,7 +189,7 @@ export function useVoiceInput() {
       startLevelLoop();
     } catch (error) {
       preparing.value = false;
-      errorMessage.value = describeError(error);
+      showError(describeError(error));
       cleanup();
     }
   }

@@ -3,10 +3,12 @@ import { ref } from "vue";
 import type { VoiceModelEntry, VoiceModelStatus } from "../api/voice";
 
 const VOICE_MODEL_STORAGE_KEY = "onto.voice-model";
+const VOICE_LANGUAGE_STORAGE_KEY = "onto.voice-language";
 
 /** Модель по умолчанию: с нее начинается приложение. */
 export const DEFAULT_VOICE_MODEL = "en-ru-uk";
 export const VAD_MODEL_FILE = "silero_vad.onnx";
+export const TINYLID_MODEL_FILE = "tinylid.bin";
 
 /** Русские названия языков tinyasr: подпись строки модели и поиск по языку. */
 const LANGUAGE_NAMES: Record<string, string> = {
@@ -116,15 +118,34 @@ export function describeVoiceModelLanguages(code: string): string {
 }
 
 /**
- * Языки для движка: модель распознает только свои языки, а русский ставим
- * первым, если он есть, - с него начинается распознавание.
+ * Код языка модели по ответу tinylid: точное совпадение без регистра, иначе
+ * вариант с тем же базовым кодом до дефиса или подчеркивания.
  */
-export function engineLanguagesForModel(code: string): { langs: string; startLang: string } {
-  const codes = modelLanguageCodes(code);
-  const ordered = codes.includes("ru")
-    ? ["ru", ...codes.filter((language) => language !== "ru")]
-    : codes;
-  return { langs: ordered.join(","), startLang: ordered[0] ?? "en" };
+export function matchModelLanguage(modelLanguages: string[], detected: string): string | null {
+  const needle = normalizeLanguageCode(detected);
+  const exact = modelLanguages.find((language) => normalizeLanguageCode(language) === needle);
+  if (exact) return exact;
+  const detectedBase = needle.split("-")[0] ?? "";
+  return modelLanguages.find((language) => normalizeLanguageCode(language).split("-")[0] === detectedBase) ?? null;
+}
+
+function normalizeLanguageCode(code: string): string {
+  return code.toLowerCase().replace(/_/g, "-");
+}
+
+/** Стартовый язык диктовки: запомненный tinylid, иначе русский, иначе первый язык модели. */
+export function pickStartLanguage(modelLanguages: string[]): string {
+  const stored = localStorage.getItem(VOICE_LANGUAGE_STORAGE_KEY);
+  const remembered = stored ? matchModelLanguage(modelLanguages, stored) : null;
+  if (remembered) return remembered;
+  const russian = matchModelLanguage(modelLanguages, "ru");
+  if (russian) return russian;
+  return modelLanguages[0] ?? "en";
+}
+
+/** Запоминает язык, уверенно определенный tinylid, для следующей диктовки. */
+export function saveVoiceLanguage(language: string): void {
+  localStorage.setItem(VOICE_LANGUAGE_STORAGE_KEY, language);
 }
 
 /** Размер архива модели в мегабайтах; пустая строка - размер неизвестен. */

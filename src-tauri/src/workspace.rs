@@ -1,8 +1,7 @@
 //! Рабочее пространство хоста: список закрепленных вкладок окна на основной
-//! машине. Хранится в app_data/workspace.json; изменение меняет только окно
-//! хоста, а подключенные веб-клиенты получают список только на чтение:
-//! что открыто на локальной машине, то видят и клиенты, но их действия
-//! список не меняют.
+//! машине. Хранится в app_data/workspace.json; все устройства видят один и
+//! тот же список, а новая сессия, начатая с телефона, добавляет в него свою
+//! вкладку через веб-API.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -89,11 +88,16 @@ impl Workspace {
         if title.is_empty() {
             return Err("Пустое имя вкладки".to_string());
         }
-        self.mutate(|tabs| {
-            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
-                tab.title = title.to_string();
-            }
-        })
+        let _guard = self.change.lock().unwrap();
+        let mut updated = self.snapshot();
+        let Some(tab) = updated.iter_mut().find(|tab| tab.id == id) else {
+            return Ok(updated);
+        };
+        if tab.title == title {
+            return Ok(updated);
+        }
+        tab.title = title.to_string();
+        self.commit(updated)
     }
 
     /// Полная замена списка: переезд вкладок окна из старого localStorage.

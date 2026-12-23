@@ -45,14 +45,16 @@ console.log("tinyasr_load:", Math.round(performance.now() - t), "ms, err:", JSON
 if (!models) process.exit(1);
 
 t = performance.now();
-const [langsP] = writeCString(x, "ru,en");
-const [startP] = writeCString(x, "ru");
-const s1 = x.tinyasr_session_new(models, langsP, startP, x.tinyasr_clock(), 1, 0);
-console.log("session_new (1-я):", Math.round(performance.now() - t), "ms");
+// Сессия v10 принимает ровно один язык, ошибка возвращается в буфере.
+const [langP, langL] = writeCString(x, "ru");
+const sessionErrP = x.tinyasr_alloc(512);
+new Uint8Array(x.memory.buffer, sessionErrP, 512)[0] = 0;
+const s1 = x.tinyasr_session_new(models, langP, x.tinyasr_clock(), 1, 0, sessionErrP, 512);
+console.log("session_new (1-я):", Math.round(performance.now() - t), "ms, err:", JSON.stringify(readCString(x, sessionErrP)));
 x.tinyasr_session_free(s1);
 
 t = performance.now();
-const s2 = x.tinyasr_session_new(models, langsP, startP, x.tinyasr_clock(), 1, 0);
+const s2 = x.tinyasr_session_new(models, langP, x.tinyasr_clock(), 1, 0, sessionErrP, 512);
 console.log("session_new (2-я):", Math.round(performance.now() - t), "ms");
 
 const speech = new Float32Array(readFileSync(speechPath).buffer.slice(0));
@@ -79,6 +81,8 @@ for (let offset = 0; offset + 640 <= speech.length; offset += 640) {
 }
 const pushTotal = performance.now() - pushStart;
 x.tinyasr_session_free(s2);
+x.tinyasr_dealloc(sessionErrP, 512);
+x.tinyasr_dealloc(langP, langL);
 const slowChunks = pushTimes.map((ms, i) => ({ i, ms })).filter((c) => c.ms > 50);
 pushTimes.sort((a, b) => a - b);
 console.log("push всего:", Math.round(pushTotal), "ms на", (speech.length / 16000).toFixed(2), "с аудио (RTF", (pushTotal / 1000 / (speech.length / 16000)).toFixed(2) + ")");

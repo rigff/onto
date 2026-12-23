@@ -35,6 +35,9 @@ import { marked, type Tokens } from "marked";
 
 const CACHE_LIMIT = 256;
 const CACHE_MAX_TEXT_CHARS = 50_000;
+// Бюджет памяти кэша HTML: сотни больших ответов не должны оседать в heap
+// на весь долгий аптайм окна.
+const CACHE_MAX_HTML_CHARS = 2_000_000;
 // Огромные куски кода не подсвечиваем: разбор на главном потоке того не стоит.
 const MAX_HIGHLIGHT_CHARS = 20_000;
 const AUTO_HIGHLIGHT_MAX_CHARS = 4_000;
@@ -153,6 +156,16 @@ marked.use({
 });
 
 const cache = new Map<string, string>();
+let cacheHtmlChars = 0;
+
+function trimCache(): void {
+  while (cache.size > CACHE_LIMIT || cacheHtmlChars > CACHE_MAX_HTML_CHARS) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) return;
+    cacheHtmlChars -= cache.get(oldest)?.length ?? 0;
+    cache.delete(oldest);
+  }
+}
 
 /** Markdown в безопасный HTML; результат кэшируется по исходному тексту. */
 export function renderMarkdown(text: string): string {
@@ -166,10 +179,8 @@ export function renderMarkdown(text: string): string {
   }
   const html = renderFresh(text);
   cache.set(text, html);
-  if (cache.size > CACHE_LIMIT) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
+  cacheHtmlChars += html.length;
+  trimCache();
   return html;
 }
 

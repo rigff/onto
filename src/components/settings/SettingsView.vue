@@ -3,6 +3,7 @@ import { onMounted, ref } from "vue";
 
 import { appVersion } from "../../lib/api/app";
 import ThemeSection from "./ThemeSection.vue";
+import VisualSection from "./VisualSection.vue";
 import ActivitySection from "./ActivitySection.vue";
 import MessageFilesSection from "./MessageFilesSection.vue";
 import StatusBarSection from "./StatusBarSection.vue";
@@ -33,6 +34,7 @@ onMounted(() => {
     <div class="settings-body">
       <div class="settings-content">
         <ThemeSection />
+        <VisualSection />
         <ActivitySection />
         <MessageFilesSection />
         <StatusBarSection />

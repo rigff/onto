@@ -57,6 +57,13 @@ struct SessionIdArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RenameArgs {
+    session_id: String,
+    title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SessionHistoryArgs {
     session_id: String,
     #[serde(default)]
@@ -67,6 +74,12 @@ struct SessionHistoryArgs {
 #[serde(rename_all = "camelCase")]
 struct StartArgs {
     request: SessionStartRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddTabArgs {
+    tab: crate::workspace::WorkspaceTab,
 }
 
 #[derive(Deserialize)]
@@ -208,6 +221,11 @@ async fn dispatch(
             ctx.manager.stop_process(&session_id);
             to_json(blocking(move || session_store::delete_session(&session_id)).await?)
         }
+        "rename_session" => {
+            let args: RenameArgs = parse_args(args)?;
+            ctx.rename_session(&args.session_id, &args.title)?;
+            to_json(())
+        }
         "start_session" => {
             let args: StartArgs = parse_args(args)?;
             // События сессии уходят в WebSocket этой вкладки: он должен быть
@@ -255,9 +273,13 @@ async fn dispatch(
             ctx.manager.unwatch(&args.session_id, &ws_subscriber_id(&client));
             to_json(())
         }
-        // Рабочее пространство ведет окно на основной машине: веб-клиенты
-        // получают список только на чтение и не меняют вкладки хоста.
+        // Рабочее пространство хранит хост, но новая сессия с телефона тоже
+        // добавляет свою вкладку, иначе основная машина ее не увидит.
         "workspace_tabs" => to_json(ctx.workspace.snapshot()),
+        "workspace_add_tab" => {
+            let args: AddTabArgs = parse_args(args)?;
+            to_json(ctx.workspace.add(args.tab)?)
+        }
         "live_sessions" => to_json(ctx.manager.live_sessions()),
         "remote_clients" => to_json(ctx.remote_clients.snapshot()),
         "send_user_message" => {

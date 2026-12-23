@@ -35,6 +35,7 @@ const FALLBACK_COMMANDS: CommandSuggestion[] = [
   { name: "/model", description: "Сменить модель", argumentHint: "" },
   { name: "/permissions", description: "Настройки разрешений", argumentHint: "" },
   { name: "/plan", description: "Режим планирования", argumentHint: "" },
+  { name: "/rename", description: "Переименовать сессию", argumentHint: "<имя>" },
   { name: "/review", description: "Ревью изменений", argumentHint: "" },
   { name: "/usage", description: "Лимиты и использование", argumentHint: "" },
 ];
@@ -61,6 +62,8 @@ export function isSlashCommandInput(text: string): boolean {
   if (!trimmed.startsWith("/") || trimmed.includes("\n")) return false;
   const token = trimmed.split(/\s/, 1)[0] ?? "";
   if (token.length < 2) return false;
+  // /rename всегда уходит в Claude Code: он сам ведет имя сессии.
+  if (token === "/rename") return true;
   const catalog = commandCatalog.value;
   if (catalog.length === 0) return /^\/[A-Za-z0-9_:-]+$/.test(token);
   return catalog.some((command) => command.name === token);
@@ -79,7 +82,7 @@ export interface LocalSlashCommand {
 }
 
 // Команды, которые Onto выполняет сама, не ставя в очередь CLI.
-const LOCAL_COMMAND_NAMES: ReadonlySet<string> = new Set(["/model", "/context", "/rename"]);
+const LOCAL_COMMAND_NAMES: ReadonlySet<string> = new Set(["/model", "/context"]);
 
 /** Разбор ввода локальной слеш-команды; null для всего остального. */
 export function parseLocalSlashCommand(text: string): LocalSlashCommand | null {
@@ -99,7 +102,13 @@ export function applyInitializeResponse(requestId: string | undefined, payload: 
   applyInitializeModels(data?.models);
   const commands = data?.commands;
   if (!Array.isArray(commands) || commands.length === 0) return;
-  commandCatalog.value = commands.map(toSuggestion);
+  const next = commands.map(toSuggestion);
+  // /rename ведет сам Claude Code; подсказка должна быть даже в урезанном каталоге.
+  if (!next.some((command) => command.name === "/rename")) {
+    const rename = FALLBACK_COMMANDS.find((command) => command.name === "/rename");
+    if (rename) next.push(rename);
+  }
+  commandCatalog.value = next;
   try {
     localStorage.setItem(CACHE_KEY, JSON.stringify(commandCatalog.value));
   } catch {

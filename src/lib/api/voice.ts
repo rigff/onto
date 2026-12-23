@@ -5,6 +5,8 @@ import { fetchModelBytes } from "./transport";
 export interface VoiceModelStatus {
   modelsDir: string;
   vadReady: boolean;
+  /** Модель определения языка tinylid.bin на диске. */
+  lidReady: boolean;
   /** Коды скачанных моделей (файлы <код>.tzf). */
   installed: string[];
 }

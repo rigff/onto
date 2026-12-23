@@ -5,3 +5,7 @@ src-tauri/gen
 .tmp-*
 release
 dev-run.log
+
+DESIGN.md
+PRODUCT.md
+.impeccable/

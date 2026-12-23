@@ -34,6 +34,13 @@ const openListeners = new Set<() => void>();
 /** Слушатель общего списка вкладок (последний зарегистрированный). */
 type WorkspaceListener = (tabs: WorkspaceTab[]) => void;
 let workspaceListener: WorkspaceListener | null = null;
+/** Изменение общего имени сессии: одинаково для окна и веб-клиентов. */
+export interface SessionTitleChange {
+  id: string;
+  title: string;
+}
+type SessionTitleListener = (change: SessionTitleChange) => void;
+let sessionTitleListener: SessionTitleListener | null = null;
 
 let socket: WebSocket | null = null;
 let socketReadyPromise: Promise<void> | null = null;
@@ -42,6 +49,8 @@ let rejectReady: ((error: Error) => void) | null = null;
 let reconnectTimer: number | undefined;
 let reconnectDelayMs = RECONNECT_MIN_MS;
 let reloadingForAuth = false;
+/** Дольше этого вкладка пробыла в фоне - сокету пора переподключиться. */
+const FORCE_RECONNECT_HIDDEN_MS = 5000;
 
 /** Сессия входа истекла (код перевыпущен, cookie удалена): к экрану входа. */
 function expireSession(): void {
@@ -116,7 +125,16 @@ export async function watchSessionTransport(
   }
   await ensureEventSocket();
   sessionHandlers.set(sessionId, onEvent);
-  await webRpc<void>("watch_session", { sessionId });
+  try {
+    await webRpc<void>("watch_session", { sessionId });
+  } catch (error) {
+    // Подписка не состоялась: не оставляем обработчик, иначе он выглядит
+    // живым, а сервер о нем не знает. Повторную подписку сделает ретрай.
+    if (sessionHandlers.get(sessionId) === onEvent) {
+      sessionHandlers.delete(sessionId);
+    }
+    throw error;
+  }
 }
 
 /** Подписка на общий список вкладок: окну Tauri событие шлет бэкенд,
@@ -140,6 +158,30 @@ export function onWorkspaceTabs(listener: WorkspaceListener): () => void {
     disposed = true;
     unlisten?.();
     if (workspaceListener === listener) workspaceListener = null;
+  };
+}
+
+/** Подписка на изменения общих имен сессий: окну событие шлет бэкенд,
+ *  браузеру - сообщение WebSocket. Возвращает функцию отписки. */
+export function onSessionTitleChanged(listener: SessionTitleListener): () => void {
+  sessionTitleListener = listener;
+  if (!isTauri()) {
+    return () => {
+      if (sessionTitleListener === listener) sessionTitleListener = null;
+    };
+  }
+  let disposed = false;
+  let unlisten: (() => void) | null = null;
+  void listen<SessionTitleChange>("session-title-changed", (event) => {
+    if (!disposed) listener(event.payload);
+  }).then((stop) => {
+    if (disposed) stop();
+    else unlisten = stop;
+  });
+  return () => {
+    disposed = true;
+    unlisten?.();
+    if (sessionTitleListener === listener) sessionTitleListener = null;
   };
 }
 
@@ -229,9 +271,27 @@ export function onEventSocketOpen(listener: () => void): () => void {
 export function initEventSocket(): void {
   if (isTauri()) return;
   if (!socket) connectSocket();
-  window.addEventListener("online", retryNow);
+  window.addEventListener("online", () => {
+    // Сменилась сеть (Wi-Fi и мобильная): старый сокет мог остаться
+    // полуживым, поэтому переподключаемся, а не ждем обрыва.
+    if (socket && socket.readyState === WebSocket.OPEN) reconnectSocketNow();
+    else retryNow();
+  });
+  let hiddenAt = 0;
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) retryNow();
+    if (document.hidden) {
+      hiddenAt = Date.now();
+      return;
+    }
+    const hiddenMs = hiddenAt === 0 ? 0 : Date.now() - hiddenAt;
+    hiddenAt = 0;
+    if (hiddenMs >= FORCE_RECONNECT_HIDDEN_MS && socket?.readyState === WebSocket.OPEN) {
+      // После сна вкладки сокет мог не заметить обрыв: переподключаемся,
+      // а на открытии клиенты догонят пропущенное (resyncAfterReconnect).
+      reconnectSocketNow();
+      return;
+    }
+    retryNow();
   });
 }
 
@@ -243,6 +303,11 @@ function socketUrl(): string {
 /** Сообщение сокета с общим списком вкладок (в отличие от события сессии). */
 function isWorkspaceMessage(message: unknown): message is { workspace: WorkspaceTab[] } {
   return typeof message === "object" && message !== null && "workspace" in message;
+}
+
+/** Сообщение сокета с новым общим именем сессии. */
+function isSessionTitleMessage(message: unknown): message is { sessionTitle: SessionTitleChange } {
+  return typeof message === "object" && message !== null && "sessionTitle" in message;
 }
 
 function connectSocket(): void {
@@ -271,20 +336,47 @@ function connectSocket(): void {
       workspaceListener?.(message.workspace);
       return;
     }
+    if (isSessionTitleMessage(message)) {
+      sessionTitleListener?.(message.sessionTitle);
+      return;
+    }
     const envelope = message as SessionEventEnvelope;
     sessionHandlers.get(envelope.sessionId)?.(envelope);
   };
-  current.onclose = () => {
-    if (socket !== current) return;
-    socket = null;
-    eventSocketConnected.value = false;
-    const reject = rejectReady;
-    resolveReady = null;
-    rejectReady = null;
-    socketReadyPromise = null;
-    reject?.(new Error("Нет соединения с сервером"));
-    scheduleReconnect();
-  };
+  current.onclose = () => handleSocketClosed(current);
+}
+
+function handleSocketClosed(closed: WebSocket): void {
+  if (socket !== closed) return;
+  socket = null;
+  eventSocketConnected.value = false;
+  const reject = rejectReady;
+  resolveReady = null;
+  rejectReady = null;
+  socketReadyPromise = null;
+  reject?.(new Error("Нет соединения с сервером"));
+  scheduleReconnect();
+}
+
+/** Принудительно заменяет сокет новым: старый мог зависнуть полуживым. */
+function reconnectSocketNow(): void {
+  if (isTauri()) return;
+  const previous = socket;
+  socket = null;
+  socketReadyPromise = null;
+  const reject = rejectReady;
+  resolveReady = null;
+  rejectReady = null;
+  reject?.(new Error("Переподключение к серверу"));
+  if (previous) {
+    try {
+      previous.close();
+    } catch {
+      // Соединение уже закрыто: новый сокет все равно откроется.
+    }
+  }
+  reconnectDelayMs = RECONNECT_MIN_MS;
+  connectSocket();
 }
 
 function scheduleReconnect(): void {

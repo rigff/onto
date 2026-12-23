@@ -319,6 +319,9 @@ watch(
       scheduleScrollToBottom();
       return;
     }
+    // Лента следует за хвостом: окно записей сдвигается, иначе за один
+    // долгий ход в DOM копились бы все новые записи без ограничения.
+    if (appended && stickToBottom.value) resetToTail();
     if (autoScrollEnabled.value && stickToBottom.value) {
       scheduleScrollToBottom();
     }

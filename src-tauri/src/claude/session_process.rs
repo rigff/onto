@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tauri::ipc::Channel;
 
 use super::permissions::PendingPermissions;
@@ -300,13 +300,44 @@ impl SessionProcessManager {
         images: &[ImageAttachment],
         origin: Option<MessageOrigin>,
     ) -> Result<(), String> {
-        if let Some(origin) = origin {
-            self.origins.record(uuid, origin);
+        if let Some(origin) = origin.as_ref() {
+            self.origins.record(uuid, origin.clone());
         }
         let frame = protocol::user_message(uuid, text, images);
         self.write_frame(session_id, &frame)?;
         self.mark_turn_sent(session_id, uuid, &frame);
+        self.announce_message_sent(session_id, uuid, &frame, origin.as_ref());
         Ok(())
+    }
+
+    /// Сразу рассылает всем подписчикам принятое сообщение: остальные
+    /// устройства не должны ждать эха CLI, которое приходит только когда
+    /// очередь дойдет до сообщения. Слеш-команды и служебные тексты не
+    /// рассылаем: у них свой разбор эха и служебных уведомлений.
+    fn announce_message_sent(
+        &self,
+        session_id: &str,
+        uuid: &str,
+        frame: &Value,
+        origin: Option<&MessageOrigin>,
+    ) {
+        if !is_plain_user_message(frame) {
+            return;
+        }
+        let mut data = json!({
+            "type": "user",
+            "uuid": uuid,
+            "accepted": true,
+            "message": frame.get("message").cloned().unwrap_or(Value::Null),
+        });
+        if let (Some(object), Some(origin)) = (data.as_object_mut(), origin) {
+            if let Ok(value) = serde_json::to_value(origin) {
+                object.insert("origin".to_string(), value);
+            }
+        }
+        let payload = json!({ "kind": "user", "data": data });
+        self.bus_for(session_id)
+            .send(SessionEvent { session_id: session_id.to_string(), payload });
     }
 
     /// Отмечает отправленный ход: результат придет отдельным событием.
@@ -366,6 +397,17 @@ impl SessionProcessManager {
                 object.insert("batchUuids".to_string(), value);
             }
         }
+    }
+
+    /// Есть ли у сессии живой процесс Claude.
+    pub fn is_live(&self, session_id: &str) -> bool {
+        self.sessions.lock().unwrap().contains_key(session_id)
+    }
+
+    /// Отправляет служебную слеш-команду CLI (например, /rename) из интерфейса.
+    pub fn send_slash_command(&self, session_id: &str, command: &str) -> Result<(), String> {
+        let uuid = new_command_uuid();
+        self.send_message(session_id, &uuid, command, &[], None)
     }
 
     /// Живые процессы с их ходами: переживают перезагрузку окна приложения.
@@ -534,6 +576,57 @@ impl SessionProcessManager {
             .and_then(|_| session.stdin.flush())
             .map_err(|error| format!("Запись в claude не удалась: {error}"))
     }
+}
+
+/// Обычное сообщение пользователя (текст и/или картинки), а не слеш-команда
+/// и не служебный контекст в угловых скобках: только такие рассылаются
+/// остальным устройствам сразу при отправке.
+fn is_plain_user_message(frame: &Value) -> bool {
+    let Some(blocks) = frame
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let mut text = String::new();
+    let mut has_image = false;
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => text.push_str(block.get("text").and_then(Value::as_str).unwrap_or_default()),
+            Some("image") => has_image = true,
+            _ => {}
+        }
+    }
+    if text.is_empty() && !has_image {
+        return false;
+    }
+    let trimmed = text.trim_start();
+    !trimmed.starts_with('/') && !trimmed.starts_with('<')
+}
+
+/// UUID для служебной команды интерфейса: тем же путем, что и сообщения.
+fn new_command_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        bytes[..8].copy_from_slice(&nanos.to_le_bytes());
+        bytes[8..].copy_from_slice(&nanos.rotate_left(29).to_le_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
 }
 
 fn now_millis() -> i64 {
@@ -755,5 +848,45 @@ mod tests {
         let rewritten = text_content("<command-name>/context</command-name>");
         assert_eq!(pending.register_echo("cmd", &rewritten), None);
         assert!(!pending.finish_turn());
+    }
+
+    #[test]
+    fn only_plain_messages_are_announced_immediately() {
+        let plain = protocol::user_message("u-1", "Привет", &[]);
+        assert!(is_plain_user_message(&plain));
+        let command = protocol::user_message("u-2", "/model sonnet", &[]);
+        assert!(!is_plain_user_message(&command));
+        let service = protocol::user_message("u-3", "<shell-command>ls</shell-command>", &[]);
+        assert!(!is_plain_user_message(&service));
+        let image_only = protocol::user_message(
+            "u-4",
+            "",
+            &[ImageAttachment { media_type: "image/png".into(), data: "AAAA".into() }],
+        );
+        assert!(is_plain_user_message(&image_only));
+    }
+
+    #[test]
+    fn accepted_message_reaches_all_devices_with_origin() {
+        struct CollectSink(Arc<Mutex<Vec<Value>>>);
+        impl SessionEventSink for CollectSink {
+            fn send(&self, event: SessionEvent) -> bool {
+                self.0.lock().unwrap().push(event.payload);
+                true
+            }
+        }
+        let manager = SessionProcessManager::default();
+        let payloads = Arc::new(Mutex::new(Vec::new()));
+        manager.watch("session-1", "tauri:main".into(), Arc::new(CollectSink(payloads.clone())));
+        let frame = protocol::user_message("u-1", "Привет с телефона", &[]);
+        let origin = MessageOrigin { ip: "192.168.0.5".into(), user_agent: "Chrome".into() };
+        manager.announce_message_sent("session-1", "u-1", &frame, Some(&origin));
+        let delivered = payloads.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0]["kind"], "user");
+        assert_eq!(delivered[0]["data"]["accepted"], true);
+        assert_eq!(delivered[0]["data"]["uuid"], "u-1");
+        assert_eq!(delivered[0]["data"]["origin"]["ip"], "192.168.0.5");
+        assert_eq!(delivered[0]["data"]["message"]["content"][0]["text"], "Привет с телефона");
     }
 }

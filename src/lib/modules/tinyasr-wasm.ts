@@ -3,82 +3,13 @@
 // страница: вложенные воркеры в Chromium не работают), иначе откат на
 // однопоточную relaxed-SIMD сборку. Бинарники - dkaraush/tinyasr (web/).
 
+import { HELPER_SOURCE, type HelperSpawner, type HelperSpawnRequest, type TinyAsrExports } from "./tinyasr-api";
+
+export { HELPER_SOURCE, type HelperSpawner, type HelperSpawnRequest, type TinyAsrExports };
+
 const VENDOR_DIR = "/vendor";
 const MAX_THREADS = 4;
 const SPIN_LIMIT = 2000;
-
-/** Экспорты wasm-модуля; указатели и длины представлены числами. */
-export interface TinyAsrExports {
-  memory: WebAssembly.Memory;
-  tinyasr_alloc(size: number): number;
-  tinyasr_dealloc(pointer: number, size: number): void;
-  tinyasr_load(
-    asrPointer: number,
-    asrLength: number,
-    vadPointer: number,
-    vadLength: number,
-    errorPointer: number,
-    errorLength: number,
-  ): number;
-  tinyasr_session_new(
-    modelsPointer: number,
-    langsPointer: number,
-    startLangPointer: number,
-    clock: number,
-    beam: number,
-    lowCpu: number,
-  ): number;
-  tinyasr_session_push(sessionPointer: number, pcmPointer: number, sampleCount: number): number;
-  tinyasr_session_finish(sessionPointer: number): number;
-  tinyasr_session_free(sessionPointer: number): void;
-  tinyasr_free(modelsPointer: number): void;
-  tinyasr_clock(): number;
-  tinyasr_chunk_ms(modelsPointer: number): number;
-  tinyasr_set_parallel_for(modelsPointer: number, parallelFor: number, user: number, threads: number): void;
-  tinyasr_web_parallel_for(): number;
-  tinyasr_web_task(task: number, context: number, index: number): void;
-}
-
-// Воркер-помощник как в официальном демо: тот же модуль на общей памяти,
-// свой стек и TLS; выполняет свою долю каждого parallel-шага.
-export const HELPER_SOURCE = `
-onmessage = (ev) => {
-  const w = ev.data;
-  const e = new WebAssembly.Instance(w.mod, {
-    env: {
-      memory: w.memory,
-      now: () => performance.now() / 1000,
-      parallel_for: () => { throw new Error("nested parallel step"); },
-    },
-  }).exports;
-  e.__stack_pointer.value = w.top;
-  e.__wasm_init_tls(w.tls);
-  postMessage("up");
-  const ctl = w.ctl;
-  const runTask = e[w.name + "_web_task"];
-  let seen = 0;
-  for (;;) {
-    for (let k = 0; Atomics.load(ctl, 0) === seen; k++) if (k > w.spin) Atomics.wait(ctl, 0, seen);
-    seen = Atomics.load(ctl, 0);
-    const n = ctl[1], task = ctl[4], ctx = ctl[5];
-    for (;;) { const i = Atomics.add(ctl, 2, 1); if (i >= n) break; runTask(task, ctx, i); }
-    Atomics.add(ctl, 3, 1); Atomics.notify(ctl, 3);
-  }
-};
-`;
-
-/** Что нужно воркерам-помощникам: модуль, общая память и область управления. */
-export interface HelperSpawnRequest {
-  mod: WebAssembly.Module;
-  memory: WebAssembly.Memory;
-  control: Int32Array;
-  tops: number[];
-  tls: number[];
-  spin: number;
-}
-
-/** Создание помощников: их порождает страница (из воркера вложенные не создать). */
-export type HelperSpawner = (request: HelperSpawnRequest) => Promise<void>;
 
 let enginePromise: Promise<TinyAsrExports> | null = null;
 let engineThreads = 1;
@@ -192,9 +123,10 @@ export function writeBytes(wasm: TinyAsrExports, bytes: Uint8Array): number {
   return pointer;
 }
 
-/** Пишет NUL-терминированную строку в память wasm. */
-export function writeCString(wasm: TinyAsrExports, text: string): number {
-  return writeBytes(wasm, new TextEncoder().encode(`${text}\0`));
+/** Пишет NUL-терминированную строку в память wasm: указатель и длина в байтах для освобождения. */
+export function writeCString(wasm: TinyAsrExports, text: string): [pointer: number, length: number] {
+  const bytes = new TextEncoder().encode(`${text}\0`);
+  return [writeBytes(wasm, bytes), bytes.length];
 }
 
 /** Читает NUL-терминированную строку по указателю. */

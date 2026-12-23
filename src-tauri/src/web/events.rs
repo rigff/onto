@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 use super::WebState;
 use crate::claude::session_process::SessionEventSink;
 use crate::models::SessionEvent;
+use crate::session_titles::{SessionTitleChange, SessionTitlesSink};
 use crate::workspace::{WorkspaceSink, WorkspaceTab};
 
 /// Как часто шлем ping: оборванный соединение спящего телефона не должно
@@ -96,6 +97,25 @@ impl WsWorkspaceSink {
 impl WorkspaceSink for WsWorkspaceSink {
     fn tabs_changed(&self, tabs: &[WorkspaceTab]) {
         if let Ok(message) = serde_json::to_string(&serde_json::json!({ "workspace": tabs })) {
+            self.clients.broadcast_json(&message);
+        }
+    }
+}
+
+/// Слушатель общих имен сессий: шлет изменения в веб-сокеты.
+pub struct WsSessionTitlesSink {
+    clients: Arc<WsClients>,
+}
+
+impl WsSessionTitlesSink {
+    pub fn new(clients: Arc<WsClients>) -> Self {
+        Self { clients }
+    }
+}
+
+impl SessionTitlesSink for WsSessionTitlesSink {
+    fn titles_changed(&self, change: &SessionTitleChange) {
+        if let Ok(message) = serde_json::to_string(&serde_json::json!({ "sessionTitle": change })) {
             self.clients.broadcast_json(&message);
         }
     }

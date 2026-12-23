@@ -1,8 +1,8 @@
 //! Загрузка голосовых моделей tinyasr с Hugging Face и доступ к ним для
 //! браузера и WebView. Модели хранятся в app_data/models как <код>.tzf рядом
-//! с silero_vad.onnx и отдаются фронтенду байтами по команде: так клиент
-//! получает ArrayBuffer без настройки asset-протокола и CSP. Каталог моделей -
-//! в voice_models.rs.
+//! с silero_vad.onnx и tinylid.bin и отдаются фронтенду байтами по команде:
+//! так клиент получает ArrayBuffer без настройки asset-протокола и CSP.
+//! Каталог моделей - в voice_models.rs.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -18,6 +18,8 @@ use crate::context::AppContext;
 const BASE_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main";
 const VAD_REMOTE_NAME: &str = "models/silero_vad.onnx.gz";
 pub const VAD_LOCAL_NAME: &str = "silero_vad.onnx";
+const TINYLID_REMOTE_NAME: &str = "models/tinylid.bin.gz";
+pub const TINYLID_LOCAL_NAME: &str = "tinylid.bin";
 const MODEL_SUFFIX: &str = ".tzf";
 /// Одновременно идет только одна загрузка: два писателя одного файла
 /// (автоскачивание при записи и кнопка в настройках) испортили бы архив.
@@ -29,6 +31,8 @@ static DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 pub struct VoiceModelStatus {
     pub models_dir: String,
     pub vad_ready: bool,
+    /// Модель определения языка tinylid: без нее распознавание идет на одном стартовом языке.
+    pub lid_ready: bool,
     /// Коды моделей, чьи файлы <код>.tzf уже лежат в каталоге моделей.
     pub installed: Vec<String>,
 }
@@ -71,6 +75,7 @@ fn status_for_dir(dir: &Path) -> VoiceModelStatus {
     VoiceModelStatus {
         models_dir: dir.display().to_string(),
         vad_ready: dir.join(VAD_LOCAL_NAME).is_file(),
+        lid_ready: dir.join(TINYLID_LOCAL_NAME).is_file(),
         installed,
     }
 }
@@ -88,9 +93,14 @@ pub async fn download(ctx: Arc<AppContext>, code: String) -> Result<VoiceModelSt
         .build()
         .map_err(|error| error.to_string())?;
 
-    let vad_path = dir.join(VAD_LOCAL_NAME);
-    if !vad_path.is_file() {
-        download_one(&client, VAD_REMOTE_NAME, &vad_path).await?;
+    for (remote_name, file_name) in [
+        (VAD_REMOTE_NAME, VAD_LOCAL_NAME),
+        (TINYLID_REMOTE_NAME, TINYLID_LOCAL_NAME),
+    ] {
+        let path = dir.join(file_name);
+        if !path.is_file() {
+            download_one(&client, remote_name, &path).await?;
+        }
     }
     let local_path = dir.join(format!("{code}{MODEL_SUFFIX}"));
     if !local_path.is_file() {
@@ -184,7 +194,9 @@ pub async fn read_model_bytes(ctx: Arc<AppContext>, name: String) -> Result<Vec<
 }
 
 pub fn read_model_bytes_blocking(ctx: &AppContext, name: &str) -> Result<Vec<u8>, String> {
-    let allowed = name == VAD_LOCAL_NAME || name.strip_suffix(MODEL_SUFFIX).is_some_and(is_valid_model_code);
+    let allowed = name == VAD_LOCAL_NAME
+        || name == TINYLID_LOCAL_NAME
+        || name.strip_suffix(MODEL_SUFFIX).is_some_and(is_valid_model_code);
     if !allowed {
         return Err("Неизвестный файл модели".to_string());
     }

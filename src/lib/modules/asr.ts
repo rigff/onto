@@ -1,20 +1,25 @@
-// Распознавание речи через tinyasr: главный поток окна только загружает
+// Распознавание речи через tinyasr v10: главный поток окна только загружает
 // модели по IPC и держит интерфейс, а движок и инференс живут в asr-worker.
-// Слова в событиях tinyasr несут свои пробелы внутри text, поэтому текст
-// склеивается по правилам демо (см. renderWords в asr-worker).
+// Сессия понимает один язык; язык выбирает tinylid, а при уверенной смене
+// языка во время диктовки запись переигрывается в новую сессию.
 
 import { ref, watch, type Ref } from "vue";
 
 import { describeError } from "../api/call";
 import { downloadVoiceModel, loadModelBytes, voiceModelStatus } from "../api/voice";
-import { createAsrWorker, terminateAsrWorker, type AsrWorkerEvent } from "./asr-worker-host";
-import { engineLanguagesForModel, selectedVoiceModel, VAD_MODEL_FILE } from "./voice-models";
+import { ensureLidReady } from "./asr-lid";
+import { startRecognitionSession, type RecognizerSession } from "./asr-session";
+import { createAsrWorker, terminateEngineWorker, type AsrWorkerEvent } from "./asr-worker-host";
+import { selectedVoiceModel, VAD_MODEL_FILE } from "./voice-models";
+
+export type { RecognizerSession } from "./asr-session";
 
 let worker: Worker | null = null;
 let modelsPromise: Promise<void> | null = null;
-let pendingReady: { resolve: () => void; reject: (error: Error) => void } | null = null;
+let pendingReady: { resolve: (languages: string[]) => void; reject: (error: Error) => void } | null = null;
 let activeTranscript: LiveTranscript | null = null;
 let loadedModelCode: string | null = null;
+let loadedModelLanguages: string[] = [];
 // Номер поколения движка: смена модели обрывает загрузку прежней модели.
 let engineGeneration = 0;
 // Номер текущей диктовки: запоздалые события прошлой отбрасываются.
@@ -29,12 +34,6 @@ export interface LiveTranscript {
   full: Ref<string>;
 }
 
-/** Стриминговая сессия распознавания одного сообщения. */
-export interface RecognizerSession {
-  push(pcm: Float32Array): void;
-  finish(): void;
-}
-
 function ensureWorker(): Worker {
   worker ??= createAsrWorker(onWorkerEvent);
   return worker;
@@ -42,7 +41,7 @@ function ensureWorker(): Worker {
 
 function onWorkerEvent(event: AsrWorkerEvent): void {
   if (event.type === "ready") {
-    pendingReady?.resolve();
+    pendingReady?.resolve(event.languages);
     pendingReady = null;
     return;
   }
@@ -73,11 +72,12 @@ function resetEngine(): void {
     pendingReady = null;
   }
   if (worker) {
-    terminateAsrWorker(worker);
+    terminateEngineWorker(worker);
     worker = null;
   }
   modelsPromise = null;
   loadedModelCode = null;
+  loadedModelLanguages = [];
 }
 
 /** Загружает выбранную модель (скачивая при первом использовании) в воркер. */
@@ -103,7 +103,7 @@ async function loadSelectedModel(
 ): Promise<void> {
   const status = await voiceModelStatus();
   ensureGeneration(generation);
-  if (!status.vadReady || !status.installed.includes(code)) {
+  if (!status.vadReady || !status.lidReady || !status.installed.includes(code)) {
     onProgress?.("Скачивание моделей распознавания речи...");
     await downloadVoiceModel(code);
     ensureGeneration(generation);
@@ -115,16 +115,14 @@ async function loadSelectedModel(
   ]);
   ensureGeneration(generation);
   const target = ensureWorker();
-  const ready = new Promise<void>((resolve, reject) => {
+  const ready = new Promise<string[]>((resolve, reject) => {
     pendingReady = { resolve, reject };
   });
-  const { langs, startLang } = engineLanguagesForModel(code);
-  target.postMessage(
-    { type: "init", asr: asrBuffer, vad: vadBuffer, langs, startLang },
-    [asrBuffer, vadBuffer],
-  );
-  await ready;
+  target.postMessage({ type: "init", asr: asrBuffer, vad: vadBuffer }, [asrBuffer, vadBuffer]);
+  loadedModelLanguages = await ready;
   loadedModelCode = code;
+  // tinylid грузится в фоне: первая проверка языка не должна ждать модель.
+  void ensureLidReady().catch(() => undefined);
 }
 
 function ensureGeneration(generation: number): void {
@@ -142,7 +140,7 @@ export function prewarmAsr(): void {
   void voiceModelStatus()
     .then((status) => {
       const code = selectedVoiceModel.value;
-      if (status.vadReady && status.installed.includes(code)) return ensureAsrReady();
+      if (status.vadReady && status.lidReady && status.installed.includes(code)) return ensureAsrReady();
       return undefined;
     })
     .catch(() => {
@@ -169,20 +167,10 @@ export async function startRecognition(): Promise<{
   const full = ref("");
   activeSessionId = ++nextSessionId;
   activeTranscript = { committed, partial, full };
-  target.postMessage({ type: "start", session: activeSessionId });
-  return {
-    session: {
-      push(pcm: Float32Array): void {
-        // Буфер чанка передаем воркеру без копии; view на часть большего
-        // буфера сначала копируем, чтобы не отобрать лишнее.
-        const chunk =
-          pcm.byteOffset === 0 && pcm.byteLength === pcm.buffer.byteLength ? pcm : pcm.slice();
-        target.postMessage({ type: "push", pcm: chunk }, [chunk.buffer]);
-      },
-      finish(): void {
-        target.postMessage({ type: "finish" });
-      },
-    },
-    transcript: { committed, partial, full },
-  };
+  const session = startRecognitionSession({
+    worker: target,
+    sessionId: activeSessionId,
+    modelLanguages: loadedModelLanguages,
+  });
+  return { session, transcript: { committed, partial, full } };
 }

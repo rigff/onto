@@ -1,6 +1,6 @@
-// Клиент воркера распознавания на стороне страницы: создает asr-worker,
-// по его просьбе порождает воркеров-помощников (вложенные воркеры в
-// Chromium не работают) и маршрутизирует события в вызывающий код.
+// Клиенты воркеров движка (распознавание и определение языка) на стороне
+// страницы: создают воркер, по его просьбе порождают воркеров-помощников
+// (вложенные воркеры в Chromium не работают) и маршрутизируют события.
 
 import { HELPER_SOURCE, type HelperSpawnRequest } from "./tinyasr-wasm";
 
@@ -11,17 +11,39 @@ export interface TranscriptUpdate {
 }
 
 export type AsrWorkerEvent =
-  | { type: "ready"; threads: number }
+  | { type: "ready"; threads: number; languages: string[] }
   | { type: "error"; message: string }
   | { type: "transcript"; session: number; update: TranscriptUpdate }
   | { type: "finished" };
+
+export interface LanguageProbability {
+  lang: string;
+  p: number;
+}
+
+export type LidWorkerEvent =
+  | { type: "ready"; threads: number }
+  | { type: "error"; message: string }
+  | { type: "probs"; id: number; speechSamples: number; top: LanguageProbability[] | null };
 
 // Помощники живут, пока жив их движок: при смене модели воркер с ними
 // останавливается, чтобы не копить потоки старых моделей.
 const workerHelpers = new WeakMap<Worker, Worker[]>();
 
+// new Worker(new URL(...)) должен оставаться литералом на месте вызова:
+// иначе Vite не распознает воркер как точку сборки и положит в dist сырой TS.
 export function createAsrWorker(onEvent: (event: AsrWorkerEvent) => void): Worker {
-  const worker = new Worker(new URL("./asr-worker.ts", import.meta.url), { type: "module" });
+  return setupEngineWorker(new Worker(new URL("./asr-worker.ts", import.meta.url), { type: "module" }), onEvent);
+}
+
+export function createLidWorker(onEvent: (event: LidWorkerEvent) => void): Worker {
+  return setupEngineWorker(
+    new Worker(new URL("./asr-lid-worker.ts", import.meta.url), { type: "module" }),
+    onEvent,
+  );
+}
+
+function setupEngineWorker<T>(worker: Worker, onEvent: (event: T) => void): Worker {
   workerHelpers.set(worker, []);
   worker.onmessage = (message: MessageEvent) => {
     const data = message.data as { type: string };
@@ -31,16 +53,16 @@ export function createAsrWorker(onEvent: (event: AsrWorkerEvent) => void): Worke
       });
       return;
     }
-    onEvent(message.data as AsrWorkerEvent);
+    onEvent(message.data as T);
   };
   worker.onerror = (event) => {
-    onEvent({ type: "error", message: event.message || "Ошибка воркера распознавания" });
+    onEvent({ type: "error", message: event.message || "Ошибка воркера движка" } as unknown as T);
   };
   return worker;
 }
 
-/** Останавливает воркер распознавания вместе с потоками-помощниками. */
-export function terminateAsrWorker(worker: Worker): void {
+/** Останавливает воркер движка вместе с потоками-помощниками. */
+export function terminateEngineWorker(worker: Worker): void {
   for (const helper of workerHelpers.get(worker) ?? []) helper.terminate();
   workerHelpers.delete(worker);
   worker.terminate();

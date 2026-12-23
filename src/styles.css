@@ -150,6 +150,11 @@ body::after {
   background-size: 180px 180px;
 }
 
+/* Пленочная фактура выключена в настройках ("Визуал"): слой зерна не рисуется. */
+:root[data-grain="off"] body::after {
+  display: none;
+}
+
 button {
   font-family: inherit;
   cursor: pointer;

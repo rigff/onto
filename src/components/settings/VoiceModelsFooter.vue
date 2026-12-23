@@ -1,10 +1,13 @@
 <script setup lang="ts">
-defineProps<{ vadReady: boolean; modelsDir: string }>();
+defineProps<{ vadReady: boolean; lidReady: boolean; modelsDir: string }>();
 </script>
 
 <template>
   <footer class="footer">
-    <span>Silero VAD: {{ vadReady ? "установлен" : "не установлен" }}</span>
+    <span class="deps">
+      Silero VAD: {{ vadReady ? "установлен" : "не установлен" }} ·
+      tinylid: {{ lidReady ? "установлен" : "не установлен" }}
+    </span>
     <span class="models-dir" :title="modelsDir">{{ modelsDir }}</span>
   </footer>
 </template>

@@ -1,6 +1,6 @@
 import { computed, reactive, ref, watch } from "vue";
 
-import { isTauri, onEventSocketOpen, onWorkspaceTabs } from "../api/transport";
+import { isTauri, onEventSocketOpen, onSessionTitleChanged, onWorkspaceTabs, type SessionTitleChange } from "../api/transport";
 import { randomUuid } from "./uuid";
 import {
   answerPermission,
@@ -10,6 +10,7 @@ import {
   liveSessions,
   listLocalCommands,
   listSessions,
+  renameSessionTitle as requestRenameSessionTitle,
   sendUserMessage,
   sessionHistory,
   setPermissionMode as requestPermissionMode,
@@ -43,11 +44,12 @@ import {
   setDefaultModel,
 } from "./models";
 import {
-  customSessionTitle,
   deriveSessionTitle,
   NEW_SESSION_TITLE,
+  reconcileCustomTitles,
   sessionDisplayTitle,
   setCustomSessionTitle,
+  takeLegacyCustomTitles,
   UNTITLED_SESSION,
 } from "./session-titles";
 import type { ContextBreakdown, DisplayMessage, HistoryItem, SessionMeta, SessionTab } from "../types";
@@ -130,27 +132,63 @@ function startSessionWithEvents(
 }
 
 let initialSyncComplete = false;
+/** Сокет открылся, пока шла начальная загрузка: догоняем пропущенное сразу после нее. */
+let reconnectResyncPending = false;
 
 /** Восстановление рабочего пространства и подписка на события при старте. */
 export async function initSessionManager(): Promise<void> {
   // Общий список вкладок с хоста: что открыто на основной машине или
   // добавлено другим устройством, зеркалится во всех окнах.
   onWorkspaceTabs(applyWorkspaceTabs);
+  onSessionTitleChanged(applySessionTitleChange);
   // Переподключение WebSocket (сон телефона, обрыв сети): заново следим за
   // вкладками, подписываемся на живые процессы и догоняем пропущенное.
-  // Первое открытие сокета совпадает со стартом, его ведет начальная загрузка.
+  // Если сокет открылся во время начальной загрузки, откладываем resync до нее:
+  // подписки и история первого прохода могли не успеть за это соединение.
   onEventSocketOpen(() => {
-    if (!initialSyncComplete) return;
+    if (!initialSyncComplete) {
+      reconnectResyncPending = true;
+      return;
+    }
     void resyncAfterReconnect();
   });
+  await migrateLegacySessionTitles();
   await refreshRecentSessions();
   await restoreWorkspaceTabs();
   await restoreLiveSessions();
   initialSyncComplete = true;
+  if (reconnectResyncPending) {
+    reconnectResyncPending = false;
+    void resyncAfterReconnect();
+  }
   void loadLocalCommands();
   // Каталог моделей приходит с первым initialize: вкладки, открытые до него,
   // получают выбор по истории или модель по умолчанию, чтобы шапка не врала.
   watch(modelCatalog, applyModelPresetsWhenCatalogLoads);
+}
+
+/** Старые ручные имена из localStorage один раз уезжают в общее хранилище хоста. */
+async function migrateLegacySessionTitles(): Promise<void> {
+  const legacy = takeLegacyCustomTitles();
+  const entries = Object.entries(legacy);
+  if (entries.length === 0) return;
+  for (const [sessionId, title] of entries) setCustomSessionTitle(sessionId, title);
+  await Promise.all(
+    entries.map(([sessionId, title]) =>
+      requestRenameSessionTitle(sessionId, title).catch(() => undefined),
+    ),
+  );
+}
+
+/** Общее имя сессии изменилось на любом устройстве: обновляем все списки. */
+function applySessionTitleChange(change: SessionTitleChange): void {
+  const title = change.title.trim();
+  if (!title) return;
+  setCustomSessionTitle(change.id, title);
+  const tab = tabs.find((candidate) => candidate.id === change.id);
+  if (tab) tab.title = title;
+  const recent = recentSessions.value.find((session) => session.id === change.id);
+  if (recent) recent.title = title;
 }
 
 /** Каталог догрузился: вкладки без выбора восстанавливают его по истории,
@@ -191,6 +229,8 @@ export async function refreshRecentSessions(): Promise<void> {
       sessionsRefreshing.value = true;
       try {
         const sessions = await listSessions(MAX_RECENT_SESSIONS);
+        // Бэкенд уже подставил общие ручные имена: подтягиваем к ним зеркало.
+        reconcileCustomTitles(sessions);
         recentSessions.value = sessions;
         sessionsRefreshError.value = null;
         syncOpenTabTitles(sessions);
@@ -209,11 +249,12 @@ export async function refreshRecentSessions(): Promise<void> {
   return refreshInFlight;
 }
 
-/** Заголовки открытых вкладок следуют за ai-title из транскрипта. */
+/** Заголовки открытых вкладок следуют за списком хоста: ручное имя из
+ *  общего хранилища или ai-title из транскрипта. */
 function syncOpenTabTitles(sessions: SessionMeta[]): void {
   for (const meta of sessions) {
     const tab = tabs.find((candidate) => candidate.id === meta.id);
-    if (!tab || customSessionTitle(meta.id)) continue;
+    if (!tab) continue;
     const title = meta.title;
     if (!title || title === UNTITLED_SESSION || title === tab.title) continue;
     tab.title = title;
@@ -296,16 +337,20 @@ export function activateAdjacentTab(step: number): void {
   else if (next !== undefined) activateTab(next);
 }
 
-/** Ручное переименование сессии: сайдбар, вкладка и шапка обновляются разом. */
+/** Ручное переименование сессии: сайдбар, вкладка и шапка обновляются разом
+ *  и на всех устройствах: имя сохраняется на хосте и рассылается клиентам. */
 export function renameSession(sessionId: string, title: string): void {
   const trimmed = title.trim();
   if (!trimmed) return;
   setCustomSessionTitle(sessionId, trimmed);
   const tab = tabs.find((candidate) => candidate.id === sessionId);
-  if (tab) {
-    tab.title = trimmed;
-    if (tab.pinned) syncTabTitleToWorkspace(tab);
-  }
+  if (tab) tab.title = trimmed;
+  const recent = recentSessions.value.find((session) => session.id === sessionId);
+  if (recent) recent.title = trimmed;
+  // Хост передаст имя Claude Code (или запишет custom-title в транскрипт).
+  void requestRenameSessionTitle(sessionId, trimmed).catch(() => {
+    // Сессия еще не сохранена или сервер недоступен: имя останется локальным.
+  });
 }
 
 /** Удаляет сессию с диска: закрывает вкладку и обновляет список. */
@@ -524,15 +569,6 @@ async function runLocalSlashCommandInTab(tab: SessionTab, command: LocalSlashCom
       pushAnswer(`Модель сессии: ${tab.model}`);
     }
     return;
-  }
-  if (command.name === "/rename") {
-    pushChip();
-    if (!command.args) {
-      pushAnswer(`Текущее имя сессии: **${tab.title}**. Новое: \`/rename <имя>\`.`);
-      return;
-    }
-    renameSession(tab.id, command.args);
-    pushAnswer(`Сессия переименована: **${command.args}**.`);
   }
 }
 
@@ -922,13 +958,11 @@ async function ensureProcess(tab: SessionTab): Promise<void> {
 }
 
 /** Вкладка становится постоянной только после первого отправленного
- *  сообщения и попадает в общий список, который видят все устройства. */
+ *  сообщения и попадает в общий список, который видят все устройства:
+ *  сессия, начатая с телефона, тоже должна появиться на основной машине. */
 function pinTab(tab: SessionTab): void {
   if (tab.pinned) return;
   tab.pinned = true;
-  // На удаленном устройстве закрепление остается локальным: пространство
-  // вкладок ведет окно на основной машине.
-  if (!isTauri()) return;
   pendingWorkspaceAdds.add(tab.id);
   void workspaceAddTab({ id: tab.id, cwd: tab.cwd, title: tab.title })
     .catch(() => {
@@ -1278,19 +1312,41 @@ const locallyClosedHostIds = new Set<string>();
 /** Подписки вкладок на события сессии: по ним ждем готовности перед чтением
  *  истории, чтобы живые события не потерялись. */
 const tabWatchPromises = new Map<string, Promise<void>>();
+/** Повторы сорвавшейся подписки: без них вкладка молча остается без событий. */
+const tabWatchRetries = new Map<string, number>();
+const TAB_WATCH_RETRY_MS = 2000;
 
 /** Вкладка следит за событиями сессии, даже пока процесса нет. */
 function watchTab(tabId: string): Promise<void> {
   let promise: Promise<void>;
   promise = watchSession(tabId, handleSessionEvent)
+    .then(() => {
+      clearTabWatchRetry(tabId);
+    })
     .catch(() => {
-      // Подписка повторится при переподключении WebSocket (watchOpenTabs).
+      scheduleTabWatchRetry(tabId);
     })
     .finally(() => {
       if (tabWatchPromises.get(tabId) === promise) tabWatchPromises.delete(tabId);
     });
   tabWatchPromises.set(tabId, promise);
   return promise;
+}
+
+function scheduleTabWatchRetry(tabId: string): void {
+  if (tabWatchRetries.has(tabId)) return;
+  const timer = window.setTimeout(() => {
+    tabWatchRetries.delete(tabId);
+    if (tabs.some((tab) => tab.id === tabId)) void watchTab(tabId);
+  }, TAB_WATCH_RETRY_MS);
+  tabWatchRetries.set(tabId, timer);
+}
+
+function clearTabWatchRetry(tabId: string): void {
+  const timer = tabWatchRetries.get(tabId);
+  if (timer === undefined) return;
+  window.clearTimeout(timer);
+  tabWatchRetries.delete(tabId);
 }
 
 function waitForTabWatch(tabId: string): Promise<void> {
@@ -1481,7 +1537,7 @@ function mergeWorkspaceTab(tab: SessionTab, entry: WorkspaceTab): void {
   tab.pinned = true;
   if (!tab.cwd) tab.cwd = entry.cwd;
   const nextTitle = sessionDisplayTitle(entry.id, entry.title);
-  if (!customSessionTitle(tab.id) && nextTitle && tab.title !== nextTitle) {
+  if (nextTitle && tab.title !== nextTitle) {
     tab.title = nextTitle;
   }
 }

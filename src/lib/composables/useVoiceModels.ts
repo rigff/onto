@@ -36,6 +36,7 @@ export function useVoiceModels() {
     );
   });
   const vadReady = computed(() => status.value?.vadReady ?? false);
+  const lidReady = computed(() => status.value?.lidReady ?? false);
   const modelsDir = computed(() => status.value?.modelsDir ?? "");
 
   async function loadInitial(): Promise<void> {
@@ -113,6 +114,7 @@ export function useVoiceModels() {
     errorMessage,
     filteredRows,
     vadReady,
+    lidReady,
     modelsDir,
     refresh,
     download,

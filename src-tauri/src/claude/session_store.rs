@@ -21,7 +21,9 @@ const TITLE_MAX_CHARS: usize = 48;
 const META_SCAN_LINES: usize = 200;
 const META_CACHE_MAX: usize = 512;
 const SESSION_PATH_CACHE_MAX: usize = 1024;
-const HISTORY_PAGE_ITEMS: usize = 2000;
+// Одна страница истории: лента все равно держит в DOM хвост из 120 записей,
+// а лишние тысячи сообщений в памяти вкладки тормозят длинный аптайм.
+const HISTORY_PAGE_ITEMS: usize = 400;
 const TEXT_MAX_CHARS: usize = 20_000;
 // Резюме компактизации пользователь копирует целиком, поэтому не режем его
 // по общему лимиту сообщений.
@@ -432,6 +434,48 @@ fn session_path_cache() -> &'static Mutex<HashMap<String, PathBuf>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Записывает ручное имя в транскрипт записью custom-title, как это делает
+/// сам Claude Code по /rename, и ставит ее первой строкой файла.
+pub fn write_custom_title(session_id: &str, title: &str) -> Result<(), String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Err("Пустое имя сессии".to_string());
+    }
+    let path = find_session_file(session_id)
+        .ok_or_else(|| "Сессия еще не сохранена в хранилище".to_string())?;
+    let content = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let record = serde_json::json!({
+        "type": "custom-title",
+        "customTitle": trimmed,
+        "sessionId": session_id,
+    });
+    let mut rebuilt = String::with_capacity(content.len() + 96);
+    rebuilt.push_str(&record.to_string());
+    rebuilt.push('\n');
+    for line in content.lines() {
+        if is_custom_title_line(line) {
+            continue;
+        }
+        rebuilt.push_str(line);
+        rebuilt.push('\n');
+    }
+    let temp_path = path.with_extension("jsonl.part");
+    fs::write(&temp_path, rebuilt).map_err(|error| error.to_string())?;
+    fs::rename(&temp_path, &path).map_err(|error| error.to_string())?;
+    // Длина файла могла совпасть с прежней: сбрасываем кэш меты адресно.
+    meta_cache().lock().unwrap().remove(&path);
+    Ok(())
+}
+
+fn is_custom_title_line(line: &str) -> bool {
+    if !line.contains("\"custom-title\"") {
+        return false;
+    }
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .is_some_and(|value| value.get("type").and_then(Value::as_str) == Some("custom-title"))
+}
+
 /// Ищет файл транскрипта сессии по всем проектным директориям.
 fn find_session_file(session_id: &str) -> Option<PathBuf> {
     let cached = {
@@ -459,23 +503,29 @@ fn find_session_file(session_id: &str) -> Option<PathBuf> {
 }
 
 /// Заголовок сессии и cwd читаются из первых строк: дальше файла не идем,
-/// чтобы сканирование списка оставалось быстрым. Имя берется из ai-title
-/// (его пишет сам Claude Code), запасной вариант - первые слова сообщения.
+/// чтобы сканирование списка оставалось быстрым. Ручное имя из /rename
+/// (custom-title) важнее ai-title, а запасной вариант - первые слова сообщения.
 fn parse_meta(path: &Path, modified_ms: i64) -> Option<SessionMeta> {
     let file = File::open(path).ok()?;
     let reader = BufReader::new(file);
     let mut fallback_title: Option<String> = None;
     let mut ai_title: Option<String> = None;
+    let mut custom_title: Option<String> = None;
     let mut cwd: Option<String> = None;
 
-    for line in reader.lines().take(META_SCAN_LINES) {
+    let mut lines = reader.lines();
+    for line in lines.by_ref().take(META_SCAN_LINES) {
         let Ok(line) = line else { continue };
         // Полный разбор JSON нужен первым строкам ради cwd и текста, а дальше
-        // только редким строкам ai-title: остальные пропускаем без парсинга.
+        // только редким строкам заголовков: остальные пропускаем без парсинга.
         let needs_full_parse = cwd.is_none() || fallback_title.is_none();
-        if !needs_full_parse && !line.contains("\"type\":\"ai-title\"") {
+        let title_line = line.contains("\"type\":\"ai-title\"")
+            || line.contains("\"type\":\"custom-title\"");
+        if !needs_full_parse && !title_line {
             continue;
         }
+        custom_title = read_title_record(&line, custom_title);
+        ai_title = read_ai_title_record(&line, ai_title);
         // Строка может быть не-JSON (артефакт старого формата) - пропускаем.
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -483,13 +533,10 @@ fn parse_meta(path: &Path, modified_ms: i64) -> Option<SessionMeta> {
         if cwd.is_none() {
             cwd = value.get("cwd").and_then(Value::as_str).map(str::to_string);
         }
-        if value.get("type").and_then(Value::as_str) == Some("ai-title") {
-            if let Some(text) = value.get("aiTitle").and_then(Value::as_str) {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    ai_title = Some(trimmed.to_string());
-                }
-            }
+        if matches!(
+            value.get("type").and_then(Value::as_str),
+            Some("ai-title") | Some("custom-title")
+        ) {
             continue;
         }
         if fallback_title.is_none() {
@@ -497,13 +544,86 @@ fn parse_meta(path: &Path, modified_ms: i64) -> Option<SessionMeta> {
         }
     }
 
+    // /rename может дописать custom-title и в хвост длинного транскрипта:
+    // читаем только последний кусок файла, а не весь транскрипт целиком.
+    if let Some(tail_title) = tail_custom_title(path) {
+        custom_title = Some(tail_title);
+    }
+
     let id = path.file_stem()?.to_str()?.to_string();
     Some(SessionMeta {
         id,
         cwd: cwd.unwrap_or_default(),
-        title: ai_title.or(fallback_title).unwrap_or_else(|| "Без названия".to_string()),
+        title: custom_title
+            .or(ai_title)
+            .or(fallback_title)
+            .unwrap_or_else(|| "Без названия".to_string()),
         last_updated_ms: modified_ms,
     })
+}
+
+/// Хвост файла в поисках последнего custom-title: /rename дописывает запись
+/// в конец, а читать много мегабайт ради одной строки не хочется.
+fn tail_custom_title(path: &Path) -> Option<String> {
+    const TAIL_BYTES: u64 = 64 * 1024;
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let reader = BufReader::new(file);
+    let mut title: Option<String> = None;
+    for (index, line) in reader.lines().enumerate() {
+        let Ok(line) = line else { continue };
+        // Если начали с середины файла, первая строка может быть обрезана.
+        if index == 0 && start > 0 {
+            continue;
+        }
+        if !line.contains("\"type\":\"custom-title\"") {
+            continue;
+        }
+        title = read_title_record(&line, title);
+    }
+    title
+}
+
+/// Ручное имя из записи /rename (custom-title), если строка про нее.
+fn read_title_record(line: &str, current: Option<String>) -> Option<String> {
+    if !line.contains("\"custom-title\"") {
+        return current;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return current;
+    };
+    if value.get("type").and_then(Value::as_str) != Some("custom-title") {
+        return current;
+    }
+    value
+        .get("customTitle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .or(current)
+}
+
+/// Автоматическое имя из записи ai-title, если строка про нее.
+fn read_ai_title_record(line: &str, current: Option<String>) -> Option<String> {
+    if !line.contains("\"ai-title\"") {
+        return current;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return current;
+    };
+    if value.get("type").and_then(Value::as_str) != Some("ai-title") {
+        return current;
+    }
+    value
+        .get("aiTitle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .or(current)
 }
 
 /// Короткое имя из первых слов сообщения; алгоритм совпадает с фронтендом.
@@ -1032,5 +1152,30 @@ mod tests {
         assert_eq!(declared_line_type(br#"{"type" : "user"}"#), Some("user"));
         assert_eq!(declared_line_type(b"not a json line"), None);
         assert_eq!(declared_line_type(br#"{"value":"type","other":1}"#), None);
+    }
+
+    #[test]
+    fn meta_prefers_custom_title_and_finds_it_in_tail() {
+        let path = temp_history_path("meta-title");
+        let mut content = String::new();
+        content.push_str(&user_line("Первый вопрос"));
+        content.push('\n');
+        content.push_str("{\"type\":\"ai-title\",\"aiTitle\":\"Авто имя\"}\n");
+        content.push_str("{\"type\":\"custom-title\",\"customTitle\":\"Ручное имя\"}\n");
+        fs::write(&path, content).unwrap();
+        let meta = parse_meta(&path, 1).unwrap();
+        assert_eq!(meta.title, "Ручное имя");
+        // /rename, дописанный в хвост длинного транскрипта, тоже учитывается.
+        let mut tail = String::new();
+        tail.push_str(&user_line("Длинная сессия"));
+        tail.push('\n');
+        for _ in 0..(META_SCAN_LINES + 5) {
+            tail.push_str("{\"type\":\"progress\"}\n");
+        }
+        tail.push_str("{\"type\":\"custom-title\",\"customTitle\":\"Хвостовое имя\"}\n");
+        fs::write(&path, tail).unwrap();
+        let meta = parse_meta(&path, 2).unwrap();
+        assert_eq!(meta.title, "Хвостовое имя");
+        let _ = fs::remove_file(&path);
     }
 }

@@ -11,6 +11,7 @@ mod model_download;
 mod models;
 mod path_search;
 mod remote_clients;
+mod session_titles;
 mod shell_command;
 mod task_output;
 mod voice_models;
@@ -21,6 +22,7 @@ use std::sync::Arc;
 
 use context::AppContext;
 use remote_clients::{RemoteClient, RemoteClientsSink};
+use session_titles::{SessionTitleChange, SessionTitlesSink};
 use tauri::{Emitter, Manager};
 use web::WebAccess;
 use workspace::{WorkspaceSink, WorkspaceTab};
@@ -33,6 +35,17 @@ struct TauriWorkspaceSink {
 impl WorkspaceSink for TauriWorkspaceSink {
     fn tabs_changed(&self, tabs: &[WorkspaceTab]) {
         let _ = self.app.emit("workspace-tabs", tabs.to_vec());
+    }
+}
+
+/// Изменения общих имен сессий уходят окну приложения событием.
+struct TauriSessionTitlesSink {
+    app: tauri::AppHandle,
+}
+
+impl SessionTitlesSink for TauriSessionTitlesSink {
+    fn titles_changed(&self, change: &SessionTitleChange) {
+        let _ = self.app.emit("session-title-changed", change.clone());
     }
 }
 
@@ -61,6 +74,8 @@ pub fn run() {
             let _ = ctx.models_dir();
             ctx.workspace
                 .subscribe(Arc::new(TauriWorkspaceSink { app: app.handle().clone() }));
+            ctx.titles
+                .subscribe(Arc::new(TauriSessionTitlesSink { app: app.handle().clone() }));
             ctx.remote_clients
                 .subscribe(Arc::new(TauriRemoteClientsSink { app: app.handle().clone() }));
             app.manage(Arc::clone(&ctx));
@@ -77,6 +92,7 @@ pub fn run() {
             commands::list_sessions,
             commands::session_history,
             commands::delete_session,
+            commands::rename_session,
             commands::read_image_data_url,
             commands::start_session,
             commands::stop_session,

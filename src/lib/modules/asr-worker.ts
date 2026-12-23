@@ -1,7 +1,9 @@
-// Web Worker распознавания tinyasr: движок, многопоточные помощники и
+// Web Worker распознавания tinyasr v10: движок, многопоточные помощники и
 // инференс живут здесь. Главный поток окна не блокируется, а wasm-атомики
 // (memory.atomic.wait внутри потоковой сборки) допустимы только вне окна.
+// Одна сессия - один язык; смена языка приходит как replay накопленных чанков.
 
+import { TranscriptState } from "./asr-transcript";
 import {
   getEngineThreads,
   loadTinyAsrWasm,
@@ -13,25 +15,13 @@ import {
 } from "./tinyasr-wasm";
 
 const BEAM = 1;
-
-interface RecognizedWord {
-  text: string;
-  start?: number;
-  end?: number;
-  /** join=true: слово крепится к предыдущему без пробела (слоги, знаки). */
-  join?: boolean;
-}
-
-interface RecognizerEvent {
-  type: string;
-  words?: RecognizedWord[];
-  open?: RecognizedWord[];
-  tail?: RecognizedWord[];
-}
+const LOAD_ERROR_LENGTH = 256;
+const SESSION_ERROR_LENGTH = 512;
 
 type WorkerRequest =
-  | { type: "init"; asr: ArrayBuffer; vad: ArrayBuffer; langs: string; startLang: string }
-  | { type: "start"; session: number }
+  | { type: "init"; asr: ArrayBuffer; vad: ArrayBuffer }
+  | { type: "start"; session: number; lang: string }
+  | { type: "replay"; session: number; lang: string; chunks: Float32Array[] }
   | { type: "push"; pcm: Float32Array }
   | { type: "finish" }
   | { type: "helpersReady" }
@@ -48,25 +38,23 @@ const scope = self as unknown as WorkerScope;
 let wasm: TinyAsrExports | null = null;
 let modelsPointer = 0;
 let sessionPointer = 0;
-// Языки загруженной модели задает главный поток по коду файла tinyasr.
-let modelLangs = "";
-let modelStartLang = "";
 // Номер текущей диктовки: по нему главный поток отбрасывает запоздалые
 // события прошлой сессии, которые могли прийти после старта новой.
 let session = 0;
-let committedWords: RecognizedWord[] = [];
-let openWords: RecognizedWord[] = [];
-let tailWords: RecognizedWord[] = [];
+const transcriptState = new TranscriptState();
 let helpersWaiter: { resolve: () => void; reject: (error: Error) => void } | null = null;
 
 scope.onmessage = (event: MessageEvent) => {
   const request = event.data as WorkerRequest;
   switch (request.type) {
     case "init":
-      void handleInit(request.asr, request.vad, request.langs, request.startLang);
+      void handleInit(request.asr, request.vad);
       break;
     case "start":
-      handleStart(request.session);
+      handleStart(request.session, request.lang);
+      break;
+    case "replay":
+      handleReplay(request.session, request.lang, request.chunks);
       break;
     case "push":
       handlePush(request.pcm);
@@ -85,43 +73,53 @@ scope.onmessage = (event: MessageEvent) => {
   }
 };
 
-async function handleInit(
-  asr: ArrayBuffer,
-  vad: ArrayBuffer,
-  langs: string,
-  startLang: string,
-): Promise<void> {
+function postError(message: string): void {
+  scope.postMessage({ type: "error", message });
+}
+
+async function handleInit(asr: ArrayBuffer, vad: ArrayBuffer): Promise<void> {
   try {
-    modelLangs = langs;
-    modelStartLang = startLang;
     wasm = await loadTinyAsrWasm(spawnHelpers);
     const asrBytes = new Uint8Array(asr);
     const vadBytes = new Uint8Array(vad);
     const asrPointer = writeBytes(wasm, asrBytes);
     const vadPointer = writeBytes(wasm, vadBytes);
-    const errorPointer = wasm.tinyasr_alloc(256);
+    const errorPointer = wasm.tinyasr_alloc(LOAD_ERROR_LENGTH);
     modelsPointer = wasm.tinyasr_load(
       asrPointer,
       asrBytes.length,
       vadPointer,
       vadBytes.length,
       errorPointer,
-      256,
+      LOAD_ERROR_LENGTH,
     );
     wasm.tinyasr_dealloc(asrPointer, asrBytes.length);
     wasm.tinyasr_dealloc(vadPointer, vadBytes.length);
     const errorText = readCString(wasm, errorPointer);
-    wasm.tinyasr_dealloc(errorPointer, 256);
+    wasm.tinyasr_dealloc(errorPointer, LOAD_ERROR_LENGTH);
     if (!modelsPointer) {
       throw new Error(`Модель не загрузилась: ${errorText || "неизвестная причина"}`);
     }
     if (getEngineThreads() > 1) {
       wasm.tinyasr_set_parallel_for(modelsPointer, wasm.tinyasr_web_parallel_for(), 0, getEngineThreads());
     }
-    scope.postMessage({ type: "ready", threads: getEngineThreads() });
+    scope.postMessage({
+      type: "ready",
+      threads: getEngineThreads(),
+      languages: readModelLanguages(wasm, modelsPointer),
+    });
   } catch (error) {
-    scope.postMessage({ type: "error", message: error instanceof Error ? error.message : String(error) });
+    postError(error instanceof Error ? error.message : String(error));
   }
+}
+
+function readModelLanguages(engine: TinyAsrExports, models: number): string[] {
+  const count = engine.tinyasr_lang_count(models);
+  const languages: string[] = [];
+  for (let index = 0; index < count; index++) {
+    languages.push(readCString(engine, engine.tinyasr_lang(models, index)));
+  }
+  return languages;
 }
 
 /** Помощников порождает страница: вложенные воркеры в Chromium не работают. */
@@ -132,116 +130,80 @@ function spawnHelpers(request: HelperSpawnRequest): Promise<void> {
   });
 }
 
-function handleStart(sessionId: number): void {
+function handleStart(sessionId: number, lang: string): void {
   if (!wasm || !modelsPointer) {
-    scope.postMessage({ type: "error", message: "Модель распознавания еще не загружена" });
+    postError("Модель распознавания еще не загружена");
     return;
   }
   session = sessionId;
-  committedWords = [];
-  openWords = [];
-  tailWords = [];
-  const langsPointer = writeCString(wasm, modelLangs);
-  const startLangPointer = writeCString(wasm, modelStartLang);
-  sessionPointer = wasm.tinyasr_session_new(
-    modelsPointer,
-    langsPointer,
-    startLangPointer,
-    wasm.tinyasr_clock(),
-    BEAM,
-    0,
-  );
-  wasm.tinyasr_dealloc(langsPointer, modelLangs.length + 1);
-  wasm.tinyasr_dealloc(startLangPointer, modelStartLang.length + 1);
-  if (!sessionPointer) {
-    scope.postMessage({ type: "error", message: "Не удалось создать сессию распознавания" });
+  transcriptState.reset();
+  if (openSession(lang)) sync();
+}
+
+function handleReplay(sessionId: number, lang: string, chunks: Float32Array[]): void {
+  if (!wasm || !modelsPointer) {
+    postError("Модель распознавания еще не загружена");
     return;
   }
+  session = sessionId;
+  transcriptState.reset();
+  if (!openSession(lang)) return;
+  for (const chunk of chunks) pushChunk(chunk);
   sync();
 }
 
-function handlePush(pcm: Float32Array): void {
+function openSession(lang: string): boolean {
+  if (!wasm) return false;
+  if (sessionPointer) {
+    wasm.tinyasr_session_free(sessionPointer);
+    sessionPointer = 0;
+  }
+  const [langPointer, langLength] = writeCString(wasm, lang);
+  const errorPointer = wasm.tinyasr_alloc(SESSION_ERROR_LENGTH);
+  sessionPointer = wasm.tinyasr_session_new(
+    modelsPointer,
+    langPointer,
+    wasm.tinyasr_clock(),
+    BEAM,
+    0,
+    errorPointer,
+    SESSION_ERROR_LENGTH,
+  );
+  const errorText = readCString(wasm, errorPointer);
+  wasm.tinyasr_dealloc(errorPointer, SESSION_ERROR_LENGTH);
+  wasm.tinyasr_dealloc(langPointer, langLength);
+  if (!sessionPointer) {
+    postError(`Не удалось создать сессию распознавания: ${errorText || "неизвестная причина"}`);
+    return false;
+  }
+  return true;
+}
+
+function pushChunk(pcm: Float32Array): void {
   if (!wasm || !sessionPointer) return;
   const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
   const pointer = writeBytes(wasm, bytes);
   const result = wasm.tinyasr_session_push(sessionPointer, pointer, pcm.length);
   wasm.tinyasr_dealloc(pointer, bytes.length);
-  drain(readCString(wasm, result));
+  transcriptState.drain(readCString(wasm, result));
+}
+
+function handlePush(pcm: Float32Array): void {
+  pushChunk(pcm);
   sync();
 }
 
 function handleFinish(): void {
   if (!wasm || !sessionPointer) return;
   const result = wasm.tinyasr_session_finish(sessionPointer);
-  drain(readCString(wasm, result));
+  transcriptState.drain(readCString(wasm, result));
   wasm.tinyasr_session_free(sessionPointer);
   sessionPointer = 0;
-  openWords = [];
-  tailWords = [];
+  transcriptState.clearOpenWords();
   sync();
   scope.postMessage({ type: "finished" });
 }
 
 function sync(): void {
-  scope.postMessage({
-    type: "transcript",
-    session,
-    update: {
-      committed: renderWords(committedWords),
-      partial: renderWords([...openWords, ...tailWords]),
-      full: renderWords([...committedWords, ...openWords, ...tailWords]),
-    },
-  });
-}
-
-function applyEvent(event: RecognizerEvent): void {
-  if (event.type === "commit" && event.words) {
-    committedWords.push(...event.words);
-    openWords = [];
-    tailWords = [];
-  }
-  if (event.type === "partial") {
-    openWords = event.open ?? [];
-    tailWords = event.tail ?? [];
-  }
-  if (event.type === "replace" && event.words) {
-    committedWords.length = 0;
-    committedWords.push(...event.words);
-    openWords = [];
-    tailWords = [];
-  }
-}
-
-function drain(json: string): void {
-  if (!json.trim()) return;
-  try {
-    for (const event of JSON.parse(json) as RecognizerEvent[]) {
-      applyEvent(event);
-    }
-  } catch {
-    // Битый JSON от движка не должен ронять воркер.
-  }
-}
-
-/**
- * Склейка слов в текст по правилам официального демо tinyasr: пробел перед
- * каждым словом, кроме первого в строке и слов с join (текст в word.text
- * пробелов не содержит). Токены "\n" и "\n\n" вставляются как переносы.
- */
-function renderWords(words: RecognizedWord[]): string {
-  let text = "";
-  let atLineStart = true;
-  for (const word of words) {
-    if (word.text === "\n" || word.text === "\n\n") {
-      text += word.text;
-      atLineStart = true;
-      continue;
-    }
-    if (!atLineStart && !word.join) {
-      text += " ";
-    }
-    text += word.text;
-    atLineStart = false;
-  }
-  return text;
+  scope.postMessage({ type: "transcript", session, update: transcriptState.snapshot() });
 }

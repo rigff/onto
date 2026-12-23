@@ -47,10 +47,11 @@ npm run tauri:dev
   `session-event`. Протокол control_request/control_response повторяет кадры
   официального Agent SDK.
 - **Распознавание речи** работает в WebView: микрофон ресемплится ворклетом
-  в 16 кГц моно, `public/vendor/tinyasr.wasm` инстанцируется напрямую без
-  эмскриптеновского клея. Голосовые модели tinyasr (`*.tzf`) и
-  `silero_vad.onnx` скачиваются с Hugging Face (`TelegramMessenger/TinyASR`)
-  в app_data/models; модель выбирается во вкладке настроек.
+  в 16 кГц моно, `public/vendor/tinyasr.wasm` (v10) инстанцируется напрямую без
+  эмскриптеновского клея. Голосовые модели tinyasr (`*.tzf`), `silero_vad.onnx`
+  и модель определения языка `tinylid.bin` скачиваются с Hugging Face
+  (`TelegramMessenger/TinyASR`) в app_data/models; модель выбирается во вкладке
+  настроек, язык диктовки tinylid определяет сам.
 - **Веб-сервер** (`src-tauri/src/web`) встроен в процесс приложения: axum раздает
   `dist/`, команды ядра идут через `POST /api/command/<имя>`, события сессий - через
   WebSocket `/api/ws`, вход - по коду доступа с HttpOnly-cookie. Процессы `claude`

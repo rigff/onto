@@ -13,6 +13,7 @@ const {
   errorMessage,
   filteredRows,
   vadReady,
+  lidReady,
   modelsDir,
   refresh,
   download,
@@ -39,7 +40,7 @@ const {
       @remove="remove(row.code)"
     />
   </div>
-  <VoiceModelsFooter :vad-ready="vadReady" :models-dir="modelsDir" />
+  <VoiceModelsFooter :vad-ready="vadReady" :lid-ready="lidReady" :models-dir="modelsDir" />
 </template>
 
 <style scoped>

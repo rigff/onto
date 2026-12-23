@@ -312,6 +312,8 @@ interface UserMessageEnvelope {
   message?: UserMessage;
   /** Удаленное устройство-отправитель: сервер прикладывает к эху. */
   origin?: MessageOrigin;
+  /** Сообщение принято сервером и разослано сразу, не дожидаясь эха CLI. */
+  accepted?: boolean;
   /** Резюме после /compact: флаг есть в транскрипте, в потоке может не быть. */
   isCompactSummary?: boolean;
   /** Синтетическое служебное user-событие CLI (например, плейсхолдер
@@ -562,6 +564,10 @@ function applyContextUsage(tab: SessionTab, message: AssistantMessage): void {
 
 /** User-события в stream-json - это результаты инструментов и уведомления. */
 function applyUserMessage(tab: SessionTab, envelope: UserMessageEnvelope): void {
+  if (envelope.accepted === true) {
+    applyAcceptedUserMessage(tab, envelope);
+    return;
+  }
   // CLI склеивает сообщения, отправленные во время хода, в один user-кадр:
   // его uuid - uuid последнего, а content - тексты всей пачки. Отдельные
   // эхо-пузыри участников заменяем одним общим, как в истории на диске.
@@ -728,6 +734,36 @@ function foreignUserEcho(content: unknown): ForeignEcho | null {
   const text = texts.join("\n\n");
   if (texts.length > 0 && isServiceUserText(text)) return null;
   return { kind: "message", text, images: images.length > 0 ? images : undefined };
+}
+
+/**
+ * Сообщение принято сервером и разослано всем устройствам сразу, не дожидаясь
+ * эха CLI: пузырь появляется в ленте у всех, а эхо позже только сверит uuid и
+ * метку устройства. Очередь отправителя при этом не трогает время текущего хода.
+ */
+function applyAcceptedUserMessage(tab: SessionTab, envelope: UserMessageEnvelope): void {
+  const uuid = envelope.uuid;
+  if (!uuid) return;
+  const echo = foreignUserEcho(envelope.message?.content);
+  if (!echo || echo.kind !== "message") return;
+  tab.queued = tab.queued.filter((message) => message.id !== uuid);
+  const existing = tab.messages.find((message) => message.id === uuid);
+  if (existing) {
+    if (envelope.origin && !existing.origin) existing.origin = envelope.origin;
+    return;
+  }
+  tab.messages.push({
+    id: uuid,
+    kind: "user",
+    text: echo.text,
+    images: echo.images,
+    origin: envelope.origin,
+    timestampMs: Date.now(),
+  });
+  if (tab.title === NEW_SESSION_TITLE) {
+    const title = deriveSessionTitle(echo.text);
+    if (title) tab.title = title;
+  }
 }
 
 /** Показывает эхо чужого сообщения: команда - чип, текст - пузырь. */
