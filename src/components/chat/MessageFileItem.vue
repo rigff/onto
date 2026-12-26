@@ -11,9 +11,42 @@ const props = defineProps<{
   selected: boolean;
   pathCopied: boolean;
   canReveal: boolean;
+  /** Открыть файл системным приложением можно только в окне Tauri. */
+  canOpen: boolean;
+  /** Roving tabindex: в таб-порядке только чекбокс активной карточки. */
+  tabbable: boolean;
+  focused: boolean;
 }>();
 
-defineEmits<{ toggle: []; copyPath: []; reveal: [] }>();
+const emit = defineEmits<{
+  toggle: [shift: boolean];
+  copyPath: [];
+  reveal: [];
+  open: [];
+  focusKey: [key: string];
+  navigate: [fromKey: string, navKey: string, shift: boolean];
+}>();
+
+/** Shift+клик (и Shift+Space) задает диапазон выбора от опорной карточки. */
+function onCheckClick(event: MouseEvent): void {
+  emit("toggle", event.shiftKey);
+}
+
+/** Стрелки, Home и End ходят по списку файлов, Shift тянет диапазон. */
+function onCheckKeydown(event: KeyboardEvent): void {
+  if (event.key === "Enter") {
+    if (!props.canOpen) return;
+    event.preventDefault();
+    emit("open");
+    return;
+  }
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  emit("navigate", props.file.key, event.key, event.shiftKey);
+}
+
+/** Действия карточки попадают в таб-порядок только у выбранной активной. */
+const actionsTabbable = computed(() => props.focused && props.selected);
 
 const ORIGIN_LABELS: Record<MessageFileOrigin, string> = {
   edited: "изменен",
@@ -23,49 +56,56 @@ const ORIGIN_LABELS: Record<MessageFileOrigin, string> = {
 
 const originLabel = computed(() => ORIGIN_LABELS[props.file.origin]);
 
+/** Подпись одинаковая в плитке и списке: каталог, происхождение, инструменты. */
 const subtitle = computed(() => {
+  const directory = props.file.directory ? `${props.file.directory} · ` : "";
   const tools = props.file.tools.length > 0 ? ` · ${props.file.tools.join(", ")}` : "";
-  if (props.view === "list") {
-    const directory = props.file.directory ? `${props.file.directory} · ` : "";
-    return `${directory}${originLabel.value}${tools}`;
-  }
-  return props.file.directory ? `${props.file.directory} · ${originLabel.value}` : originLabel.value;
+  return `${directory}${originLabel.value}${tools}`;
 });
 
 const title = computed(() => {
   const tools = props.file.tools.length > 0 ? ` · ${props.file.tools.join(", ")}` : "";
   return `${props.file.absolutePath || props.file.path}${tools}`;
 });
+
+/** "Открыть" и "выбрать" разделены: карточка открывает файл, чекбокс выбирает. */
+const openTitle = computed(() =>
+  props.canOpen ? `Открыть файл: ${props.file.absolutePath || props.file.path}` : undefined,
+);
 </script>
 
 <template>
-  <li
-    class="file-item"
-    :class="[`view-${view}`, { selected }]"
-    :title="title"
-    @click="$emit('toggle')"
-  >
-    <span class="file-mark">
+  <li class="file-item" :class="[`view-${view}`, { selected }]" :data-file-key="file.key" :title="title">
+    <label class="file-mark">
       <input
         class="file-check"
         type="checkbox"
         :checked="selected"
+        :tabindex="tabbable ? 0 : -1"
         :aria-label="`Выбрать ${file.name}`"
-        @click.stop
-        @change="$emit('toggle')"
+        @click="onCheckClick"
+        @keydown="onCheckKeydown"
+        @focus="emit('focusKey', file.key)"
       />
-      <span class="file-icon"><Icon name="file" :size="16" /></span>
-    </span>
-    <span class="file-info">
+    </label>
+    <component
+      :is="canOpen ? 'button' : 'div'"
+      class="file-open"
+      :type="canOpen ? 'button' : undefined"
+      :title="openTitle"
+      tabindex="-1"
+      @click="canOpen && $emit('open')"
+    >
       <span class="file-name">{{ file.name }}</span>
       <span class="file-sub">{{ subtitle }}</span>
-    </span>
+    </component>
     <span class="file-actions">
       <button
         class="file-action"
         :class="{ copied: pathCopied }"
         :title="pathCopied ? 'Путь скопирован' : 'Копировать путь'"
         :aria-label="`Копировать путь ${file.path}`"
+        :tabindex="actionsTabbable ? 0 : -1"
         @click.stop="$emit('copyPath')"
       >
         <Icon :name="pathCopied ? 'check' : 'copy'" :size="14" />
@@ -75,6 +115,7 @@ const title = computed(() => {
         class="file-action"
         title="Открыть папку с файлом"
         :aria-label="`Открыть папку с файлом ${file.name}`"
+        :tabindex="actionsTabbable ? 0 : -1"
         @click.stop="$emit('reveal')"
       >
         <Icon name="folderOpen" :size="14" />
@@ -93,7 +134,6 @@ const title = computed(() => {
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface);
-  cursor: pointer;
   transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
@@ -121,8 +161,7 @@ const title = computed(() => {
   border-color: var(--accent);
 }
 
-/* Слот маркера: в покое иконка, при наведении/выборе чекбокс на том же месте,
-   поэтому слева нет пустого поля и верстка не прыгает. */
+/* Явный выбор: чекбокс виден всегда, а не только под курсором. */
 .file-mark {
   position: relative;
   display: inline-flex;
@@ -137,17 +176,6 @@ const title = computed(() => {
   height: 26px;
 }
 
-.file-icon {
-  position: absolute;
-  inset: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-dim);
-  opacity: 1;
-  transition: opacity 0.15s ease;
-}
-
 .file-check {
   position: absolute;
   inset: 0;
@@ -157,24 +185,11 @@ const title = computed(() => {
   width: 16px;
   height: 16px;
   margin: auto;
-  border: 1.5px solid var(--text-faint);
+  border: 1.5px solid var(--text-dim);
   border-radius: 4px;
   background: transparent;
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
-}
-
-.file-item:hover .file-check,
-.file-item.selected .file-check,
-.file-check:focus-visible {
-  opacity: 1;
-}
-
-.file-item:hover .file-icon,
-.file-item.selected .file-icon,
-.file-check:focus-visible + .file-icon {
-  opacity: 0;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
 .file-check:hover {
@@ -191,12 +206,29 @@ const title = computed(() => {
   outline-offset: 1px;
 }
 
-.file-info {
+/* Основная часть карточки открывает файл; выбор - только чекбоксом слева. */
+.file-open {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  min-width: 0;
   flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+button.file-open {
+  cursor: pointer;
+}
+
+button.file-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 
 .file-name {
@@ -277,7 +309,6 @@ const title = computed(() => {
 
 @media (prefers-reduced-motion: reduce) {
   .file-item,
-  .file-icon,
   .file-check,
   .file-actions,
   .file-action {
@@ -286,20 +317,23 @@ const title = computed(() => {
 }
 
 @media (max-width: 720px) {
+  /* Подпись вокруг чекбокса - тач-мишень 42x42, место в строке прежнее. */
   .file-mark {
-    width: 24px;
-    height: 34px;
+    width: 42px;
+    height: 42px;
+    margin: -4px -9px;
+    cursor: pointer;
   }
 
-  /* На тач нет ховера: чекбокс виден всегда на месте иконки, действия в потоке. */
-  .file-item .file-check {
+  .file-check {
     width: 20px;
     height: 20px;
-    opacity: 1;
   }
 
-  .file-item .file-icon {
-    display: none;
+  /* На тач основная часть карточки - крупная мишень для открытия файла. */
+  .file-open {
+    min-height: 42px;
+    justify-content: center;
   }
 
   .file-name {

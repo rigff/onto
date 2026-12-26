@@ -347,5 +347,7 @@ export function filterMessageFiles(
 ): MessageFileEntry[] {
   if (source === "all") return files;
   if (source === "tools") return files.filter((file) => file.fromTools);
-  return files.filter((file) => file.mentioned).map((file) => ({ ...file, origin: "mentioned" }));
+  // Оригин не подменяем: файл, прочитанный инструментом и упомянутый в тексте,
+  // в фильтре "Текст" остается "прочитан", а не превращается в "упомянут".
+  return files.filter((file) => file.mentioned);
 }

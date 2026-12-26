@@ -8,7 +8,7 @@ const emit = defineEmits<{ refresh: [] }>();
 
 <template>
   <div class="toolbar">
-    <input v-model="query" class="search" placeholder="Поиск по языку или названию модели" />
+    <input v-model="query" class="search" placeholder="Поиск по языку или названию модели" aria-label="Поиск по голосовым моделям" />
     <button class="refresh" :disabled="refreshing" @click="emit('refresh')">
       <Icon name="refresh" :size="14" :class="{ spinning: refreshing }" />
       Обновить
@@ -68,6 +68,23 @@ const emit = defineEmits<{ refresh: [] }>();
 @keyframes spin {
   to {
     transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 720px) {
+  .toolbar {
+    padding: 16px 14px 12px;
+  }
+
+  .search,
+  .refresh {
+    min-height: 42px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinning {
+    animation: none;
   }
 }
 </style>

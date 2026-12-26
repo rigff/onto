@@ -1,28 +1,61 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
+import { hasComposerDraft } from "../../lib/modules/composer-drafts";
 import { TAB_STATUS_LABELS, tabStatus } from "../../lib/modules/tab-status";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 
 const props = defineProps<{ tab: SessionTab; active: boolean }>();
 
-defineEmits<{ activate: []; close: [] }>();
+const emit = defineEmits<{ activate: []; close: []; pin: [] }>();
+
+/** Средняя кнопка мыши по вкладке закрывает ее, как в браузере. */
+function onAuxClick(event: MouseEvent): void {
+  if (event.button !== 1) return;
+  event.preventDefault();
+  emit("close");
+}
 
 const status = computed(() => tabStatus(props.tab));
+const hasDraft = computed(() => hasComposerDraft(props.tab.id));
 
 /** Подсказка: имя, пометка просмотра и что происходит в сессии сейчас. */
 const tooltip = computed(() => {
   const preview = props.tab.pinned ? "" : " (просмотр: закроется при переходе)";
-  return `${props.tab.title}${preview} · ${TAB_STATUS_LABELS[status.value]}`;
+  const draft = hasDraft.value ? " · есть черновик" : "";
+  return `${props.tab.title}${preview} · ${TAB_STATUS_LABELS[status.value]}${draft}`;
 });
 </script>
 
 <template>
-  <div class="tab" :class="{ active, preview: !tab.pinned }" :title="tooltip">
-    <button class="tab-main" @click="$emit('activate')">
-      <span class="tab-dot" :class="status" />
+  <div class="tab" :class="{ active, preview: !tab.pinned }" :title="tooltip" @auxclick="onAuxClick">
+    <button
+      class="tab-main"
+      :aria-current="active ? 'page' : undefined"
+      @click="$emit('activate')"
+    >
+      <span class="tab-dot" :class="status" aria-hidden="true" />
       <span class="tab-title">{{ tab.title }}</span>
+      <span class="sr-only">{{ TAB_STATUS_LABELS[status] }}</span>
+    </button>
+    <span
+      v-if="hasDraft && !active"
+      class="tab-draft"
+      role="img"
+      aria-label="Есть неотправленный черновик"
+      title="Есть неотправленный черновик"
+    >
+      <Icon name="pencil" :size="11" />
+    </span>
+    <button
+      v-if="!tab.pinned"
+      class="tab-pin"
+      :aria-label="`Закрепить вкладку «${tab.title}»`"
+      title="Закрепить вкладку: не закроется при переходе"
+      @click.stop="$emit('pin')"
+    >
+      <Icon name="pin" :size="12" />
     </button>
     <button
       class="tab-close"
@@ -37,6 +70,7 @@ const tooltip = computed(() => {
 
 <style scoped>
 .tab {
+  position: relative;
   display: flex;
   align-items: center;
   border-radius: 12px;
@@ -59,14 +93,16 @@ const tooltip = computed(() => {
 }
 
 .tab-main,
-.tab-close {
+.tab-close,
+.tab-pin {
   background: transparent;
   border: none;
   color: inherit;
 }
 
 .tab-main:focus-visible,
-.tab-close:focus-visible {
+.tab-close:focus-visible,
+.tab-pin:focus-visible {
   outline: none;
 }
 
@@ -132,14 +168,43 @@ const tooltip = computed(() => {
   text-overflow: ellipsis;
 }
 
-.tab-close {
+/* Черновик в неактивной вкладке: карандаш рядом с крестиком, чтобы текст
+   не потерялся, когда поле ввода показывает другую сессию. */
+.tab-draft {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--text-faint);
+}
+
+.tab-close,
+.tab-pin {
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
   color: var(--text-faint);
   border-radius: 8px;
-  padding: 2px;
-  margin-right: 4px;
+  /* Мишень 24x24: вкладку удобно закрыть, не целясь в сам крестик. */
+  padding: 6px;
+}
+
+.tab-pin {
+  margin: -2px 0 -2px -4px;
+  background: transparent;
+  border: none;
+}
+
+.tab-pin:hover {
+  background: var(--hover-strong);
+  color: var(--text);
+}
+
+.tab-pin:active {
+  transform: scale(0.88);
+}
+
+.tab-close {
+  margin: -2px 1px -2px -2px;
   transition:
     background-color 0.15s ease,
     color 0.15s ease,
@@ -170,6 +235,7 @@ const tooltip = computed(() => {
   }
 
   .tab-main {
+    min-height: 42px;
     padding: 9px 4px 9px 12px;
     gap: 8px;
   }
@@ -179,22 +245,37 @@ const tooltip = computed(() => {
     height: 9px;
   }
 
-  /* Крестик крупнее пальца ради: площадка 34x34 внутри высоты вкладки. */
-  .tab-close {
-    padding: 11px;
-    margin: -8px -2px -8px 0;
+  /* Крестик и кнопка закрепления крупнее пальца ради: площадка 42x42. */
+  .tab-close,
+  .tab-pin {
+    padding: 15px;
     border-radius: 10px;
   }
 
-  .tab-close svg {
+  .tab-close {
+    margin: -12px 0;
+  }
+
+  .tab-pin {
+    margin: -12px 0;
+  }
+
+  .tab-close svg,
+  .tab-pin svg {
     width: 15px;
     height: 15px;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tab-close:active {
+  .tab-close:active,
+  .tab-pin:active {
     transform: none;
+  }
+
+  .tab.active .tab-dot.working,
+  .tab-dot.question {
+    animation: none;
   }
 }
 </style>

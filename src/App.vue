@@ -4,18 +4,22 @@ import { computed, onBeforeUnmount, onMounted } from "vue";
 import BypassConfirmDialog from "./components/chat/BypassConfirmDialog.vue";
 import SessionView from "./components/chat/SessionView.vue";
 import NewSessionPopover from "./components/shell/NewSessionPopover.vue";
+import QuickSwitcher from "./components/shell/QuickSwitcher.vue";
 import SessionSidebar from "./components/shell/SessionSidebar.vue";
 import TabsBar from "./components/shell/TabsBar.vue";
 import SettingsView from "./components/settings/SettingsView.vue";
 import { useSidebarVisibility } from "./lib/composables/useSidebarVisibility";
-import { useSidebarWidth } from "./lib/composables/useSidebarWidth";
+import { SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, useSidebarWidth } from "./lib/composables/useSidebarWidth";
+import { useDocumentTitle } from "./lib/composables/useDocumentTitle";
 import { useUiScale } from "./lib/composables/useUiScale";
 import { prewarmAsr } from "./lib/modules/asr";
 import { eventSocketConnected, initEventSocket, isTauri } from "./lib/api/transport";
 import { installBrowserShortcutGuard } from "./lib/modules/browser-shortcuts";
 import { installExternalLinkGuard } from "./lib/modules/external-links";
-import { openSettingsTab, settingsTabActive, settingsTabOpen } from "./lib/modules/settings-tab";
-import { closeTopOverlay } from "./lib/modules/overlay-stack";
+import { closeSettingsTab, openSettingsTab, settingsTabActive, settingsTabOpen } from "./lib/modules/settings-tab";
+import { closeTopOverlay, hasOpenOverlay } from "./lib/modules/overlay-stack";
+import { closeQuickSwitcher, openQuickSwitcher, quickSwitcherOpen } from "./lib/modules/quick-switcher";
+import { focusSearchInput, navigateSearch, searchOpen, toggleSearch } from "./lib/modules/session-search";
 import { focusComposer } from "./lib/modules/ui-focus";
 import {
   activateAdjacentTab,
@@ -25,9 +29,19 @@ import {
   initSessionManager,
   interrupt,
   newSessionDialogOpen,
+  openSession,
+  recentSessions,
+  refreshRecentSessions,
+  refreshRecentSessionsOnFocus,
+  reopenClosedTab,
 } from "./lib/modules/session-manager";
 
-const { width: sidebarWidth, startDrag } = useSidebarWidth();
+const {
+  width: sidebarWidth,
+  startDrag,
+  resetWidth: resetSidebarWidth,
+  resizeBy: resizeSidebar,
+} = useSidebarWidth();
 const {
   sidebarVisible,
   compactViewport,
@@ -36,6 +50,7 @@ const {
   focusSessions,
 } = useSidebarVisibility();
 const { scale, indicatorVisible, init: initUiScale } = useUiScale();
+useDocumentTitle();
 /** В браузере связь с веб-сервером может пропасть: показываем баннер. */
 const connectionLost = computed(() => !isTauri() && !eventSocketConnected.value);
 let disposeBrowserGuard: (() => void) | null = null;
@@ -71,6 +86,30 @@ function onGlobalKeydown(event: KeyboardEvent): void {
     openSettingsTab();
     return;
   }
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.code === "KeyF") {
+    // Поиск по сессии вместо браузерного поиска по странице: в окне его
+    // глушит browser-shortcuts, в браузере подавляем сами.
+    event.preventDefault();
+    if (settingsTabActive.value || !activeTab.value) return;
+    if (searchOpen.value) {
+      focusSearchInput();
+      return;
+    }
+    if (hasOpenOverlay()) return;
+    // В полях ввода (переименование, фильтр, каталог) свой поиск не нужен;
+    // из поля сообщения Ctrl+F работает как обычно.
+    const target = event.target;
+    if (isEditableTarget(target) && !(target instanceof HTMLTextAreaElement)) return;
+    toggleSearch();
+    return;
+  }
+  if (searchOpen.value && !event.ctrlKey && !event.metaKey && !event.altKey && event.code === "F3") {
+    // F3 / Shift+F3 листают совпадения открытого поиска, даже если фокус
+    // ушел из поля поиска в ленту или композер.
+    event.preventDefault();
+    navigateSearch(event.shiftKey ? -1 : 1);
+    return;
+  }
   if (event.ctrlKey && !event.altKey && !event.shiftKey && event.code === "KeyB") {
     event.preventDefault();
     toggleSidebar();
@@ -80,8 +119,48 @@ function onGlobalKeydown(event: KeyboardEvent): void {
     // Закрытие активной вкладки как в браузере; в веб-версии Ctrl+W
     // остается браузеру, чтобы не ломать закрытие самой вкладки браузера.
     event.preventDefault();
+    if (settingsTabActive.value) {
+      closeSettingsTab();
+      return;
+    }
     const tab = activeTab.value;
     if (tab) void closeTab(tab.id);
+    return;
+  }
+  if (isTauri() && event.ctrlKey && !event.altKey && !event.shiftKey && event.code === "KeyN") {
+    // Новая вкладка-сессия как в браузере; в веб-версии Ctrl+N остается браузеру.
+    event.preventDefault();
+    newSessionDialogOpen.value = true;
+    return;
+  }
+  if (isTauri() && event.ctrlKey && event.shiftKey && !event.altKey && event.code === "KeyT") {
+    // Вернуть закрытую вкладку как в браузере; в веб-версии сочетание остается браузеру.
+    event.preventDefault();
+    void reopenClosedTab();
+    return;
+  }
+  if (isTauri() && event.ctrlKey && !event.altKey && !event.shiftKey && event.code === "KeyR") {
+    // С активной вкладкой Ctrl+R обрабатывает SessionView (история сессии);
+    // без вкладки глушим хотя бы браузерное обновление страницы.
+    if (!activeTab.value) {
+      event.preventDefault();
+      if (settingsTabActive.value) void refreshRecentSessions();
+    }
+    return;
+  }
+  if (isTauri() && event.ctrlKey && !event.altKey && !event.shiftKey && event.code === "KeyP") {
+    // Ctrl+P в окне - быстрый переход к сессии вместо печати страницы.
+    event.preventDefault();
+    if (quickSwitcherOpen.value) {
+      closeQuickSwitcher();
+      return;
+    }
+    if (hasOpenOverlay() || document.querySelector("[aria-modal='true']")) return;
+    // В полях ввода (переименование, фильтр) не перехватываем; из поля
+    // сообщения переход работает как обычно.
+    const target = event.target;
+    if (isEditableTarget(target) && !(target instanceof HTMLTextAreaElement)) return;
+    openQuickSwitcher();
     return;
   }
   if (event.ctrlKey && event.shiftKey && !event.altKey && event.code === "KeyE") {
@@ -136,6 +215,36 @@ function onGlobalKeydown(event: KeyboardEvent): void {
   }
 }
 
+/** Клавиши на разделителе сайдбара: стрелки меняют ширину, Home возвращает стандартную. */
+function onResizerKeydown(event: KeyboardEvent): void {
+  if (event.key === "ArrowLeft") {
+    event.preventDefault();
+    resizeSidebar(-16);
+  } else if (event.key === "ArrowRight") {
+    event.preventDefault();
+    resizeSidebar(16);
+  } else if (event.key === "Home") {
+    event.preventDefault();
+    resetSidebarWidth();
+  }
+}
+
+/** Из пустого состояния: последняя сессия открывается одним нажатием. */
+function openLastSession(): void {
+  const meta = recentSessions.value[0];
+  if (!meta) return;
+  void openSession(meta).then(() => focusComposer());
+}
+
+/** Возврат в окно или вкладку браузера: список сессий мог пополниться из терминала. */
+function onWindowFocus(): void {
+  refreshRecentSessionsOnFocus();
+}
+
+function onVisibilityChange(): void {
+  if (document.visibilityState === "visible") refreshRecentSessionsOnFocus();
+}
+
 onMounted(() => {
   // Защита от браузерных сочетаний и контекстного меню нужна только WebView:
   // в обычном браузере Ctrl+R и прочие ведут себя как привычно пользователю.
@@ -146,6 +255,8 @@ onMounted(() => {
   initEventSocket();
   void initSessionManager();
   window.addEventListener("keydown", onGlobalKeydown);
+  window.addEventListener("focus", onWindowFocus);
+  document.addEventListener("visibilitychange", onVisibilityChange);
   // Голосовая модель грузится в воркер заранее, пока окно простаивает.
   window.setTimeout(prewarmAsr, 1500);
 });
@@ -156,6 +267,8 @@ onBeforeUnmount(() => {
   disposeLinkGuard?.();
   disposeLinkGuard = null;
   window.removeEventListener("keydown", onGlobalKeydown);
+  window.removeEventListener("focus", onWindowFocus);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
 });
 </script>
 
@@ -163,22 +276,36 @@ onBeforeUnmount(() => {
   <div class="app-layout">
     <TabsBar />
     <div class="app-body">
-      <!-- В узком окне панель открывается поверх ленты (drawer). -->
-      <div
-        v-if="compactViewport && sidebarVisible"
-        class="drawer-backdrop"
-        @click="closeDrawer"
-      />
-      <SessionSidebar
-        v-if="sidebarVisible"
-        :class="{ drawer: compactViewport }"
-        :style="{ width: `${sidebarWidth}px` }"
-      />
+      <!-- В узком окне панель открывается поверх ленты (drawer) и выезжает слева;
+           на широком окне панель появляется сразу, без анимации. -->
+      <Transition name="overlay-fade">
+        <div
+          v-if="compactViewport && sidebarVisible"
+          class="drawer-backdrop"
+          @click="closeDrawer"
+        />
+      </Transition>
+      <Transition name="drawer-slide" :css="compactViewport">
+        <SessionSidebar
+          v-if="sidebarVisible"
+          :class="{ drawer: compactViewport }"
+          :style="{ width: `${sidebarWidth}px` }"
+        />
+      </Transition>
       <div
         v-if="sidebarVisible && !compactViewport"
         class="sidebar-resizer"
-        title="Потяните, чтобы изменить ширину панели"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Ширина панели сессий"
+        :aria-valuenow="sidebarWidth"
+        :aria-valuemin="SIDEBAR_MIN_WIDTH"
+        :aria-valuemax="SIDEBAR_MAX_WIDTH"
+        tabindex="0"
+        title="Потяните или стрелками измените ширину панели; двойной клик - стандартная"
         @pointerdown.prevent="startDrag"
+        @dblclick="resetSidebarWidth"
+        @keydown="onResizerKeydown"
       />
       <main class="session-area">
         <!-- Сессия остается смонтированной, пока открыты настройки: черновик
@@ -187,11 +314,20 @@ onBeforeUnmount(() => {
         <SessionView v-if="activeTab" v-show="!settingsTabActive" :tab="activeTab" />
         <div v-if="!activeTab && !settingsTabActive" class="empty-state">
           <p class="empty-title">Нет открытых сессий</p>
-          <p class="empty-hint">Создайте новую сессию кнопкой «+» или выберите последнюю слева.</p>
+          <p class="empty-hint">Создайте новую сессию кнопкой «+»{{ recentSessions.length > 0 ? " или выберите последнюю слева" : "" }}{{ recentSessions.length > 0 && isTauri() ? ", а Ctrl+P откроет быстрый переход" : "" }}.</p>
+          <div class="empty-actions">
+            <button class="empty-new" @click="newSessionDialogOpen = true">Новая сессия</button>
+            <button v-if="recentSessions.length > 0" class="empty-open" @click="openLastSession">
+              Открыть последнюю
+            </button>
+          </div>
         </div>
       </main>
     </div>
-    <NewSessionPopover v-if="newSessionDialogOpen" />
+    <Transition name="overlay-dialog">
+      <NewSessionPopover v-if="newSessionDialogOpen" />
+    </Transition>
+    <QuickSwitcher />
     <BypassConfirmDialog />
     <Transition name="fade">
       <div v-if="indicatorVisible" class="zoom-indicator">{{ Math.round(scale * 100) }}%</div>
@@ -252,6 +388,12 @@ onBeforeUnmount(() => {
   background: var(--hover-strong);
 }
 
+.sidebar-resizer:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 0;
+  background: var(--accent-soft);
+}
+
 .session-area {
   flex: 1;
   min-width: 0;
@@ -285,6 +427,53 @@ onBeforeUnmount(() => {
 
 .empty-hint {
   margin: 0;
+}
+
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.empty-new,
+.empty-open {
+  padding: 8px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease,
+    transform 0.12s ease;
+}
+
+.empty-new {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+}
+
+.empty-new:hover {
+  background: var(--accent-fill);
+  color: var(--on-accent);
+}
+
+.empty-open {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+
+.empty-open:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.empty-new:active,
+.empty-open:active {
+  transform: scale(0.97);
 }
 
 .zoom-indicator {
@@ -353,6 +542,20 @@ onBeforeUnmount(() => {
     font-size: 14px;
     padding: 8px 16px;
   }
+
+  .empty-new,
+  .empty-open {
+    min-height: 42px;
+    padding: 10px 16px;
+    font-size: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .empty-new:active,
+  .empty-open:active {
+    transform: none;
+  }
 }
 
 .fade-enter-active,
@@ -363,5 +566,39 @@ onBeforeUnmount(() => {
 .fade-enter-from,
 .fade-leave-to {
   opacity: 0;
+}
+
+/* Шторка панели сессий на узком окне выезжает слева и уходит короче. */
+.drawer-slide-enter-active {
+  transition:
+    opacity 0.18s ease,
+    transform 0.24s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.drawer-slide-leave-active {
+  transition:
+    opacity 0.12s ease,
+    transform 0.16s ease-in;
+}
+
+.drawer-slide-enter-from,
+.drawer-slide-leave-to {
+  opacity: 0;
+  transform: translateX(-100%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drawer-slide-enter-active {
+    transition: opacity 0.14s ease;
+  }
+
+  .drawer-slide-leave-active {
+    transition: opacity 0.1s ease;
+  }
+
+  .drawer-slide-enter-from,
+  .drawer-slide-leave-to {
+    transform: none;
+  }
 }
 </style>

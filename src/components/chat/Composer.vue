@@ -1,11 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, useTemplateRef, watch } from "vue";
 
 import { useComposerSuggestions } from "../../lib/composables/useComposerSuggestions";
 import { useImageAttachments } from "../../lib/composables/useImageAttachments";
+import { useImageDrop } from "../../lib/composables/useImageDrop";
 import { compactViewport } from "../../lib/composables/useSidebarVisibility";
 import { useVoiceInput, voiceCaptureAvailable } from "../../lib/composables/useVoiceInput";
+import { composerDraft, setComposerDraft } from "../../lib/modules/composer-drafts";
+import { composerHistory } from "../../lib/modules/composer-history";
 import { interrupt, sendMessage } from "../../lib/modules/session-manager";
+import { settingsTabActive } from "../../lib/modules/settings-tab";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import ComposerActions from "./ComposerActions.vue";
@@ -16,7 +20,12 @@ import VoiceOrb from "./VoiceOrb.vue";
 
 const props = defineProps<{ tab: SessionTab }>();
 
-const text = ref("");
+// Текст живет в хранилище черновиков по вкладке: при переключении вкладок
+// поле показывает черновик именно выбранной сессии.
+const text = computed<string>({
+  get: () => composerDraft(props.tab.id),
+  set: (value) => setComposerDraft(props.tab.id, value),
+});
 const inputArea = useTemplateRef<InstanceType<typeof ComposerInput>>("inputArea");
 // Кусок текста до и после каретки на момент старта записи: транскрипт
 // вставляется между ними и не затирает уже набранное сообщение.
@@ -44,7 +53,7 @@ function readVoiceLevel(): number {
 const micTitle = computed(() =>
   voiceCaptureAvailable
     ? recording.value
-      ? "Остановить запись (Ctrl+Shift+Space)"
+      ? "Остановить запись (Esc или Ctrl+Shift+Space)"
       : "Записать голосовое сообщение (Ctrl+Shift+Space)"
     : "Голосовой ввод доступен только по HTTPS (или на localhost)",
 );
@@ -58,11 +67,23 @@ const placeholder = computed(() =>
 
 const {
   attachments,
+  attachmentError,
   addFromDialog,
+  addFiles,
   addFromClipboard,
   remove: removeAttachment,
   clear: clearAttachments,
-} = useImageAttachments();
+} = useImageAttachments(() => props.tab.id);
+
+/** Ошибки голоса и вложений живут в одной строке над композером. */
+const composerError = computed(() => attachmentError.value ?? errorMessage.value);
+
+const {
+  dragging: imageDragging,
+  onDragOver: onImageDragOver,
+  onDragLeave: onImageDragLeave,
+  onDrop: onImageDrop,
+} = useImageDrop(addFiles);
 
 const {
   suggestionIndex,
@@ -78,16 +99,34 @@ const {
 /** Ввод начинается с "!": это shell-команда; подсказка живет в композере. */
 const shellMode = computed(() => text.value.trim().startsWith("!"));
 
+// Вкладка, в которой началась диктовка: переключение вкладок не должно
+// дописывать чужую речь в черновик другой сессии.
+let recordingTabId: string | null = null;
+
 // Пока идет запись, живой транскрипт подставляется в позицию каретки.
 watch(
   transcript,
   (value) => {
-    if (!recording.value) return;
+    if (!recording.value || recordingTabId !== props.tab.id) return;
     recordingInsertedLength = value.length;
     text.value = recordingPrefix + value + recordingSuffix;
   },
   { flush: "sync" },
 );
+
+// Ушли с вкладки во время записи - останавливаем диктовку: частичный текст
+// уже сохранен в черновике исходной вкладки.
+watch(
+  () => props.tab.id,
+  () => {
+    if (recording.value) void stopVoice();
+  },
+);
+
+// Модель могла догрузиться уже после смены вкладки: такую запись глушим сразу.
+watch(recording, (active) => {
+  if (active && recordingTabId !== props.tab.id) void stopVoice();
+});
 
 async function send(): Promise<void> {
   const message = text.value.trim();
@@ -99,14 +138,71 @@ async function send(): Promise<void> {
   // старый транскрипт в уже очищенное поле.
   if (recording.value) await stopVoice();
   text.value = "";
+  resetHistoryNavigation();
   clearAttachments();
   await sendMessage(props.tab.id, message, images);
 }
 
+// Листание отправленных реплик стрелками вверх/вниз, как в терминале:
+// -1 - обычный ввод, иначе индекс в истории вкладки.
+let historyIndex = -1;
+let historyDraft = "";
+
+function resetHistoryNavigation(): void {
+  historyIndex = -1;
+  historyDraft = "";
+}
+
+watch(() => props.tab.id, resetHistoryNavigation);
+
+function handleHistoryKey(event: KeyboardEvent): boolean {
+  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return false;
+  if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return false;
+  const target = event.target;
+  if (!(target instanceof HTMLTextAreaElement)) return false;
+  if (target.selectionStart !== target.selectionEnd) return false;
+  const history = composerHistory(props.tab.id);
+  if (history.length === 0) return false;
+  if (event.key === "ArrowUp") {
+    // С непустым текстом стрелка вверх уводит в историю только с начала строки.
+    if (historyIndex === -1 && target.selectionStart !== 0) return false;
+    if (historyIndex === -1) historyDraft = text.value;
+    const nextIndex = historyIndex === -1 ? history.length - 1 : historyIndex - 1;
+    if (nextIndex < 0) return true;
+    historyIndex = nextIndex;
+    text.value = history[nextIndex] ?? "";
+  } else {
+    if (historyIndex === -1) return false;
+    const nextIndex = historyIndex + 1;
+    if (nextIndex >= history.length) {
+      historyIndex = -1;
+      text.value = historyDraft;
+    } else {
+      historyIndex = nextIndex;
+      text.value = history[nextIndex] ?? "";
+    }
+  }
+  void nextTick(() => inputArea.value?.focusAt(text.value.length));
+  return true;
+}
+
 function onKeydown(event: KeyboardEvent): void {
+  // Во время диктовки Esc останавливает запись и не доходит до глобального
+  // обработчика, который прервал бы идущий ход Claude.
+  if (event.key === "Escape" && recording.value) {
+    event.preventDefault();
+    event.stopPropagation();
+    void stopVoice();
+    restoreCaretAfterRecording();
+    return;
+  }
   // Режим разрешений переключается глобально по Ctrl+Shift+M (App.vue):
   // Shift+Tab здесь оставлен браузеру как обычный переход фокуса назад.
   if (hasSuggestions.value && handleSuggestionKey(event)) {
+    return;
+  }
+  if (handleHistoryKey(event)) {
+    event.preventDefault();
     return;
   }
   if (event.key === "Enter" && !event.shiftKey) {
@@ -126,6 +222,7 @@ async function toggleRecording(): Promise<void> {
   recordingPrefix = text.value.slice(0, caret);
   recordingSuffix = text.value.slice(caret);
   recordingInsertedLength = 0;
+  recordingTabId = props.tab.id;
   await startVoice(() => {
     // Итоговый текст уже в поле; пользователь правит и отправляет.
   });
@@ -133,10 +230,20 @@ async function toggleRecording(): Promise<void> {
 
 /** Ctrl+Shift+Space запускает и останавливает запись голоса. */
 function onGlobalKeydown(event: KeyboardEvent): void {
-  if (event.ctrlKey && event.shiftKey && event.code === "Space") {
-    event.preventDefault();
-    void toggleRecording();
+  if (!event.ctrlKey || !event.shiftKey || event.altKey || event.code !== "Space") return;
+  event.preventDefault();
+  // Диктовка идет в поле сессии: в настройках, чужих полях ввода и поверх
+  // модальных диалогов сессия скрыта или перекрыта, поэтому хоткей молчит.
+  if (settingsTabActive.value) return;
+  const target = event.target;
+  if (
+    target instanceof HTMLElement &&
+    (target.isContentEditable || target.tagName === "INPUT" || target.tagName === "SELECT")
+  ) {
+    return;
   }
+  if (document.querySelector("[aria-modal='true']")) return;
+  void toggleRecording();
 }
 
 onMounted(() => window.addEventListener("keydown", onGlobalKeydown));
@@ -149,8 +256,14 @@ function restoreCaretAfterRecording(): void {
 </script>
 
 <template>
-  <div class="composer">
-    <div v-if="errorMessage" class="composer-error">{{ errorMessage }}</div>
+  <div
+    class="composer"
+    :class="{ 'drag-over': imageDragging }"
+    @dragover="onImageDragOver"
+    @dragleave="onImageDragLeave"
+    @drop="onImageDrop"
+  >
+    <div v-if="composerError" class="composer-error" role="alert">{{ composerError }}</div>
     <ComposerSuggestions
       :text="text"
       :visible="hasSuggestions"
@@ -219,6 +332,12 @@ function restoreCaretAfterRecording(): void {
 .composer-error {
   color: var(--danger);
   font-size: 12px;
+}
+
+/* Картинки тащат прямо в поле: пунктирная рамка показывает, что отпускать можно. */
+.composer.drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: -6px;
 }
 
 /* Shell-режим ("!"): строка ввода как в консоли, с явной подсказкой. */

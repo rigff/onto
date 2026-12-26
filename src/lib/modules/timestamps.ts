@@ -8,6 +8,17 @@ export function formatClock(timestampMs: number): string {
   });
 }
 
+const sessionClockFormatter = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" });
+const sessionDayFormatter = new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "2-digit", year: "2-digit" });
+
+/** Короткая метка сессии: сегодня - время, иначе день, месяц и год. */
+export function formatSessionMoment(timestampMs: number): string {
+  const date = new Date(timestampMs);
+  return date.toDateString() === new Date().toDateString()
+    ? sessionClockFormatter.format(date)
+    : sessionDayFormatter.format(date);
+}
+
 /** Длительность действия: "0,5 с" до 10 секунд, дальше целые секунды -
  *  "22 с", "1м 5 с", "2ч 10м" (пробел перед единицей везде одинаков). */
 export function formatDuration(durationMs: number): string {

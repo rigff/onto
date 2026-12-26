@@ -244,17 +244,25 @@ async function copy(kind: "token" | "link", text: string): Promise<void> {
 @media (max-width: 720px) {
   .connection {
     flex-direction: column;
-    align-items: center;
+    align-items: stretch;
     padding: 14px 12px;
   }
 
   .qr {
+    align-self: center;
     width: 220px;
     height: 220px;
   }
 
+  /* В колонке подробности растягиваются на всю ширину: иначе длинная
+     ссылка или код доступа раздувают блок и уводят кнопки за экран. */
+  .details {
+    width: 100%;
+  }
+
   .url {
     font-size: 14px;
+    overflow-wrap: anywhere;
   }
 
   .secret-label {
@@ -268,7 +276,7 @@ async function copy(kind: "token" | "link", text: string): Promise<void> {
 
   .copy,
   .regenerate {
-    min-height: 40px;
+    min-height: 42px;
     padding: 8px 12px;
     font-size: 13px;
   }
@@ -279,7 +287,7 @@ async function copy(kind: "token" | "link", text: string): Promise<void> {
 
   .confirm-cancel,
   .confirm-apply {
-    min-height: 40px;
+    min-height: 42px;
     padding: 8px 12px;
     font-size: 13px;
   }

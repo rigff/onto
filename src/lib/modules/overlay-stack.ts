@@ -27,3 +27,8 @@ export function closeTopOverlay(): boolean {
   top.close();
   return true;
 }
+
+/** Есть ли открытые всплывающие слои: их не стоит трогать глобальными хоткеями. */
+export function hasOpenOverlay(): boolean {
+  return overlays.length > 0;
+}

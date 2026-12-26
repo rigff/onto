@@ -44,6 +44,7 @@ export function enhanceCodeBlocks(container: HTMLElement): void {
     button.type = "button";
     button.className = "code-copy";
     button.title = "Копировать";
+    button.setAttribute("aria-label", "Копировать");
     button.innerHTML = iconSvg("copy");
     button.addEventListener("click", async (event) => {
       event.stopPropagation();
@@ -52,9 +53,13 @@ export function enhanceCodeBlocks(container: HTMLElement): void {
       if (!(await copyText(text))) return;
       button.innerHTML = iconSvg("check");
       button.classList.add("copied");
+      button.title = "Скопировано";
+      button.setAttribute("aria-label", "Скопировано");
       window.setTimeout(() => {
         button.innerHTML = iconSvg("copy");
         button.classList.remove("copied");
+        button.title = "Копировать";
+        button.setAttribute("aria-label", "Копировать");
       }, 1500);
     });
     wrapper.appendChild(button);

@@ -24,7 +24,7 @@ const {
 
 <template>
   <VoiceModelsToolbar v-model:query="query" :refreshing="refreshing" @refresh="refresh" />
-  <p v-if="errorMessage" class="error">{{ errorMessage }}</p>
+  <p v-if="errorMessage" class="error" role="alert">{{ errorMessage }}</p>
   <div class="list">
     <p v-if="loading" class="placeholder">Загрузка списка моделей...</p>
     <p v-else-if="filteredRows.length === 0" class="placeholder">Модели не найдены</p>

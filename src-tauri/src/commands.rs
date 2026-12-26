@@ -74,6 +74,16 @@ pub async fn read_image_data_url(path: String) -> Result<String, String> {
         .map_err(|error| error.to_string())?
 }
 
+/// Сохраняет текст экспорта в файл, выбранный в диалоге сохранения.
+#[tauri::command]
+pub async fn save_text_file(path: String, contents: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::export_file::write_text_file(&path, &contents)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn read_image_data_url_blocking(path: &str) -> Result<String, String> {
     let file_path = std::path::Path::new(path);
     let extension = file_path
@@ -315,6 +325,12 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 #[tauri::command]
 pub fn open_in_explorer(path: String) -> Result<(), String> {
     crate::file_manager::open_in_explorer(path)
+}
+
+/// Открывает файл приложением по умолчанию (только окно приложения).
+#[tauri::command]
+pub fn open_file(path: String) -> Result<(), String> {
+    crate::external_url::open_local_file(path)
 }
 
 /// Кладет выбранные файлы в системный буфер обмена как список файлов.

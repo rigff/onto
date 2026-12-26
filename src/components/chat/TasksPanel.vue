@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 
 import type { IconName } from "../../lib/modules/icons";
+import { plural } from "../../lib/modules/activity-summary";
 import { countTasks } from "../../lib/modules/task-tracker";
 import type { SessionTab, TaskItem } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
@@ -56,6 +57,7 @@ watch(
 
 const tasks = computed(() => props.tab.tasks);
 const counts = computed(() => countTasks(props.tab.tasks));
+const taskWord = computed(() => plural(counts.value.total, "задача", "задачи", "задач"));
 
 function statusIcon(status: TaskItem["status"]): IconName {
   if (status === "completed") return "check";
@@ -70,7 +72,7 @@ function statusIcon(status: TaskItem["status"]): IconName {
       <button class="tasks-header" :aria-expanded="!collapsed" @click="collapsed = !collapsed">
         <Icon class="tasks-chevron" name="chevron" :size="12" :rotate="collapsed ? 0 : 90" />
         <span>
-          <RollingCount :value="counts.total" /> задач ·
+          <RollingCount :value="counts.total" /> {{ taskWord }} ·
           <RollingCount :value="counts.completed" /> готово ·
           <RollingCount :value="counts.inProgress" /> в работе ·
           <RollingCount :value="counts.pending" /> открыто
@@ -209,12 +211,19 @@ function statusIcon(status: TaskItem["status"]): IconName {
 @media (max-width: 720px) {
   /* На телефоне свернутая панель задач - одна компактная строка. */
   .tasks-panel {
-    padding: 3px 12px;
+    padding: 0 12px;
   }
 
   .tasks-header {
-    min-height: 30px;
+    min-height: 42px;
     font-size: 13px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panel-slide-enter-from,
+  .panel-slide-leave-to {
+    transform: none;
   }
 }
 </style>

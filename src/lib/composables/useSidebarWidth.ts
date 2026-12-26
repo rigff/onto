@@ -1,21 +1,25 @@
 import { ref } from "vue";
 
 const WIDTH_STORAGE_KEY = "onto.sidebar-width";
-const DEFAULT_WIDTH = 260;
-const MIN_WIDTH = 180;
-const MAX_WIDTH = 560;
+export const SIDEBAR_DEFAULT_WIDTH = 260;
+export const SIDEBAR_MIN_WIDTH = 180;
+export const SIDEBAR_MAX_WIDTH = 560;
+
+function clampWidth(value: number): number {
+  return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(value)));
+}
 
 /** Ширина левой панели с перетаскиванием за разделитель; живет в localStorage. */
 export function useSidebarWidth() {
   const stored = Number(localStorage.getItem(WIDTH_STORAGE_KEY));
   const width = ref(
-    Number.isFinite(stored) && stored >= MIN_WIDTH && stored <= MAX_WIDTH
+    Number.isFinite(stored) && stored >= SIDEBAR_MIN_WIDTH && stored <= SIDEBAR_MAX_WIDTH
       ? stored
-      : DEFAULT_WIDTH,
+      : SIDEBAR_DEFAULT_WIDTH,
   );
   let dragging = false;
   let startClientX = 0;
-  let startWidth = DEFAULT_WIDTH;
+  let startWidth = SIDEBAR_DEFAULT_WIDTH;
   let zoomFactor = 1;
   let pendingClientX = 0;
   let moveFrame = 0;
@@ -28,7 +32,13 @@ export function useSidebarWidth() {
     // ломалась от отступов, а при CSS-зуме != 100% координаты окна
     // расходятся с layout-пикселями и ползунок "убегал" в максимум.
     const delta = (pendingClientX - startClientX) / zoomFactor;
-    width.value = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.round(startWidth + delta)));
+    width.value = clampWidth(startWidth + delta);
+  }
+
+  /** Новая ширина с ограничением; выбор сразу запоминается. */
+  function setWidth(next: number): void {
+    width.value = clampWidth(next);
+    localStorage.setItem(WIDTH_STORAGE_KEY, String(width.value));
   }
 
   function onPointerMove(event: PointerEvent): void {
@@ -67,5 +77,15 @@ export function useSidebarWidth() {
     document.body.style.userSelect = "none";
   }
 
-  return { width, startDrag };
+  /** Двойной клик по разделителю и Home возвращают стандартную ширину. */
+  function resetWidth(): void {
+    setWidth(SIDEBAR_DEFAULT_WIDTH);
+  }
+
+  /** Стрелки на разделителе меняют ширину шагом 16px. */
+  function resizeBy(delta: number): void {
+    setWidth(width.value + delta);
+  }
+
+  return { width, startDrag, resetWidth, resizeBy };
 }

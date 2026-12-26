@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
+import { composerDraft, setComposerDraft } from "../../lib/modules/composer-drafts";
 import { removeQueuedMessage } from "../../lib/modules/session-manager";
+import { focusComposer } from "../../lib/modules/ui-focus";
 import type { QueuedMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import RollingCount from "../ui/RollingCount.vue";
@@ -10,6 +12,15 @@ const props = defineProps<{ tabId: string; items: QueuedMessage[] }>();
 
 /** Скрытый контекст (shell-команды) в панели очереди не показываем. */
 const visibleItems = computed(() => props.items.filter((item) => !item.hidden));
+
+/** Правит сообщение до отправки: убирает из очереди и возвращает в поле
+ *  ввода, дописывая к черновику, чтобы набранное не пропало. */
+function editQueued(item: QueuedMessage): void {
+  removeQueuedMessage(props.tabId, item.id);
+  const draft = composerDraft(props.tabId);
+  setComposerDraft(props.tabId, draft.trim() ? `${draft.trimEnd()}\n${item.text}` : item.text);
+  focusComposer();
+}
 </script>
 
 <template>
@@ -19,17 +30,28 @@ const visibleItems = computed(() => props.items.filter((item) => !item.hidden));
         <Icon name="clock" :size="12" />
         <span>В очереди · <RollingCount :value="visibleItems.length" /></span>
       </div>
-      <div v-for="item in visibleItems" :key="item.id" class="queue-item">
-        <span class="queue-text">{{ item.text || "(изображение)" }}</span>
-        <span v-if="item.images?.length" class="queue-images">+{{ item.images.length }} фото</span>
-        <button
-          class="queue-remove"
-          :aria-label="`Убрать из очереди: ${item.text || 'изображение'}`"
-          title="Убрать из очереди"
-          @click="removeQueuedMessage(tabId, item.id)"
-        >
-          <Icon name="x" :size="12" />
-        </button>
+      <div class="queue-items">
+        <div v-for="item in visibleItems" :key="item.id" class="queue-item">
+          <span class="queue-text" :title="item.text || undefined">{{ item.text || "(изображение)" }}</span>
+          <span v-if="item.images?.length" class="queue-images">+{{ item.images.length }} фото</span>
+          <button
+            v-if="!item.images?.length"
+            class="queue-edit"
+            :aria-label="`Вернуть в поле ввода: ${item.text || 'изображение'}`"
+            title="Вернуть в поле ввода"
+            @click="editQueued(item)"
+          >
+            <Icon name="pencil" :size="12" />
+          </button>
+          <button
+            class="queue-remove"
+            :aria-label="`Убрать из очереди: ${item.text || 'изображение'}`"
+            title="Убрать из очереди"
+            @click="removeQueuedMessage(tabId, item.id)"
+          >
+            <Icon name="x" :size="12" />
+          </button>
+        </div>
       </div>
     </div>
   </Transition>
@@ -43,15 +65,27 @@ const visibleItems = computed(() => props.items.filter((item) => !item.hidden));
   display: flex;
   flex-direction: column;
   gap: 4px;
+  /* Длинная очередь не должна съедать ленту: список листается внутри. */
+  max-height: min(200px, 26vh);
 }
 
 .queue-title {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 6px;
   color: var(--accent);
   font-size: 12px;
   font-weight: 600;
+}
+
+.queue-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .queue-item {
@@ -62,6 +96,7 @@ const visibleItems = computed(() => props.items.filter((item) => !item.hidden));
   color: var(--text-dim);
 }
 
+.queue-edit,
 .queue-remove {
   display: inline-flex;
   align-items: center;
@@ -76,6 +111,7 @@ const visibleItems = computed(() => props.items.filter((item) => !item.hidden));
   color: var(--text-faint);
 }
 
+.queue-edit:hover,
 .queue-remove:hover {
   color: var(--text);
   background: var(--hover-strong);
@@ -113,6 +149,29 @@ const visibleItems = computed(() => props.items.filter((item) => !item.hidden));
 
   .queue-title {
     font-size: 13px;
+  }
+
+  .queue-item {
+    min-height: 42px;
+    gap: 6px;
+  }
+
+  .queue-edit,
+  .queue-remove {
+    width: 42px;
+    height: 42px;
+    border-radius: 8px;
+  }
+
+  .queue-remove {
+    margin-right: -8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panel-slide-enter-from,
+  .panel-slide-leave-to {
+    transform: none;
   }
 }
 </style>

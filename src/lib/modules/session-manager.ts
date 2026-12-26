@@ -1,6 +1,11 @@
 import { computed, reactive, ref, watch } from "vue";
 
 import { isTauri, onEventSocketOpen, onSessionTitleChanged, onWorkspaceTabs, type SessionTitleChange } from "../api/transport";
+import { pruneComposerDrafts, removeComposerDraft } from "./composer-drafts";
+import { forgetClosedTab, rememberClosedTab, takeClosedTab } from "./closed-tabs";
+import { forgetChatScroll, pruneChatScrollPositions } from "./chat-scroll-memory";
+import { removeImageAttachments } from "../composables/useImageAttachments";
+import { pruneComposerHistory, removeComposerHistory, rememberSentMessage } from "./composer-history";
 import { randomUuid } from "./uuid";
 import {
   answerPermission,
@@ -137,6 +142,9 @@ let reconnectResyncPending = false;
 
 /** Восстановление рабочего пространства и подписка на события при старте. */
 export async function initSessionManager(): Promise<void> {
+  // Запоминаем активную вкладку до подписки на рассылку: вкладка из чужой
+  // рассылки могла бы перезаписать память раньше восстановления списка.
+  const rememberedActiveTab = readRememberedActiveTab();
   // Общий список вкладок с хоста: что открыто на основной машине или
   // добавлено другим устройством, зеркалится во всех окнах.
   onWorkspaceTabs(applyWorkspaceTabs);
@@ -154,7 +162,7 @@ export async function initSessionManager(): Promise<void> {
   });
   await migrateLegacySessionTitles();
   await refreshRecentSessions();
-  await restoreWorkspaceTabs();
+  await restoreWorkspaceTabs(rememberedActiveTab);
   await restoreLiveSessions();
   initialSyncComplete = true;
   if (reconnectResyncPending) {
@@ -217,6 +225,20 @@ async function loadLocalCommands(cwd?: string): Promise<void> {
 /** Обновляет список последних сессий из хранилища Claude Code. */
 let refreshInFlight: Promise<void> | null = null;
 let refreshQueued = false;
+let lastFocusRefreshAt = Date.now();
+const FOCUS_REFRESH_INTERVAL_MS = 10_000;
+
+/**
+ * Окно снова в фокусе (вернулись из терминала или с другого приложения):
+ * подтягиваем новые сессии, но не чаще раза в 10 секунд, чтобы переключение
+ * окон не дергало диск и бэкенд.
+ */
+export function refreshRecentSessionsOnFocus(): void {
+  const now = Date.now();
+  if (now - lastFocusRefreshAt < FOCUS_REFRESH_INTERVAL_MS) return;
+  lastFocusRefreshAt = now;
+  void refreshRecentSessions();
+}
 
 export async function refreshRecentSessions(): Promise<void> {
   if (refreshInFlight) {
@@ -318,6 +340,7 @@ export function activateTab(id: string): void {
   const previous = tabs.find((candidate) => candidate.id === activeTabId.value);
   if (previous?.outcome) previous.outcome = null;
   activeTabId.value = id;
+  rememberActiveTab(id);
   const current = tabs.find((candidate) => candidate.id === id);
   if (current?.outcome) current.outcome = null;
   void closePreviewTabs(id);
@@ -365,6 +388,7 @@ export async function removeSession(sessionId: string): Promise<void> {
   });
   await requestDeleteSession(sessionId);
   forgetSessionModel(sessionId);
+  forgetClosedTab(sessionId);
   await refreshRecentSessions();
 }
 
@@ -395,32 +419,46 @@ export function removeQueuedMessage(tabId: string, messageId: string): void {
 /**
  * Вкладки-просмотры (не закрепленные) существуют, только пока активны:
  * при переходе в другую вкладку или открытии другой сессии закрываются.
+ * Черновик, история и вложения такой вкладки остаются за ней: вернувшись
+ * в сессию из списка, пользователь продолжит с того же места.
  */
 async function closePreviewTabs(keepId?: string): Promise<void> {
   const stale = tabs.filter((tab) => !tab.pinned && tab.id !== keepId);
   for (const tab of stale) {
-    await closeTab(tab.id);
+    await closeTab(tab.id, true);
   }
 }
 
 /** Закрывает вкладку: убирает ее из общего списка и отписывает клиента от
  *  событий сессии (процесс остановится, если этот клиент был последним
  *  подписчиком). */
-export async function closeTab(id: string): Promise<void> {
+export async function closeTab(id: string, preserveLocalState = false): Promise<void> {
   const closed = tabs.find((tab) => tab.id === id);
   if (!closed) return;
   const pinned = closed.pinned;
+  // Автозакрытие просмотра и пустые новые сессии не считаются закрытыми:
+  // Ctrl+Shift+T возвращает только то, что было настоящей вкладкой.
+  if (
+    !preserveLocalState &&
+    (closed.hasTranscript || recentSessions.value.some((session) => session.id === id))
+  ) {
+    rememberClosedTab({ id: closed.id, cwd: closed.cwd, title: closed.title, pinned });
+  }
   if (!isTauri() && hostWorkspaceIds.has(id)) {
     // Удаленное устройство закрывает вкладку только у себя: список хоста
     // не меняется, вкладка скрыта здесь, пока хост сам ее не уберет.
     hostWorkspaceIds.delete(id);
     locallyClosedHostIds.add(id);
   }
-  removeTabLocally(id);
+  removeTabLocally(id, preserveLocalState);
   if (pinned && isTauri()) {
     // Закрепленная вкладка уходит из общего списка: остальные устройства
     // закроют ее у себя по рассылке рабочего пространства.
-    void workspaceRemoveTab(id).catch(() => {});
+    const removal = workspaceRemoveTab(id).catch(() => {});
+    pendingWorkspaceRemovals.set(id, removal);
+    void removal.finally(() => {
+      if (pendingWorkspaceRemovals.get(id) === removal) pendingWorkspaceRemovals.delete(id);
+    });
   }
   try {
     // Закрытие вкладки - не остановка сессии: просто отписываемся от событий.
@@ -428,6 +466,45 @@ export async function closeTab(id: string): Promise<void> {
   } catch {
     // Процесс уже мог завершиться сам; вкладку все равно убираем.
   }
+}
+
+/** Снятия закрепленных вкладок из общего пространства, которые еще идут. */
+const pendingWorkspaceRemovals = new Map<string, Promise<unknown>>();
+
+/** Ctrl+Shift+T: возвращает последнюю закрытую вкладку. Закрепленная снова
+ *  становится закрепленной и возвращается в общий список устройств. */
+export async function reopenClosedTab(): Promise<void> {
+  const snapshot = takeClosedTab();
+  if (!snapshot) return;
+  const existing = tabs.find((tab) => tab.id === snapshot.id);
+  if (existing) {
+    activateTab(existing.id);
+    return;
+  }
+  const recent = recentSessions.value.find((session) => session.id === snapshot.id);
+  const meta: SessionMeta = recent ?? {
+    id: snapshot.id,
+    cwd: snapshot.cwd,
+    title: snapshot.title,
+    lastUpdatedMs: Date.now(),
+  };
+  try {
+    await openSession(meta);
+    if (!snapshot.pinned) return;
+    // Сначала дожидаемся снятия из пространства: иначе рассылка могла бы
+    // прийти раньше добавления и тут же закрыть восстановленную вкладку.
+    await pendingWorkspaceRemovals.get(snapshot.id)?.catch(() => {});
+    pinSessionTab(snapshot.id);
+  } catch {
+    // Не вышло открыть: снимок остается в стеке до следующей попытки.
+    rememberClosedTab(snapshot);
+  }
+}
+
+/** Есть ли еще вкладка с таким id: лента проверяет это при размонтировании,
+ *  чтобы закрытая вкладка не сохранила позицию чтения. */
+export function hasOpenTab(tabId: string): boolean {
+  return tabs.some((tab) => tab.id === tabId);
 }
 
 /** "/clear": CLI начинает новый транскрипт с другим id сессии. */
@@ -507,6 +584,7 @@ export async function sendMessage(tabId: string, text: string, images: string[] 
   try {
     await ensureProcess(tab);
     await sendUserMessage(tabId, uuid, text, images.map(toWireImage));
+    rememberSentMessage(tabId, text);
     tab.hasTranscript = true;
     pinTab(tab);
   } catch (error) {
@@ -521,6 +599,34 @@ export async function sendMessage(tabId: string, text: string, images: string[] 
       timestampMs: Date.now(),
     });
   }
+}
+
+/**
+ * Id ошибки API, которую можно повторить: она последняя в ленте, ход не
+ * идет, а прямо перед ней стоит реплика пользователя (ее и переотправим).
+ */
+export function retryableApiErrorId(tab: SessionTab): string | null {
+  if (tab.busy) return null;
+  const last = tab.messages.at(-1);
+  if (!last || last.kind !== "assistant" || !last.isError || !isApiErrorMessage(last.text)) return null;
+  const previous = tab.messages.at(-2);
+  if (!previous || previous.kind !== "user") return null;
+  if (!previous.text.trim() && (previous.images?.length ?? 0) === 0) return null;
+  return last.id;
+}
+
+/**
+ * Повтор последней реплики после ошибки API: старый пузырь и баннер ошибки
+ * заменяются одной новой отправкой, чтобы в ленте не было дубля. Повторное
+ * нажатие отсекается проверкой busy и исчезнувшим id ошибки.
+ */
+export async function retryApiError(tabId: string): Promise<void> {
+  const tab = tabs.find((candidate) => candidate.id === tabId);
+  if (!tab || !retryableApiErrorId(tab)) return;
+  const userMessage = tab.messages.at(-2);
+  if (!userMessage) return;
+  tab.messages.splice(tab.messages.length - 2, 2);
+  await sendMessage(tab.id, userMessage.text, userMessage.images ?? []);
 }
 
 /**
@@ -911,6 +1017,7 @@ function createTab(init: {
   tabs.push(tab);
   if (init.activate !== false) {
     activeTabId.value = tab.id;
+    rememberActiveTab(tab.id);
     deactivateSettingsTab();
   }
   // Вкладка следит за сессией, даже пока процесс не запущен: если его
@@ -960,6 +1067,12 @@ async function ensureProcess(tab: SessionTab): Promise<void> {
 /** Вкладка становится постоянной только после первого отправленного
  *  сообщения и попадает в общий список, который видят все устройства:
  *  сессия, начатая с телефона, тоже должна появиться на основной машине. */
+/** Закрепляет вкладку-просмотр по кнопке: переход на другую ее не закроет. */
+export function pinSessionTab(id: string): void {
+  const tab = tabs.find((candidate) => candidate.id === id);
+  if (tab) pinTab(tab);
+}
+
 function pinTab(tab: SessionTab): void {
   if (tab.pinned) return;
   tab.pinned = true;
@@ -1300,6 +1413,25 @@ function stripImagePlaceholders(text: string): string {
 
 /** Ключ старого localStorage: вкладки жили только в окне до общего списка. */
 const LEGACY_TABS_KEY = "onto.open-tabs";
+/** Активная вкладка окна/браузера: после перезагрузки открывается она же. */
+const ACTIVE_TAB_KEY = "onto.active-tab";
+
+function rememberActiveTab(id: string | null): void {
+  try {
+    if (id) localStorage.setItem(ACTIVE_TAB_KEY, id);
+    else localStorage.removeItem(ACTIVE_TAB_KEY);
+  } catch {
+    // Переполнение хранилища не критично: вкладка просто не запомнится.
+  }
+}
+
+function readRememberedActiveTab(): string | null {
+  try {
+    return localStorage.getItem(ACTIVE_TAB_KEY);
+  } catch {
+    return null;
+  }
+}
 /** Вкладки, чье добавление в общий список еще в пути: рассылка от другого
  *  устройства, пришедшая раньше ответа, не должна их закрывать. */
 const pendingWorkspaceAdds = new Set<string>();
@@ -1362,7 +1494,7 @@ async function watchOpenTabs(): Promise<void> {
  * запуске после обновления переносит туда закрепленные вкладки старого окна
  * из localStorage: локальная машина ведущая, что в ней - то и на клиентах.
  */
-async function restoreWorkspaceTabs(): Promise<void> {
+async function restoreWorkspaceTabs(rememberedActiveTab: string | null): Promise<void> {
   let remote: WorkspaceTab[];
   try {
     remote = await workspaceTabs();
@@ -1417,7 +1549,12 @@ async function restoreWorkspaceTabs(): Promise<void> {
       }),
     );
   }
-  activeTabId.value = restored[0]?.id ?? null;
+  pruneComposerDrafts(new Set(tabs.map((tab) => tab.id)));
+  pruneComposerHistory(new Set(tabs.map((tab) => tab.id)));
+  pruneChatScrollPositions(new Set(tabs.map((tab) => tab.id)));
+  const initialTab = restored.find((tab) => tab.id === rememberedActiveTab) ?? restored[0];
+  activeTabId.value = initialTab?.id ?? null;
+  rememberActiveTab(activeTabId.value);
   // Подписка раньше истории: иначе живое сообщение, пришедшее во время ее
   // чтения, потерялось бы. Истории грузятся параллельно.
   await Promise.all(restored.map((tab) => waitForTabWatch(tab.id)));
@@ -1552,12 +1689,19 @@ async function prepareWorkspaceTab(tab: SessionTab): Promise<void> {
 
 /** Убирает вкладку из локального списка; отписку от событий сессии
  *  каждый вызывающий делает сам (она не останавливает процесс). */
-function removeTabLocally(id: string): void {
+function removeTabLocally(id: string, preserveLocalState = false): void {
   const index = tabs.findIndex((tab) => tab.id === id);
   if (index < 0) return;
   tabs.splice(index, 1);
+  if (!preserveLocalState) {
+    forgetChatScroll(id);
+    removeComposerDraft(id);
+    removeComposerHistory(id);
+    removeImageAttachments(id);
+  }
   if (activeTabId.value === id) {
     activeTabId.value = tabs[Math.min(index, tabs.length - 1)]?.id ?? null;
+    rememberActiveTab(activeTabId.value);
   }
 }
 

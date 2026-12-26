@@ -33,22 +33,34 @@ function connectedAt(timestampMs: number): string {
 
 <template>
   <div v-if="clients.length > 0" class="remote-clients">
-    <button class="remote-badge" :class="{ active: open }" :title="title" @click="open = !open">
+    <button
+      class="remote-badge"
+      :class="{ active: open }"
+      :title="title"
+      :aria-expanded="open"
+      aria-haspopup="dialog"
+      :aria-label="title"
+      @click="open = !open"
+    >
       <span class="remote-dot" />
       <Icon name="smartphone" :size="14" />
       <span class="remote-count">{{ clients.length }}</span>
     </button>
-    <div v-if="open" class="remote-backdrop" @click="open = false" />
-    <div v-if="open" class="remote-menu">
-      <p class="remote-title">Подключены по сети</p>
-      <div v-for="client in clients" :key="client.clientId" class="remote-row">
-        <Icon class="remote-row-icon" name="smartphone" :size="15" />
-        <div class="remote-info">
-          <span class="remote-name">{{ describeUserAgent(client.userAgent) }}</span>
-          <span class="remote-meta">{{ client.ip }} · с {{ connectedAt(client.connectedAtMs) }}</span>
+    <Transition name="overlay-fade">
+      <div v-if="open" class="remote-backdrop" @click="open = false" />
+    </Transition>
+    <Transition name="remote-pop">
+      <div v-if="open" class="remote-menu" role="dialog" :aria-label="title">
+        <p class="remote-title">Подключены по сети</p>
+        <div v-for="client in clients" :key="client.clientId" class="remote-row">
+          <Icon class="remote-row-icon" name="smartphone" :size="15" />
+          <div class="remote-info">
+            <span class="remote-name">{{ describeUserAgent(client.userAgent) }}</span>
+            <span class="remote-meta">{{ client.ip }} · с {{ connectedAt(client.connectedAtMs) }}</span>
+          </div>
         </div>
       </div>
-    </div>
+    </Transition>
   </div>
 </template>
 
@@ -160,8 +172,34 @@ function connectedAt(timestampMs: number): string {
   font-variant-numeric: tabular-nums;
 }
 
+/* Список раскрывается из-под кнопки справа: тот же почерк, что у меню
+   режима и модели. Уход короче входа. */
+.remote-pop-enter-active {
+  transition:
+    opacity 0.16s ease,
+    transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.remote-pop-leave-active {
+  transition:
+    opacity 0.12s ease,
+    transform 0.14s ease-in;
+}
+
+.remote-pop-enter-from,
+.remote-pop-leave-to {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.98);
+  transform-origin: top right;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .remote-badge:active {
+    transform: none;
+  }
+
+  .remote-pop-enter-from,
+  .remote-pop-leave-to {
     transform: none;
   }
 }

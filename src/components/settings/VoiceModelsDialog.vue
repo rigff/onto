@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from "vue";
+import { onBeforeUnmount, onMounted, ref } from "vue";
 
+import { useFocusTrap } from "../../lib/composables/useFocusTrap";
 import Icon from "../ui/Icon.vue";
 import VoiceModelsBrowser from "./VoiceModelsBrowser.vue";
 
 const emit = defineEmits<{ close: [] }>();
+const dialogElement = ref<HTMLElement | null>(null);
+useFocusTrap(dialogElement, { initialSelector: ".search" });
 
 /** Esc закрывает панель раньше общей обработки клавиш приложения. */
 function onKeydown(event: KeyboardEvent): void {
@@ -20,7 +23,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 
 <template>
   <div class="backdrop" @click="emit('close')">
-    <div class="dialog" role="dialog" aria-label="Голосовые модели" @click.stop>
+    <div ref="dialogElement" class="dialog" role="dialog" aria-modal="true" aria-label="Голосовые модели" @click.stop>
       <header class="dialog-header">
         <div>
           <h2 class="dialog-title">Голосовые модели</h2>
@@ -28,7 +31,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
             Распознавание речи идет локально (tinyasr). Модели скачиваются с Hugging Face.
           </p>
         </div>
-        <button class="dialog-close" title="Закрыть" @click="emit('close')">
+        <button class="dialog-close" aria-label="Закрыть" title="Закрыть" @click="emit('close')">
           <Icon name="x" :size="16" />
         </button>
       </header>

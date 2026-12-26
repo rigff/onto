@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from "vue";
+import { onBeforeUnmount, onMounted, ref } from "vue";
 
 import { useDirectoryBrowser } from "../../lib/composables/useDirectoryBrowser";
+import { useFocusTrap } from "../../lib/composables/useFocusTrap";
 import { registerOverlay } from "../../lib/modules/overlay-stack";
 import Icon from "../ui/Icon.vue";
 
@@ -9,6 +10,8 @@ const props = defineProps<{ initialPath?: string }>();
 const emit = defineEmits<{ select: [path: string]; close: [] }>();
 
 const { listing, loading, error, open, openHome, up } = useDirectoryBrowser();
+const pickerElement = ref<HTMLElement | null>(null);
+useFocusTrap(pickerElement);
 
 // Диалог - верхний оверлей: Esc закрывает его раньше поповера под ним.
 let disposeOverlay: (() => void) | null = null;
@@ -21,7 +24,7 @@ onBeforeUnmount(() => disposeOverlay?.());
 
 <template>
   <div class="picker-backdrop" @click.self="emit('close')">
-    <div class="picker" role="dialog" aria-label="Выбор рабочей папки">
+    <div ref="pickerElement" class="picker" role="dialog" aria-modal="true" aria-label="Выбор рабочей папки">
       <header class="picker-header">
         <span class="picker-path" :title="listing?.path">{{ listing?.path ?? "..." }}</span>
         <button
@@ -84,7 +87,7 @@ onBeforeUnmount(() => disposeOverlay?.());
   display: flex;
   flex-direction: column;
   width: min(480px, 100%);
-  max-height: min(560px, 80vh);
+  max-height: min(560px, 100%);
   background: var(--glass-panel);
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -214,7 +217,7 @@ onBeforeUnmount(() => disposeOverlay?.());
 
   .picker {
     width: 100%;
-    max-height: 84vh;
+    max-height: 84%;
     border-radius: 18px 18px 0 0;
     padding-bottom: env(safe-area-inset-bottom);
   }

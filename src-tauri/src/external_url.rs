@@ -13,6 +13,19 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     platform::open(url)
 }
 
+/// Открывает существующий локальный файл приложением по умолчанию (редактор,
+/// просмотрщик). Путь проверяется: это не URL и не каталог.
+pub fn open_local_file(path: String) -> Result<(), String> {
+    let path = path.trim();
+    if path.is_empty()
+        || path.chars().any(char::is_control)
+        || !std::path::Path::new(path).is_file()
+    {
+        return Err("Файл не найден".to_string());
+    }
+    platform::open(path).map_err(|_| "Не удалось открыть файл".to_string())
+}
+
 fn has_allowed_scheme(url: &str) -> bool {
     ALLOWED_SCHEMES.iter().any(|scheme| {
         url.len() > scheme.len()
@@ -95,5 +108,17 @@ mod platform {
             .spawn()
             .map(|_| ())
             .map_err(|error| format!("Не удалось открыть ссылку: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_local_file_rejects_missing_and_control_chars() {
+        assert!(open_local_file("   ".to_string()).is_err());
+        assert!(open_local_file("D:/onto-definitely-missing-file-xyz.txt".to_string()).is_err());
+        assert!(open_local_file("bad\npath".to_string()).is_err());
     }
 }

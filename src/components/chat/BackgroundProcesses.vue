@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 
+import { registerOverlay } from "../../lib/modules/overlay-stack";
 import { clearFinishedBackgroundTasks } from "../../lib/modules/session-manager";
 import type { BackgroundTask, SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
@@ -19,6 +20,15 @@ const FILTERS: Array<{ value: TaskFilter; label: string }> = [
 
 const open = ref(false);
 const filter = ref<TaskFilter>("all");
+
+// Открытый поповер - верхний оверлей: Esc закрывает его, а не прерывает ход.
+let disposeOverlay: (() => void) | null = null;
+watch(open, (value) => {
+  disposeOverlay?.();
+  disposeOverlay = null;
+  if (value) disposeOverlay = registerOverlay(() => { open.value = false; });
+});
+onBeforeUnmount(() => disposeOverlay?.());
 
 const activeCount = computed(
   () => props.tab.backgroundTasks.filter((task) => task.status === "running").length,
@@ -58,6 +68,9 @@ function emptyLabel(): string {
     <button
       class="bg-toggle"
       :class="{ active: open, running: activeCount > 0 }"
+      :aria-expanded="open"
+      aria-haspopup="dialog"
+      :aria-label="`Фоновые процессы: ${tab.backgroundTasks.length}${activeCount > 0 ? `, работает ${activeCount}` : ''}`"
       :title="`Фоновые процессы: ${tab.backgroundTasks.length}${activeCount > 0 ? `, работает ${activeCount}` : ''}`"
       @click="open = !open"
     >
@@ -69,7 +82,7 @@ function emptyLabel(): string {
       <div v-if="open" class="bg-backdrop" @click="open = false" />
     </Transition>
     <Transition name="bg-pop">
-      <div v-if="open" class="bg-popover">
+      <div v-if="open" class="bg-popover" role="dialog" aria-label="Фоновые процессы">
         <div class="popover-header">
           <span class="popover-title">Фоновые процессы</span>
           <button
@@ -87,6 +100,7 @@ function emptyLabel(): string {
             :key="item.value"
             class="filter-chip"
             :class="{ active: filter === item.value }"
+            :aria-pressed="filter === item.value"
             @click="filter = item.value"
           >
             {{ item.label }} {{ countFor(item.value) }}
@@ -284,8 +298,47 @@ function emptyLabel(): string {
   }
 }
 
+@media (max-width: 720px) {
+  /* На телефоне чип фоновых процессов и элементы поповера - мишени 42px. */
+  .bg-toggle {
+    min-height: 42px;
+    padding: 9px 10px;
+    gap: 5px;
+  }
+
+  .bg-toggle svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .bg-popover {
+    width: min(360px, calc(100vw - 24px));
+  }
+
+  .filter-chip {
+    min-height: 42px;
+    padding: 8px 12px;
+    font-size: 13px;
+  }
+
+  .clear-finished {
+    min-height: 42px;
+    padding: 8px 10px;
+    font-size: 13px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .bg-toggle:active {
+    transform: none;
+  }
+
+  .bg-live-dot {
+    animation: none;
+  }
+
+  .bg-pop-enter-from,
+  .bg-pop-leave-to {
     transform: none;
   }
 }

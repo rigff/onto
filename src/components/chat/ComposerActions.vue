@@ -163,9 +163,7 @@ defineEmits<{ stop: []; send: [] }>();
 @media (prefers-reduced-motion: reduce) {
   .send,
   .stop,
-  .action-swap-move,
-  .action-swap-enter-active,
-  .action-swap-leave-active {
+  .action-swap-move {
     transition: none;
   }
 

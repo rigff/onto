@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 
 import { appVersion } from "../../lib/api/app";
 import ThemeSection from "./ThemeSection.vue";
 import VisualSection from "./VisualSection.vue";
 import ActivitySection from "./ActivitySection.vue";
+import HotkeysSection from "./HotkeysSection.vue";
 import MessageFilesSection from "./MessageFilesSection.vue";
 import StatusBarSection from "./StatusBarSection.vue";
 import VoiceModelsDialog from "./VoiceModelsDialog.vue";
@@ -13,8 +14,51 @@ import WebAccessSection from "./WebAccessSection.vue";
 
 const voiceModelsDialogOpen = ref(false);
 const version = ref<string | null>(null);
+const bodyElement = ref<HTMLElement | null>(null);
 
-onMounted(() => {
+/** Место в настройках помним между открытиями вкладки: вернувшись к голосу
+ *  или веб-доступу, не приходится листать заново. */
+const SCROLL_STORAGE_KEY = "onto.settings-scroll";
+let scrollSaveTimer: number | undefined;
+
+function saveScrollPosition(): void {
+  window.clearTimeout(scrollSaveTimer);
+  scrollSaveTimer = undefined;
+  const body = bodyElement.value;
+  if (!body) return;
+  try {
+    localStorage.setItem(SCROLL_STORAGE_KEY, String(Math.round(body.scrollTop)));
+  } catch {
+    // Хранилище недоступно: настройки просто откроются сверху.
+  }
+}
+
+function onBodyScroll(): void {
+  if (scrollSaveTimer !== undefined) return;
+  scrollSaveTimer = window.setTimeout(saveScrollPosition, 150);
+}
+
+/** Якорные разделы настроек: короткие подписи, ведут к своей секции. */
+const SETTINGS_SECTIONS = [
+  { id: "settings-theme", label: "Тема" },
+  { id: "settings-visual", label: "Визуал" },
+  { id: "settings-activity", label: "Лента" },
+  { id: "settings-files", label: "Файлы" },
+  { id: "settings-statusbar", label: "Статус-бар" },
+  { id: "settings-voice", label: "Голос" },
+  { id: "settings-hotkeys", label: "Клавиши" },
+  { id: "settings-web", label: "Веб-доступ" },
+] as const;
+
+function scrollToSection(id: string): void {
+  const body = bodyElement.value;
+  const target = document.getElementById(id);
+  if (!body || !target) return;
+  const top = target.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
+  body.scrollTo({ top: Math.max(0, top - 8), behavior: "smooth" });
+}
+
+onMounted(async () => {
   // Версия приходит из бэкенда (Cargo.toml): одинаково в окне и в браузере.
   void appVersion()
     .then((value) => {
@@ -23,27 +67,51 @@ onMounted(() => {
     .catch(() => {
       // Версию узнать не удалось: подвал просто скрыт.
     });
+  await nextTick();
+  const body = bodyElement.value;
+  if (!body) return;
+  try {
+    const stored = Number(localStorage.getItem(SCROLL_STORAGE_KEY));
+    if (Number.isFinite(stored) && stored > 0) body.scrollTop = stored;
+  } catch {
+    // Битое хранилище: открываем настройки сверху.
+  }
 });
+
+onBeforeUnmount(saveScrollPosition);
 </script>
 
 <template>
   <section class="settings-view">
     <header class="settings-header">
       <h1 class="settings-title">Настройки</h1>
+      <nav class="settings-nav" aria-label="Разделы настроек">
+        <button
+          v-for="section in SETTINGS_SECTIONS"
+          :key="section.id"
+          class="settings-nav-chip"
+          @click="scrollToSection(section.id)"
+        >
+          {{ section.label }}
+        </button>
+      </nav>
     </header>
-    <div class="settings-body">
+    <div ref="bodyElement" class="settings-body" @scroll="onBodyScroll">
       <div class="settings-content">
-        <ThemeSection />
-        <VisualSection />
-        <ActivitySection />
-        <MessageFilesSection />
-        <StatusBarSection />
-        <VoiceModelsSetting @open="voiceModelsDialogOpen = true" />
-        <WebAccessSection />
+        <ThemeSection id="settings-theme" />
+        <VisualSection id="settings-visual" />
+        <ActivitySection id="settings-activity" />
+        <MessageFilesSection id="settings-files" />
+        <StatusBarSection id="settings-statusbar" />
+        <VoiceModelsSetting id="settings-voice" @open="voiceModelsDialogOpen = true" />
+        <HotkeysSection id="settings-hotkeys" />
+        <WebAccessSection id="settings-web" />
       </div>
     </div>
     <footer v-if="version" class="settings-footer">v{{ version }}</footer>
-    <VoiceModelsDialog v-if="voiceModelsDialogOpen" @close="voiceModelsDialogOpen = false" />
+    <Transition name="overlay-dialog">
+      <VoiceModelsDialog v-if="voiceModelsDialogOpen" @close="voiceModelsDialogOpen = false" />
+    </Transition>
   </section>
 </template>
 
@@ -57,15 +125,52 @@ onMounted(() => {
 }
 
 .settings-header {
-  padding: 12px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 20px 10px;
   border-bottom: 1px solid var(--border);
 }
 
 .settings-title {
   margin: 0;
-  font-size: 16px;
+  font-size: 18px;
   font-weight: 600;
   color: var(--text);
+}
+
+.settings-nav {
+  display: flex;
+  gap: 6px;
+  max-width: 760px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.settings-nav-chip {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-dim);
+  font-size: 12px;
+  white-space: nowrap;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease,
+    transform 0.12s ease;
+}
+
+.settings-nav-chip:hover {
+  background: var(--hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.settings-nav-chip:active {
+  transform: scale(0.96);
 }
 
 .settings-body {
@@ -92,11 +197,14 @@ onMounted(() => {
 
 @media (max-width: 720px) {
   .settings-header {
-    padding: 12px 14px;
+    gap: 8px;
+    padding: 10px 14px;
   }
 
-  .settings-title {
-    font-size: 18px;
+  .settings-nav-chip {
+    min-height: 42px;
+    padding: 9px 14px;
+    font-size: 14px;
   }
 
   .settings-content {
@@ -107,6 +215,12 @@ onMounted(() => {
   .settings-footer {
     padding: 10px 14px;
     font-size: 13px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-nav-chip:active {
+    transform: none;
   }
 }
 </style>

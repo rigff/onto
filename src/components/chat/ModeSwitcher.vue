@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 
+import { useMenuNavigation } from "../../lib/composables/useMenuNavigation";
 import { registerOverlay } from "../../lib/modules/overlay-stack";
 import {
   PERMISSION_MODES,
@@ -14,6 +15,15 @@ import Icon from "../ui/Icon.vue";
 const props = defineProps<{ tab: SessionTab }>();
 
 const open = ref(false);
+const triggerElement = ref<HTMLElement | null>(null);
+const menuElement = ref<HTMLElement | null>(null);
+const { onMenuKeydown } = useMenuNavigation({
+  open,
+  menu: menuElement,
+  trigger: triggerElement,
+  itemSelector: ".mode-item",
+  activeSelector: ".mode-item.active",
+});
 const current = computed(() => props.tab.permissionMode ?? "default");
 
 // Открытое меню - верхний оверлей: Esc закрывает его, а не прерывает ход.
@@ -34,9 +44,13 @@ async function choose(mode: PermissionMode): Promise<void> {
 <template>
   <div class="mode-switcher">
     <button
+      ref="triggerElement"
       class="mode-button"
       :class="`mode-${current}`"
-      title="Режим разрешений: клик - выбрать, Ctrl+Shift+M - переключить"
+      :aria-expanded="open"
+      aria-haspopup="menu"
+      :aria-label="`Режим разрешений: ${permissionModeLabel(current)}`"
+      :title="`Режим разрешений: ${permissionModeLabel(current)} · клик - выбрать, Ctrl+Shift+M - переключить`"
       @click="open = !open"
     >
       <span class="mode-dot" />
@@ -45,11 +59,20 @@ async function choose(mode: PermissionMode): Promise<void> {
     </button>
     <div v-if="open" class="mode-backdrop" @click="open = false" />
     <Transition name="mode-pop">
-      <div v-if="open" class="mode-menu">
+      <div
+        v-if="open"
+        ref="menuElement"
+        class="mode-menu"
+        role="menu"
+        aria-label="Режим разрешений"
+        @keydown="onMenuKeydown"
+      >
         <button
           v-for="mode in PERMISSION_MODES"
           :key="mode.value"
           class="mode-item"
+          role="menuitemradio"
+          :aria-checked="mode.value === current"
           :class="[`mode-${mode.value}`, { active: mode.value === current }]"
           @click="choose(mode.value)"
         >
@@ -203,7 +226,7 @@ async function choose(mode: PermissionMode): Promise<void> {
 
 @media (max-width: 720px) {
   .mode-button {
-    min-height: 36px;
+    min-height: 42px;
     padding: 7px 8px;
     gap: 6px;
     border-radius: 8px;
@@ -221,8 +244,14 @@ async function choose(mode: PermissionMode): Promise<void> {
     height: 8px;
   }
 
+  /* На телефоне кнопка режима стоит не у правого края, поэтому меню
+     растягиваем по ширине области сессии над статус-баром. */
   .mode-menu {
-    width: min(300px, calc(100vw - 24px));
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: 54px;
+    width: auto;
     padding: 6px;
   }
 
@@ -242,6 +271,11 @@ async function choose(mode: PermissionMode): Promise<void> {
 
 @media (prefers-reduced-motion: reduce) {
   .mode-button:active {
+    transform: none;
+  }
+
+  .mode-pop-enter-from,
+  .mode-pop-leave-to {
     transform: none;
   }
 }

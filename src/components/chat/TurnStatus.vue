@@ -127,10 +127,5 @@ const { activity } = useTurnActivity(() => props.tab);
   .turn-spinner.waiting {
     opacity: 0.85;
   }
-
-  .turn-text-enter-active,
-  .turn-text-leave-active {
-    transition: none;
-  }
 }
 </style>

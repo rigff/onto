@@ -19,6 +19,7 @@ import {
   rememberChatExpanded,
   toggleAllChatGroups,
 } from "../../lib/modules/chat-expanded";
+import { useStableMessageKeys } from "../../lib/modules/chat-stable-keys";
 import { formatCount } from "../../lib/modules/format-count";
 import { formatDuration, formatElapsedSeconds } from "../../lib/modules/timestamps";
 import { runningStep } from "../../lib/modules/tool-activity";
@@ -33,14 +34,18 @@ import ToolUseCard from "./ToolUseCard.vue";
 
 const props = defineProps<{ items: DisplayMessage[]; live?: boolean }>();
 
-const groupKey = computed(() => `activity-${props.items[0]?.id ?? ""}`);
+const stableKey = useStableMessageKeys();
+const groupKey = computed(() => stableKey("activity", props.items[0]?.id));
 const summary = computed(() => summarizeActivity(props.items));
 const innerEntries = computed(() => buildFlatEntries(props.items));
 
 /** Ключи вложенных записей: по ним видно, раскрывал ли пользователь
  *  что-то внутри, пока хвост был плоским (F16). */
 function innerKeys(): string[] {
-  return innerEntries.value.map((entry) => entry.key);
+  return innerEntries.value.map((entry) => {
+    if (entry.kind === "toolGroup") return stableKey("group", entry.items[0]?.id);
+    return stableKey("message", entry.key);
+  });
 }
 
 // Раскрытие переживает пересборку ленты: если пользователь раскрывал
@@ -562,10 +567,10 @@ watch(
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .activity-chip-enter-active,
-  .activity-chip-leave-active,
-  .activity-entry-enter-active {
-    transition: none;
+  /* Чипы и раскрытие остаются с плавной прозрачностью, но без сдвига. */
+  .activity-chip-enter-from,
+  .activity-entry-enter-from {
+    transform: none;
   }
 }
 

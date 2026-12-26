@@ -163,6 +163,7 @@ watch(
 
   .suggestion {
     gap: 2px;
+    min-height: 42px;
     padding: 10px 10px;
     border-radius: 10px;
     font-size: 15px;

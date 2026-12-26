@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 
 import { useDiagramViewport } from "../../lib/composables/useDiagramViewport";
+import { useFocusTrap } from "../../lib/composables/useFocusTrap";
 import { useTheme } from "../../lib/composables/useTheme";
 import { copyText } from "../../lib/modules/code-copy";
 import { renderMermaidSvg } from "../../lib/modules/mermaid";
@@ -14,6 +15,11 @@ const svg = ref<string | null>(null);
 const failed = ref(false);
 const showSource = ref(false);
 const viewerOpen = ref(false);
+const viewerElement = ref<HTMLElement | null>(null);
+useFocusTrap(viewerElement, {
+  initialSelector: ".viewer-bar .bar-button:last-child",
+  active: viewerOpen,
+});
 const sourceCopied = ref(false);
 // Перенос длинных строк - переключатель отдельного блока, не глобальный.
 const wrapLines = ref(false);
@@ -28,7 +34,7 @@ async function copySource(): Promise<void> {
   }, 1500);
 }
 
-const { scale, dragging, transformStyle, zoomBy, resetView, onWheel, onPointerDown, onPointerMove, onPointerUp } =
+const { scale, dragging, transformStyle, zoomBy, resetView, handleZoomKey, onWheel, onPointerDown, onPointerMove, onPointerUp } =
   useDiagramViewport();
 
 async function renderDiagram(): Promise<void> {
@@ -55,15 +61,27 @@ function closeViewer(): void {
   viewerOpen.value = false;
 }
 
-/** Escape закрывает просмотрщик и не прерывает ход Claude. */
+/** Escape закрывает просмотрщик, + / - / 0 меняют масштаб; ход Claude не прерывается. */
 function onKeydown(event: KeyboardEvent): void {
-  if (!viewerOpen.value || event.key !== "Escape") return;
-  event.preventDefault();
-  closeViewer();
+  if (!viewerOpen.value) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeViewer();
+    return;
+  }
+  if (handleZoomKey(event)) event.preventDefault();
 }
 
-onMounted(() => window.addEventListener("keydown", onKeydown, true));
-onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
+// Слушатель клавиш просмотрщика вешается только на время его открытия.
+let keydownBound = false;
+function bindKeydown(active: boolean): void {
+  if (active === keydownBound) return;
+  keydownBound = active;
+  if (active) window.addEventListener("keydown", onKeydown, true);
+  else window.removeEventListener("keydown", onKeydown, true);
+}
+watch(viewerOpen, bindKeydown, { immediate: true });
+onBeforeUnmount(() => bindKeydown(false));
 </script>
 
 <template>
@@ -119,32 +137,34 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
     </div>
 
     <Teleport to="body">
-      <div v-if="viewerOpen" class="viewer-backdrop" @click.self="closeViewer">
-        <div class="viewer" role="dialog" aria-label="Диаграмма">
-          <div class="viewer-bar">
-            <span class="mermaid-label">Диаграмма</span>
-            <span class="mermaid-spacer" />
-            <button class="icon-button" title="Уменьшить" @click="zoomBy(1 / 1.25)">-</button>
-            <span class="viewer-zoom">{{ Math.round(scale * 100) }}%</span>
-            <button class="icon-button" title="Увеличить" @click="zoomBy(1.25)">+</button>
-            <button class="bar-button" title="Сбросить масштаб" @click="resetView">Сброс</button>
-            <button class="bar-button" title="Закрыть (Esc)" @click="closeViewer">Закрыть</button>
-          </div>
-          <div
-            ref="viewportElement"
-            class="viewer-viewport"
-            :class="{ dragging }"
-            @wheel="onWheel"
-            @pointerdown="onPointerDown"
-            @pointermove="onPointerMove"
-            @pointerup="onPointerUp"
-            @pointercancel="onPointerUp"
-            @dragstart.prevent
-          >
-            <div class="viewer-content" :style="transformStyle" v-html="svg" />
+      <Transition name="overlay-dialog">
+        <div v-if="viewerOpen" class="viewer-backdrop" @click.self="closeViewer">
+          <div ref="viewerElement" class="viewer" role="dialog" aria-modal="true" aria-label="Диаграмма">
+            <div class="viewer-bar">
+              <span class="mermaid-label">Диаграмма</span>
+              <span class="mermaid-spacer" />
+              <button class="icon-button" title="Уменьшить (-)" @click="zoomBy(1 / 1.25)">-</button>
+              <span class="viewer-zoom">{{ Math.round(scale * 100) }}%</span>
+              <button class="icon-button" title="Увеличить (+)" @click="zoomBy(1.25)">+</button>
+              <button class="bar-button" title="Сбросить масштаб (0)" @click="resetView">Сброс</button>
+              <button class="bar-button" title="Закрыть (Esc)" @click="closeViewer">Закрыть</button>
+            </div>
+            <div
+              ref="viewportElement"
+              class="viewer-viewport"
+              :class="{ dragging }"
+              @wheel="onWheel"
+              @pointerdown="onPointerDown"
+              @pointermove="onPointerMove"
+              @pointerup="onPointerUp"
+              @pointercancel="onPointerUp"
+              @dragstart.prevent
+            >
+              <div class="viewer-content" :style="transformStyle" v-html="svg" />
+            </div>
           </div>
         </div>
-      </div>
+      </Transition>
     </Teleport>
   </div>
 </template>
@@ -406,5 +426,39 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 .viewer-content :deep(svg) {
   display: block;
   max-width: none !important;
+}
+
+@media (max-width: 720px) {
+  .actions {
+    top: 4px;
+    right: 4px;
+    gap: 4px;
+  }
+
+  .action {
+    width: 32px;
+    height: 32px;
+  }
+
+  .mermaid-label {
+    display: none;
+  }
+
+  .viewer-bar {
+    padding: 6px 8px;
+    gap: 4px;
+  }
+
+  .bar-button {
+    min-height: 42px;
+    padding: 6px 10px;
+    font-size: 13px;
+  }
+
+  .icon-button {
+    min-width: 42px;
+    height: 42px;
+    font-size: 16px;
+  }
 }
 </style>

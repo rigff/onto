@@ -13,7 +13,7 @@ export const PERMISSION_MODES: PermissionModeOption[] = [
   { value: "default", label: "обычный режим", hint: "спрашивать разрешения кнопками" },
   { value: "acceptEdits", label: "правка файлов авто", hint: "правки файлов без спроса" },
   { value: "plan", label: "планирование", hint: "только читать и составлять план" },
-  { value: "auto", label: "auto mode", hint: "автономные решения, как auto mode в консоли" },
+  { value: "auto", label: "авто-режим", hint: "автономные решения без остановок, как в терминале" },
   { value: "bypassPermissions", label: "без подтверждений", hint: "выполнять всё без вопросов (опасно)" },
 ];
 

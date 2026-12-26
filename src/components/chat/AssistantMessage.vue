@@ -13,9 +13,11 @@ import ImageViewer from "./ImageViewer.vue";
 import MermaidBlock from "./MermaidBlock.vue";
 import MessageFileList from "./MessageFileList.vue";
 
-const props = defineProps<{ message: DisplayMessage; files?: MessageFileEntry[] }>();
+const props = defineProps<{ message: DisplayMessage; files?: MessageFileEntry[]; retryable?: boolean }>();
+defineEmits<{ retry: [] }>();
 const contentElement = useTemplateRef<HTMLDivElement>("contentElement");
 const openedImage = ref<string | null>(null);
+const openedGallery = ref<string[]>([]);
 
 /** Подпись под ответом: время, длительность хода и (по настройке) цена. */
 const metaLabel = computed(() => {
@@ -113,12 +115,18 @@ const segments = computed<RenderSegment[]>(() => {
   return result;
 });
 
-/** Клик по картинке в markdown открывает ее на весь экран, как диаграмму. */
+/** Клик по картинке в markdown открывает ее на весь экран, как диаграмму;
+ *  все картинки ответа становятся галереей для стрелок в просмотрщике. */
 function onContentClick(event: MouseEvent): void {
   const target = event.target;
   if (!(target instanceof HTMLImageElement)) return;
   const source = target.currentSrc || target.src;
-  if (source) openedImage.value = source;
+  if (!source) return;
+  const sources = Array.from(contentElement.value?.querySelectorAll<HTMLImageElement>("img") ?? [])
+    .map((image) => image.currentSrc || image.src)
+    .filter((item) => item.length > 0);
+  openedGallery.value = sources.includes(source) ? sources : [source];
+  openedImage.value = source;
 }
 
 /** После каждой отрисовки добавляем кнопки "копировать" к блокам кода. */
@@ -145,7 +153,16 @@ onMounted(attachCopyButtons);
       <span v-if="metaLabel" class="message-time">{{ metaLabel }}</span>
       <MessageFileList v-if="files && files.length > 0" :files="files" :message-id="message.id" />
     </div>
-    <ImageViewer v-if="openedImage" :src="openedImage" @close="openedImage = null" />
+    <button
+      v-if="message.isError && retryable"
+      class="retry"
+      title="Отправить последнюю реплику еще раз"
+      @click="$emit('retry')"
+    >
+      <Icon class="row-icon" name="refresh" :size="12" />
+      <span>Повторить</span>
+    </button>
+    <ImageViewer :src="openedImage" :gallery="openedGallery" @close="openedImage = null" />
   </div>
 </template>
 
@@ -191,6 +208,35 @@ onMounted(attachCopyButtons);
 .error-icon {
   color: var(--danger);
   margin-top: 2px;
+}
+
+/* Повтор реплики после ошибки API: кнопка справа от текста баннера. */
+.retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  align-self: center;
+  padding: 5px 10px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-dim);
+  font-size: 12px;
+  transition:
+    border-color 0.15s ease,
+    color 0.15s ease,
+    background-color 0.15s ease,
+    transform 0.12s ease;
+}
+
+.retry:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.retry:active {
+  transform: scale(0.95);
 }
 
 .content {
@@ -337,6 +383,12 @@ onMounted(attachCopyButtons);
   }
 
   .assistant-message.error .content {
+    font-size: 14px;
+  }
+
+  .retry {
+    min-height: 42px;
+    padding: 8px 14px;
     font-size: 14px;
   }
 

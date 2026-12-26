@@ -51,8 +51,28 @@ export function clearSelectedKeys(messageId: string): void {
   if (activeMessageId.value === messageId) activeMessageId.value = null;
 }
 
+/** Esc внутри блока файлов снимает его выделение (ход при этом не прерываем). */
+function clearBlockSelectionOnEscape(event: KeyboardEvent): boolean {
+  if (event.key !== "Escape") return false;
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false;
+  if (event.defaultPrevented) return false;
+  const target = event.target;
+  if (!(target instanceof Element)) return false;
+  const section = target.closest<HTMLElement>(".message-files");
+  const messageId = section?.dataset.messageId;
+  if (!messageId) return false;
+  const block = blocks.get(messageId);
+  const keys = selections.get(messageId);
+  if (!block || !block.isOpen() || !keys || keys.size === 0) return false;
+  event.preventDefault();
+  event.stopPropagation();
+  clearSelectedKeys(messageId);
+  return true;
+}
+
 /** Ctrl+C / Cmd+C копирует файлы активного раскрытого блока. */
 function onDocumentKeydown(event: KeyboardEvent): void {
+  if (clearBlockSelectionOnEscape(event)) return;
   if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return;
   if (event.defaultPrevented) return;
   // На русской раскладке event.key - кириллическая "с" (U+0441), поэтому сверяем и code.

@@ -4,7 +4,7 @@ import { useWebAccess } from "../../lib/composables/useWebAccess";
 import WebAccessConnection from "./WebAccessConnection.vue";
 
 const isWindow = isTauri();
-const { info, busy, error, draft, save, regenerate } = useWebAccess();
+const { info, busy, error, draft, dirty, saved, save, regenerate } = useWebAccess();
 </script>
 
 <template>
@@ -26,12 +26,21 @@ const { info, busy, error, draft, save, regenerate } = useWebAccess();
             <input v-model="draft.https" type="checkbox" />
             <span>HTTPS (для голоса с телефона)</span>
           </label>
-          <button class="web-save" :disabled="busy" @click="save">
-            {{ busy ? "Применяю..." : "Сохранить" }}
+          <button
+            class="web-save"
+            :class="{ saved }"
+            :disabled="busy || !dirty"
+            :title="dirty ? 'Применить настройки доступа' : 'Изменений нет'"
+            @click="save"
+          >
+            {{ busy ? "Применяю..." : saved ? "Сохранено" : "Сохранить" }}
           </button>
+          <span class="web-save-status" role="status" aria-live="polite">
+            {{ busy ? "Применяю настройки веб-доступа" : saved ? "Настройки веб-доступа сохранены" : "" }}
+          </span>
         </div>
       </div>
-      <p v-if="error || info?.error" class="web-error">{{ error ?? info?.error }}</p>
+      <p v-if="error || info?.error" class="web-error" role="alert">{{ error ?? info?.error }}</p>
       <WebAccessConnection
         v-if="info?.running"
         :info="info"
@@ -120,12 +129,28 @@ const { info, busy, error, draft, save, regenerate } = useWebAccess();
   font-size: 13px;
 }
 
-.web-save:hover {
+.web-save:hover:not(:disabled) {
   background: var(--accent-soft);
 }
 
 .web-save:disabled {
   opacity: 0.5;
+}
+
+/* Подтверждение сохранения: спокойный зеленый статус на пару секунд. */
+.web-save.saved {
+  border-color: var(--green);
+  color: var(--green);
+}
+
+/* Живой регион для озвучки состояния: визуально текст дублирует кнопка. */
+.web-save-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .web-error {
@@ -170,7 +195,7 @@ const { info, busy, error, draft, save, regenerate } = useWebAccess();
 
   .web-check {
     gap: 10px;
-    min-height: 34px;
+    min-height: 42px;
     font-size: 14px;
   }
 

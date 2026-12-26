@@ -39,6 +39,11 @@ const heading = computed(() => {
 
 const preview = computed(() => questions.value[0]?.question ?? "");
 
+/** Заголовок первого вопроса уже вынесен в шапку карточки: не дублируем. */
+function showsHeader(question: Question, index: number): boolean {
+  return index > 0 && Boolean(question.header?.trim());
+}
+
 // Выбор и свой текст по индексу вопроса; свой текст важнее выбора.
 const choices = reactive<Record<number, string[]>>({});
 const custom = reactive<Record<number, string>>({});
@@ -115,6 +120,7 @@ async function submit(): Promise<void> {
     <button
       class="card-toggle"
       :aria-expanded="!collapsed"
+      aria-controls="question-card-body"
       :title="collapsed ? 'Развернуть вопрос' : 'Свернуть вопрос'"
       @click="collapsed = !collapsed"
     >
@@ -123,9 +129,9 @@ async function submit(): Promise<void> {
       <span v-if="collapsed" class="card-preview">{{ preview }}</span>
     </button>
     <template v-if="!collapsed">
-      <div class="question-body">
+      <div id="question-card-body" class="question-body">
         <div v-for="(question, qi) in questions" :key="qi" class="question" :class="{ missing: !isAnswered(qi) }">
-          <p v-if="question.header" class="question-header">{{ question.header }}</p>
+          <p v-if="showsHeader(question, qi)" class="question-header">{{ question.header }}</p>
           <p class="question-text">{{ question.question }}</p>
           <div class="options">
             <button

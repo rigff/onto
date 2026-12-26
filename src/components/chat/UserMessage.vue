@@ -39,7 +39,7 @@ const origin = computed(() =>
       </span>
       <span v-if="message.timestampMs" class="message-time">{{ formatClock(message.timestampMs) }}</span>
     </div>
-    <ImageViewer v-if="openedImage" :src="openedImage" alt="Вложение" @close="openedImage = null" />
+    <ImageViewer :src="openedImage" :gallery="message.images" alt="Вложение" @close="openedImage = null" />
   </div>
 </template>
 

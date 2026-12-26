@@ -240,4 +240,35 @@ function confirmRemove(): void {
     transform: rotate(360deg);
   }
 }
+
+/* Телефон: кнопки строки - удобные мишени для пальца. */
+@media (max-width: 720px) {
+  .model-row {
+    padding: 10px 8px;
+    gap: 10px;
+  }
+
+  .download-button,
+  .select-button {
+    min-height: 42px;
+    padding: 6px 12px;
+  }
+
+  .delete-button {
+    width: 42px;
+    height: 42px;
+  }
+
+  .delete-confirm-cancel,
+  .delete-confirm-apply {
+    min-height: 42px;
+    padding: 4px 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinning {
+    animation: none;
+  }
+}
 </style>

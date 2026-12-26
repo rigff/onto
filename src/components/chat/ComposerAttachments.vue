@@ -1,10 +1,17 @@
 <script setup lang="ts">
+import { computed, ref } from "vue";
+
 import type { ImageAttachment } from "../../lib/composables/useImageAttachments";
 import Icon from "../ui/Icon.vue";
+import ImageViewer from "./ImageViewer.vue";
 
-defineProps<{ attachments: ImageAttachment[] }>();
+const props = defineProps<{ attachments: ImageAttachment[] }>();
 
 defineEmits<{ remove: [id: string] }>();
+
+/** Превью вложения: клик открывает картинку целиком до отправки. */
+const openedImage = ref<string | null>(null);
+const gallery = computed(() => props.attachments.map((item) => item.dataUrl));
 </script>
 
 <template>
@@ -12,12 +19,20 @@ defineEmits<{ remove: [id: string] }>();
        исчезала бы вместе с контейнером без leave-анимации. -->
   <TransitionGroup name="attachment-pop" tag="div" class="attachments">
     <div v-for="image in attachments" :key="image.id" class="attachment">
-      <img :src="image.dataUrl" class="attachment-image" />
+      <button
+        type="button"
+        class="attachment-preview"
+        title="Открыть изображение"
+        @click="openedImage = image.dataUrl"
+      >
+        <img :src="image.dataUrl" class="attachment-image" />
+      </button>
       <button class="attachment-remove" title="Убрать" @click="$emit('remove', image.id)">
         <Icon name="x" :size="12" />
       </button>
     </div>
   </TransitionGroup>
+  <ImageViewer :src="openedImage" :gallery="gallery" alt="Вложение" @close="openedImage = null" />
 </template>
 
 <style scoped>
@@ -59,7 +74,22 @@ defineEmits<{ remove: [id: string] }>();
   position: absolute;
 }
 
+.attachment-preview {
+  display: block;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.attachment-preview:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .attachment-image {
+  display: block;
   width: 64px;
   height: 64px;
   object-fit: cover;
@@ -71,6 +101,7 @@ defineEmits<{ remove: [id: string] }>();
   position: absolute;
   top: -6px;
   right: -6px;
+  z-index: 1;
   width: 18px;
   height: 18px;
   padding: 0;
@@ -97,6 +128,15 @@ defineEmits<{ remove: [id: string] }>();
 }
 
 @media (max-width: 720px) {
+  /* Много вложений листаются по вертикали внутри своей зоны: лента и поле
+     ввода не должны исчезать за стеной миниатюр. */
+  .attachments {
+    max-height: 164px;
+    overflow-y: auto;
+    padding: 8px 8px 0 0;
+    margin: -8px -8px 0 0;
+  }
+
   .attachment-image {
     width: 72px;
     height: 72px;
@@ -109,6 +149,13 @@ defineEmits<{ remove: [id: string] }>();
     height: 26px;
   }
 
+  /* Видимая кнопка маленькая, но палец ловит ее по всей площадке 42x42. */
+  .attachment-remove::before {
+    content: "";
+    position: absolute;
+    inset: -8px;
+  }
+
   .attachment-remove svg {
     width: 14px;
     height: 14px;
@@ -117,9 +164,7 @@ defineEmits<{ remove: [id: string] }>();
 
 @media (prefers-reduced-motion: reduce) {
   .attachment-remove,
-  .attachment-pop-move,
-  .attachment-pop-enter-active,
-  .attachment-pop-leave-active {
+  .attachment-pop-move {
     transition: none;
   }
 

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 
 import { isChatExpanded, rememberChatExpanded } from "../../lib/modules/chat-expanded";
+import { useStableMessageKeys } from "../../lib/modules/chat-stable-keys";
 import { formatCount } from "../../lib/modules/format-count";
 import { formatClock, formatDuration } from "../../lib/modules/timestamps";
 import type { DisplayMessage } from "../../lib/types";
@@ -9,12 +10,40 @@ import Icon from "../ui/Icon.vue";
 
 const props = defineProps<{ message: DisplayMessage }>();
 
-const expanded = ref(isChatExpanded(props.message.id));
+const stableKey = useStableMessageKeys();
+const expandKey = computed(() => stableKey("message", props.message.id));
+const expanded = ref(isChatExpanded(expandKey.value));
 const textElement = ref<HTMLElement | null>(null);
+
+interface ThinkingDetail {
+  key: string;
+  text: string;
+  title?: string;
+}
+
+// Счетчики токенов, символов и время - подробности раскрытия: в свернутой
+// строке остаются только название и длительность.
+const details = computed<ThinkingDetail[]>(() => {
+  const list: ThinkingDetail[] = [];
+  if (props.message.thinkingTokens) {
+    list.push({
+      key: "tokens",
+      text: `${formatCount(props.message.thinkingTokens)} ток.`,
+      title: "Оценка токенов размышлений",
+    });
+  }
+  if (props.message.streaming) {
+    list.push({ key: "size", text: `${formatCount(props.message.text.length)} симв.` });
+  }
+  if (props.message.timestampMs && !props.message.streaming) {
+    list.push({ key: "time", text: formatClock(props.message.timestampMs) });
+  }
+  return list;
+});
 
 function toggle(): void {
   expanded.value = !expanded.value;
-  rememberChatExpanded(props.message.id, expanded.value);
+  rememberChatExpanded(expandKey.value, expanded.value);
 }
 
 // Раскрытые живые размышления следуют за новыми фрагментами.
@@ -32,26 +61,22 @@ watch(
 <template>
   <div class="thinking">
     <button class="thinking-header" :aria-expanded="expanded" @click="toggle">
-      <Icon class="row-icon" name="chevron" :size="12" :rotate="expanded ? 90 : 0" />
+      <Icon class="row-icon thinking-chevron" name="chevron" :size="12" :rotate="expanded ? 90 : 0" />
       <span>{{ message.streaming ? "Размышляет..." : "Размышления" }}</span>
-      <span v-if="message.durationMs !== undefined" class="thinking-duration">
-        {{ formatDuration(message.durationMs) }}
-      </span>
-      <span
-        v-if="message.thinkingTokens"
-        class="thinking-tokens"
-        title="Оценка токенов размышлений"
-      >
-        {{ formatCount(message.thinkingTokens) }} ток.
-      </span>
-      <span v-if="message.streaming" class="thinking-size">
-        {{ formatCount(message.text.length) }} симв.
-      </span>
-      <span v-if="message.timestampMs && !message.streaming" class="message-time">
-        {{ formatClock(message.timestampMs) }}
-      </span>
+      <template v-if="message.durationMs !== undefined">
+        <span class="thinking-sep" aria-hidden="true"> · </span>
+        <span class="thinking-duration">{{ formatDuration(message.durationMs) }}</span>
+      </template>
     </button>
-    <pre v-if="expanded" ref="textElement" class="thinking-text">{{ message.text }}</pre>
+    <template v-if="expanded">
+      <p v-if="details.length > 0" class="thinking-details">
+        <template v-for="(detail, index) in details" :key="detail.key">
+          <span v-if="index > 0" class="thinking-sep" aria-hidden="true"> · </span>
+          <span :title="detail.title">{{ detail.text }}</span>
+        </template>
+      </p>
+      <pre ref="textElement" class="thinking-text">{{ message.text }}</pre>
+    </template>
   </div>
 </template>
 
@@ -59,13 +84,17 @@ watch(
 .thinking-header {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 0;
   padding: 2px 0;
   background: transparent;
   border: none;
   color: var(--text-faint);
   font-size: 12px;
   font-style: italic;
+}
+
+.thinking-chevron {
+  margin-right: 8px;
 }
 
 .thinking-header:hover {
@@ -78,18 +107,20 @@ watch(
   font-variant-numeric: tabular-nums;
 }
 
-.thinking-tokens {
-  color: var(--text-faint);
-  font-variant-numeric: tabular-nums;
+.thinking-sep {
+  font-style: normal;
+  white-space: pre;
 }
 
-.thinking-size {
+.thinking-details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0;
+  margin: 4px 0 0;
+  padding-left: 20px;
   color: var(--text-faint);
-  font-variant-numeric: tabular-nums;
-}
-
-.message-time {
-  color: var(--text-faint);
+  font-size: 11px;
   font-style: normal;
   font-variant-numeric: tabular-nums;
 }

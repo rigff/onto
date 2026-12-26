@@ -437,9 +437,30 @@ onBeforeUnmount(() => bindOutsideListener(false));
   color: var(--text-dim);
 }
 
+/* Узкая колонка и телефон: от индикатора остается мини-полоса 32px -
+   видно заполнение и цвет порога, подробности открываются нажатием. */
 @container (max-width: 540px) {
-  .context-meter {
+  .context-metric {
     display: none;
+  }
+
+  .context-chip {
+    min-width: 44px;
+    min-height: 42px;
+    padding: 10px 6px;
+  }
+
+  .context-mini-bar {
+    width: 32px;
+    height: 6px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Плашка остается с плавной прозрачностью, но без сдвига и масштаба. */
+  .context-pop-enter-from,
+  .context-pop-leave-to {
+    transform: none;
   }
 }
 </style>

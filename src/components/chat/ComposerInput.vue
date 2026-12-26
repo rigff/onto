@@ -16,7 +16,14 @@ defineEmits<{
 
 const text = defineModel<string>({ required: true });
 const inputElement = ref<HTMLTextAreaElement | null>(null);
-const { resizingComposer, startResize } = useComposerResize(inputElement);
+const {
+  resizingComposer,
+  startResize,
+  resetHeight,
+  resizeBy,
+  height: composerHeight,
+  maxHeight: composerMaxHeight,
+} = useComposerResize(inputElement);
 /** Ввод начинается с "!": это shell-команда, а не сообщение модели. */
 const shellMode = computed(() => text.value.trim().startsWith("!"));
 
@@ -31,6 +38,20 @@ function focusAt(position: number): void {
   if (!element) return;
   element.focus();
   element.setSelectionRange(position, position);
+}
+
+/** Клавиши на ручке высоты: вверх/вниз - шаг 16px, Home - обычная высота. */
+function onHandleKeydown(event: KeyboardEvent): void {
+  if (event.key === "ArrowUp") {
+    event.preventDefault();
+    resizeBy(16);
+  } else if (event.key === "ArrowDown") {
+    event.preventDefault();
+    resizeBy(-16);
+  } else if (event.key === "Home") {
+    event.preventDefault();
+    resetHeight();
+  }
 }
 
 defineExpose({ caretPosition, focusAt });
@@ -51,8 +72,17 @@ defineExpose({ caretPosition, focusAt });
     <span
       class="resize-handle"
       :class="{ dragging: resizingComposer }"
-      title="Потяните вверх, чтобы увеличить поле ввода"
+      role="separator"
+      aria-orientation="horizontal"
+      aria-label="Высота поля ввода"
+      :aria-valuenow="composerHeight"
+      aria-valuemin="56"
+      :aria-valuemax="composerMaxHeight || undefined"
+      tabindex="0"
+      title="Потяните вверх или стрелками измените высоту поля; двойной клик - обычная"
       @pointerdown.prevent="startResize"
+      @dblclick="resetHeight"
+      @keydown="onHandleKeydown"
     >
       <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
         <path d="M2 4h8M2 8h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
@@ -85,10 +115,16 @@ defineExpose({ caretPosition, focusAt });
   transition: opacity 0.15s ease, color 0.15s ease, background 0.15s ease;
 }
 
-/* Ручка видна только при наведении на поле или во время перетаскивания. */
+/* Ручка видна при наведении на поле, во время перетаскивания и в фокусе. */
 .input-wrap:hover .resize-handle,
-.resize-handle.dragging {
+.resize-handle.dragging,
+.resize-handle:focus {
   opacity: 1;
+}
+
+.resize-handle:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 0;
 }
 
 .resize-handle:hover,
@@ -159,6 +195,8 @@ defineExpose({ caretPosition, focusAt });
     /* Поле растет по мере набора, а пустое занимает одну строку: лента
        над композером на телефоне получает больше высоты. */
     field-sizing: content;
+    /* Длинное письмо прокручивается внутри поля и не съедает ленту. */
+    max-height: 30vh;
   }
 
   .input-wrap.shell-mode .input {

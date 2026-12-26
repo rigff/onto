@@ -8,12 +8,21 @@ const MIN_COMPOSER_HEIGHT = 56;
 
 export function useComposerResize(input: Ref<HTMLTextAreaElement | null>) {
   const resizingComposer = ref(false);
+  // Высота и предел для aria-значений разделителя-ручки.
+  const height = ref(MIN_COMPOSER_HEIGHT);
+  const maxHeight = ref(0);
   let resizeStartY = 0;
   let resizeStartHeight = 0;
   let resizeClientY = 0;
   let resizeFrame = 0;
   let resizeMaxHeight = Number.POSITIVE_INFINITY;
   let observer: ResizeObserver | null = null;
+
+  function measureHeight(element: HTMLTextAreaElement): void {
+    height.value = Math.round(element.offsetHeight);
+    const cssMax = Number.parseFloat(getComputedStyle(element).maxHeight);
+    if (Number.isFinite(cssMax)) maxHeight.value = Math.round(cssMax);
+  }
 
   /** Высота применяется раз в кадр: перетаскивание не должно перекладывать
    *  ленту сообщений на каждый pointermove. */
@@ -23,8 +32,9 @@ export function useComposerResize(input: Ref<HTMLTextAreaElement | null>) {
     if (!element) return;
     const zoom = Number(document.documentElement.style.getPropertyValue("zoom")) || 1;
     const delta = (resizeStartY - resizeClientY) / zoom;
-    const next = Math.round(resizeStartHeight + delta);
-    element.style.height = `${Math.min(resizeMaxHeight, Math.max(MIN_COMPOSER_HEIGHT, next))}px`;
+    const next = Math.min(resizeMaxHeight, Math.max(MIN_COMPOSER_HEIGHT, Math.round(resizeStartHeight + delta)));
+    element.style.height = `${next}px`;
+    height.value = Math.round(next);
   }
 
   function onPointerMove(event: PointerEvent): void {
@@ -84,13 +94,40 @@ export function useComposerResize(input: Ref<HTMLTextAreaElement | null>) {
     }
   }
 
+  /** Двойной клик по ручке возвращает поле к обычной высоте по умолчанию. */
+  function resetHeight(): void {
+    const element = input.value;
+    if (!element) return;
+    element.style.height = "";
+    try {
+      localStorage.removeItem(COMPOSER_HEIGHT_KEY);
+    } catch {
+      // Хранилище недоступно: высота уже сброшена в DOM.
+    }
+    measureHeight(element);
+  }
+
+  /** Стрелки на ручке меняют высоту шагом 16px, как у разделителя сайдбара. */
+  function resizeBy(delta: number): void {
+    const element = input.value;
+    if (!element) return;
+    const cssMax = Number.parseFloat(getComputedStyle(element).maxHeight);
+    const limit = Number.isFinite(cssMax) ? cssMax : Number.POSITIVE_INFINITY;
+    const next = Math.min(limit, Math.max(MIN_COMPOSER_HEIGHT, Math.round(element.offsetHeight + delta)));
+    element.style.height = `${next}px`;
+    height.value = next;
+    rememberHeight();
+  }
+
   onMounted(() => {
     restoreHeight();
     const element = input.value;
     if (!element) return;
+    measureHeight(element);
     // Наблюдатель срабатывает и на каждом шаге перетаскивания: в это время
     // высоту сохранит stopResize, лишние записи в localStorage не нужны.
     observer = new ResizeObserver(() => {
+      measureHeight(element);
       if (!resizingComposer.value) rememberHeight();
     });
     observer.observe(element);
@@ -102,5 +139,5 @@ export function useComposerResize(input: Ref<HTMLTextAreaElement | null>) {
     observer = null;
   });
 
-  return { resizingComposer, startResize };
+  return { resizingComposer, startResize, resetHeight, resizeBy, height, maxHeight };
 }

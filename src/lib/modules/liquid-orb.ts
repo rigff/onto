@@ -106,6 +106,9 @@ export function createLiquidOrb(
   let target = 0;
   let last = performance.now();
   let destroyed = false;
+  // При reduced-motion капля не колышется сама: фаза стоит, а отклик на
+  // громкость остается - форма растет от голоса без постоянного течения.
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
   const frame = (now: number): void => {
     if (destroyed) return;
@@ -116,7 +119,7 @@ export function createLiquidOrb(
     if (readLevel) target = readLevel();
     // Сглаживаем громкость; фаза спешит с голосом и замирает в тишине.
     level += (target - level) * Math.min(1, dt * 16);
-    phase += dt * (0.35 + 8.5 * level);
+    if (!reducedMotion.matches) phase += dt * (0.35 + 8.5 * level);
     resizeCanvas(canvas);
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.clearColor(0, 0, 0, 0);

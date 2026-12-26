@@ -79,4 +79,10 @@ defineProps<{ message: DisplayMessage }>();
     transform: rotate(360deg);
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .shell-running::before {
+    animation: none;
+  }
+}
 </style>

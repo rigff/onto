@@ -37,7 +37,9 @@ export type IconName =
   | "asterisk"
   | "layers"
   | "wrench"
-  | "text";
+  | "text"
+  | "search"
+  | "pin";
 
 /** Каждая иконка - список path-элементов (несколько субпутей допустимы). */
 export const ICON_PATHS: Record<IconName, string[]> = {
@@ -56,6 +58,11 @@ export const ICON_PATHS: Record<IconName, string[]> = {
     "M10 9.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Z",
   ],
   x: ["M18 6 6 18", "m6 6 12 12"],
+  search: ["M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z", "m21 21-4.3-4.3"],
+  pin: [
+    "M12 17v5",
+    "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z",
+  ],
   chevron: ["m9 18 6-6-6-6"],
   refresh: ["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v5h-5"],
   plus: ["M12 5v14", "M5 12h14"],

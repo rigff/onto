@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
 import {
   bypassConfirmTabId,
@@ -7,6 +7,7 @@ import {
   confirmBypassMode,
   tabs,
 } from "../../lib/modules/session-manager";
+import { useFocusTrap } from "../../lib/composables/useFocusTrap";
 
 const tab = computed(
   () => tabs.find((candidate) => candidate.id === bypassConfirmTabId.value) ?? null,
@@ -21,26 +22,34 @@ function onKeydown(event: KeyboardEvent): void {
   cancelBypassConfirm();
 }
 
+const dialogElement = ref<HTMLElement | null>(null);
+useFocusTrap(dialogElement, {
+  initialSelector: ".cancel",
+  active: computed(() => bypassConfirmTabId.value !== null),
+});
+
 onMounted(() => window.addEventListener("keydown", onKeydown, true));
 onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 </script>
 
 <template>
-  <div v-if="bypassConfirmTabId" class="backdrop" @click="cancelBypassConfirm">
-    <div class="dialog" role="alertdialog" aria-label="Режим без подтверждений" @click.stop>
-      <p class="title">Включить режим без подтверждений?</p>
-      <p v-if="tab" class="session-title">{{ tab.title }}</p>
-      <p class="hint">
-        Claude сможет выполнять команды и менять файлы без запросов разрешений. Для этой
-        сессии процесс будет перезапущен с флагом --allow-dangerously-skip-permissions;
-        диалог сохранится в истории.
-      </p>
-      <div class="actions">
-        <button class="cancel" @click="cancelBypassConfirm">Отмена</button>
-        <button class="confirm" @click="confirmBypassMode">Включить</button>
+  <Transition name="overlay-dialog">
+    <div v-if="bypassConfirmTabId" class="backdrop" @click="cancelBypassConfirm">
+      <div ref="dialogElement" class="dialog" role="alertdialog" aria-modal="true" aria-label="Режим без подтверждений" @click.stop>
+        <p class="title">Включить режим без подтверждений?</p>
+        <p v-if="tab" class="session-title">{{ tab.title }}</p>
+        <p class="hint">
+          Claude сможет выполнять команды и менять файлы без запросов разрешений. Для этой
+          сессии процесс будет перезапущен с флагом --allow-dangerously-skip-permissions;
+          диалог сохранится в истории.
+        </p>
+        <div class="actions">
+          <button class="cancel" @click="cancelBypassConfirm">Отмена</button>
+          <button class="confirm" @click="confirmBypassMode">Включить</button>
+        </div>
       </div>
     </div>
-  </div>
+  </Transition>
 </template>
 
 <style scoped>
@@ -111,5 +120,30 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 .confirm:hover {
   background: var(--danger);
   color: var(--bg);
+}
+
+@media (max-width: 720px) {
+  .dialog {
+    width: 100%;
+    max-width: calc(100vw - 24px);
+    padding: 16px;
+  }
+
+  .hint {
+    font-size: 13px;
+  }
+
+  .actions {
+    gap: 10px;
+  }
+
+  .cancel,
+  .confirm {
+    flex: 1;
+    min-height: 44px;
+    padding: 10px 16px;
+    font-size: 14px;
+    border-radius: 10px;
+  }
 }
 </style>

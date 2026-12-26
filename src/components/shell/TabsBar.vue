@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { useSidebarVisibility } from "../../lib/composables/useSidebarVisibility";
+import { isTauri } from "../../lib/api/transport";
 import {
   activateTab,
   activeTabId,
   closeTab,
   newSessionDialogOpen,
+  pinSessionTab,
   tabs,
 } from "../../lib/modules/session-manager";
 import {
@@ -28,18 +30,76 @@ function onActivateTab(id: string): void {
 }
 
 const tabsElement = ref<HTMLElement | null>(null);
+/** Активная вкладка всегда в видимой части полосы (телефон, много вкладок). */
+function revealActiveTab(): void {
+  tabsElement.value
+    ?.querySelector<HTMLElement>(".active")
+    ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
 // На телефоне вкладки листаются по горизонтали: активная всегда должна
 // оказываться в видимой части полосы (например, после открытия настроек).
 watch([activeTabId, settingsTabActive, settingsTabOpen], async () => {
   await nextTick();
-  tabsElement.value
-    ?.querySelector<HTMLElement>(".active")
-    ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  revealActiveTab();
+});
+/** Стрелки, Home и End в полосе вкладок переводят фокус и активируют вкладку.
+ *  Закрытие и закрепление живут на своих кнопках и сюда не попадают. */
+function onTabsKeydown(event: KeyboardEvent): void {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  const key = event.key;
+  if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
+  const items = Array.from(
+    tabsElement.value?.querySelectorAll<HTMLElement>(".tab-main, .settings-tab-main") ?? [],
+  );
+  if (items.length < 2) return;
+  const index = items.findIndex((item) => item === document.activeElement);
+  if (index < 0) return;
+  event.preventDefault();
+  let next = index;
+  if (key === "ArrowLeft") next = (index - 1 + items.length) % items.length;
+  else if (key === "ArrowRight") next = (index + 1) % items.length;
+  else if (key === "Home") next = 0;
+  else if (key === "End") next = items.length - 1;
+  const target = items[next];
+  target?.focus();
+  target?.click();
+}
+
+/** Колесо мыши над полосой вкладок листает ее по горизонтали, когда вкладки
+ *  не помещаются; горизонтальный трекпад и обычное колесо без переполнения
+ *  не трогаем. */
+function onTabsWheel(event: WheelEvent): void {
+  const strip = tabsElement.value;
+  if (!strip || strip.scrollWidth <= strip.clientWidth + 1) return;
+  if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+  event.preventDefault();
+  strip.scrollLeft += event.deltaY;
+}
+
+/** Двойной клик по пустому месту полосы открывает окно новой сессии, как в
+ *  браузере; клики по вкладкам и кнопкам не перехватываются. */
+function onTabsBarDblClick(event: MouseEvent): void {
+  const target = event.target;
+  if (target instanceof Element && target.closest("button, .tab, .settings-tab")) return;
+  newSessionDialogOpen.value = true;
+}
+
+// Ширина окна или поворот телефона сужает полосу: активная вкладка могла
+// оказаться за краем, возвращаем ее в кадр.
+let resizeObserver: ResizeObserver | null = null;
+onMounted(() => {
+  if (!tabsElement.value) return;
+  resizeObserver = new ResizeObserver(revealActiveTab);
+  resizeObserver.observe(tabsElement.value);
+});
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect();
+  resizeObserver = null;
 });
 </script>
 
 <template>
-  <header class="tabs-bar">
+  <header class="tabs-bar" @dblclick="onTabsBarDblClick">
     <button
       class="sidebar-toggle"
       :title="sidebarVisible ? 'Скрыть панель сессий (Ctrl+B)' : 'Показать панель сессий (Ctrl+B)'"
@@ -47,7 +107,7 @@ watch([activeTabId, settingsTabActive, settingsTabOpen], async () => {
     >
       <Icon name="panelLeft" :size="15" />
     </button>
-    <div ref="tabsElement" class="tabs">
+    <div ref="tabsElement" class="tabs" @keydown="onTabsKeydown" @wheel="onTabsWheel">
       <TabItem
         v-for="tab in tabs"
         :key="tab.id"
@@ -55,12 +115,16 @@ watch([activeTabId, settingsTabActive, settingsTabOpen], async () => {
         :active="tab.id === activeTabId && !settingsTabActive"
         @activate="onActivateTab(tab.id)"
         @close="closeTab(tab.id)"
+        @pin="pinSessionTab(tab.id)"
       />
       <SettingsTabItem v-if="settingsTabOpen" />
     </div>
     <button
       class="new-tab"
-      title="Новая сессия"
+      :title="isTauri() ? 'Новая сессия (Ctrl+N)' : 'Новая сессия'"
+      :aria-keyshortcuts="isTauri() ? 'Control+N' : undefined"
+      :aria-expanded="newSessionDialogOpen"
+      aria-haspopup="dialog"
       @click="newSessionDialogOpen = !newSessionDialogOpen"
     >
       <Icon name="plus" :size="16" />
@@ -194,11 +258,17 @@ watch([activeTabId, settingsTabActive, settingsTabOpen], async () => {
     -webkit-overflow-scrolling: touch;
   }
 
-  /* Активная вкладка забирает свободную ширину, неактивные ужимаются. */
+  /* Активная вкладка не сжимается: ее заголовок и кнопки должны быть
+     видны целиком, а полоса при нехватке места листается по горизонтали. */
   .tabs :deep(.tab.active) {
-    flex: 1 1 auto;
-    max-width: none;
+    flex: 1 0 auto;
+    /* Не шире самой полосы: иначе крестик уезжал бы за видимую часть. */
+    max-width: 100%;
     min-width: 0;
+  }
+
+  .tabs :deep(.tab.active .tab-title) {
+    max-width: 120px;
   }
 
   .tabs :deep(.tab:not(.active)) {

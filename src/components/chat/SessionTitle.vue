@@ -65,7 +65,7 @@ function cancel(): void {
       @blur="commit"
     />
     <template v-else>
-      <span class="title-text">{{ tab.title }}</span>
+      <span class="title-text" :title="`${tab.title} · Двойной клик - переименовать`" @dblclick="begin">{{ tab.title }}</span>
       <button class="rename" title="Переименовать сессию" @click="begin">
         <Icon name="pencil" :size="12" />
       </button>
@@ -79,6 +79,9 @@ function cancel(): void {
   align-items: center;
   gap: 4px;
   min-width: 0;
+  /* Имя сессии - заголовок уровня Title из DESIGN.md: 16px/1.3 на десктопе. */
+  font-size: 16px;
+  line-height: 1.3;
 }
 
 .title-text {
@@ -102,10 +105,12 @@ function cancel(): void {
 
 .rename {
   display: inline-flex;
-  padding: 2px;
+  /* Мишень 24x24 при прежнем месте в строке: отрицательный отступ гасит прирост. */
+  padding: 6px;
+  margin: -4px;
+  border-radius: 6px;
   background: transparent;
   border: none;
-  border-radius: 4px;
   color: var(--text-faint);
   opacity: 0;
   transition:
@@ -130,22 +135,17 @@ function cancel(): void {
 }
 
 @media (max-width: 720px) {
-  .title-text {
-    font-size: 16px;
-  }
-
   .title-input {
     min-width: 0;
     width: 100%;
     padding: 6px 8px;
-    font-size: 16px;
   }
 
   /* Карандаш на тач-экране не прячем за наведением: переименование
      доступно всегда, площадка удобна для пальца. */
   .rename {
-    padding: 8px;
-    margin: -6px 0;
+    padding: 14px;
+    margin: -12px 0;
     opacity: 1;
   }
 

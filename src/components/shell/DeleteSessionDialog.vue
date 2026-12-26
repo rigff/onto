@@ -5,6 +5,7 @@ import { describeError } from "../../lib/api/call";
 import { registerOverlay } from "../../lib/modules/overlay-stack";
 import { removeSession } from "../../lib/modules/session-manager";
 import type { SessionMeta } from "../../lib/types";
+import { useFocusTrap } from "../../lib/composables/useFocusTrap";
 
 const props = defineProps<{ session: SessionMeta }>();
 const emit = defineEmits<{ close: [] }>();
@@ -15,6 +16,9 @@ onMounted(() => {
   disposeOverlay = registerOverlay(() => emit("close"));
 });
 onBeforeUnmount(() => disposeOverlay?.());
+
+const dialogElement = ref<HTMLElement | null>(null);
+useFocusTrap(dialogElement, { initialSelector: ".cancel" });
 
 const deleting = ref(false);
 const errorMessage = ref<string | null>(null);
@@ -35,7 +39,7 @@ async function confirm(): Promise<void> {
 
 <template>
   <div class="backdrop" @click="emit('close')">
-    <div class="dialog" @click.stop>
+    <div ref="dialogElement" class="dialog" role="dialog" aria-modal="true" aria-label="Удалить сессию с диска" @click.stop>
       <p class="title">Удалить сессию с диска?</p>
       <p class="session-title">{{ session.title }}</p>
       <p class="hint">Транскрипт будет удален без возможности восстановления.</p>
@@ -124,5 +128,30 @@ async function confirm(): Promise<void> {
 .cancel:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+@media (max-width: 720px) {
+  .dialog {
+    width: 100%;
+    max-width: calc(100vw - 24px);
+    padding: 16px;
+  }
+
+  .hint {
+    font-size: 13px;
+  }
+
+  .actions {
+    gap: 10px;
+  }
+
+  .cancel,
+  .confirm {
+    flex: 1;
+    min-height: 44px;
+    padding: 10px 16px;
+    font-size: 14px;
+    border-radius: 10px;
+  }
 }
 </style>

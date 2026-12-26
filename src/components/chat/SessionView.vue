@@ -1,9 +1,14 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { save } from "@tauri-apps/plugin-dialog";
 
-import { openInExplorer } from "../../lib/api/files";
+import { openInExplorer, saveTextFile } from "../../lib/api/files";
 import { isTauri } from "../../lib/api/transport";
-import { reloadSession } from "../../lib/modules/session-manager";
+import { copyText } from "../../lib/modules/code-copy";
+import { downloadMarkdown, exportFileName, exportSessionToMarkdown } from "../../lib/modules/session-export";
+import { refreshRecentSessions, reloadSession } from "../../lib/modules/session-manager";
+import { resetSearch, searchOpen, selectedFeedText, toggleSearch } from "../../lib/modules/session-search";
+import { settingsTabActive } from "../../lib/modules/settings-tab";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import Composer from "./Composer.vue";
@@ -26,10 +31,122 @@ let reloadErrorTimer: number | undefined;
 /** Проводник есть только на машине с приложением: в браузере кнопка не нужна. */
 const canOpenExplorer = isTauri();
 
+/** Короткая подпись у пути: копирование или ошибка открытия папки, гаснет сама. */
+const cwdNotice = ref<{ text: string; error: boolean } | null>(null);
+let cwdNoticeTimer: number | undefined;
+
+function showCwdNotice(text: string | null, error = false): void {
+  window.clearTimeout(cwdNoticeTimer);
+  cwdNotice.value = text === null ? null : { text, error };
+  if (text === null) return;
+  cwdNoticeTimer = window.setTimeout(() => {
+    cwdNotice.value = null;
+  }, 2000);
+}
+
+async function copyPath(): Promise<void> {
+  if (!(await copyText(props.tab.cwd))) return;
+  showCwdNotice("Путь скопирован");
+}
+
+onBeforeUnmount(() => window.clearTimeout(cwdNoticeTimer));
+
+/** Итог экспорта: короткая подпись у шапки, ошибка красным. */
+const exportStatus = ref<{ text: string; error: boolean } | null>(null);
+const exporting = ref(false);
+let exportStatusTimer: number | undefined;
+
+function showExportStatus(text: string | null, error = false): void {
+  window.clearTimeout(exportStatusTimer);
+  exportStatus.value = text === null ? null : { text, error };
+  if (text === null) return;
+  exportStatusTimer = window.setTimeout(() => {
+    exportStatus.value = null;
+  }, 3000);
+}
+
+/** Экспорт переписки в Markdown: в окне - диалог сохранения, в браузере - скачивание. */
+async function exportSession(): Promise<void> {
+  if (exporting.value) return;
+  exporting.value = true;
+  showExportStatus(null);
+  const current = props.tab;
+  const fileName = exportFileName(current.title);
+  const markdown = exportSessionToMarkdown(current, new Date());
+  try {
+    if (isTauri()) {
+      const path = await save({
+        title: "Экспорт сессии",
+        defaultPath: fileName,
+        filters: [{ name: "Markdown", extensions: ["md"] }],
+      });
+      if (!path) return;
+      await saveTextFile(path, markdown);
+      showExportStatus("Файл сохранен");
+    } else {
+      downloadMarkdown(fileName, markdown);
+      showExportStatus("Скачивание начато");
+    }
+  } catch (error) {
+    showExportStatus(error instanceof Error ? error.message : "Не удалось сохранить файл", true);
+  } finally {
+    exporting.value = false;
+  }
+}
+
+onBeforeUnmount(() => window.clearTimeout(exportStatusTimer));
+
+/** Ctrl+Shift+S - "сохранить как" для переписки, Ctrl+R - перечитать историю
+ *  (как кнопка обновления); в настройках и чужих полях ввода молчат. */
+function onSessionKeydown(event: KeyboardEvent): void {
+  const withModifier = (event.ctrlKey || event.metaKey) && !event.altKey;
+  const exportRequested = withModifier && event.shiftKey && event.code === "KeyS";
+  const reloadRequested = withModifier && !event.shiftKey && event.code === "KeyR";
+  if (!exportRequested && !reloadRequested) return;
+  // В браузере Ctrl+R остается обновлению страницы, в окне Tauri - сессии.
+  if (reloadRequested && !isTauri()) return;
+  event.preventDefault();
+  if (settingsTabActive.value) {
+    if (reloadRequested) void refreshRecentSessions();
+    return;
+  }
+  const target = event.target;
+  if (
+    target instanceof HTMLElement &&
+    (target.isContentEditable || target.tagName === "INPUT" || target.tagName === "SELECT")
+  ) {
+    return;
+  }
+  if (exportRequested) void exportSession();
+  else void reload();
+}
+
+onMounted(() => window.addEventListener("keydown", onSessionKeydown));
+onBeforeUnmount(() => window.removeEventListener("keydown", onSessionKeydown));
+
+// Поиск относится к конкретной сессии: при смене вкладки он закрывается.
+watch(() => props.tab.id, () => resetSearch());
+onBeforeUnmount(() => resetSearch());
+
+// Клик по кнопке поиска схлопывает выделение до обработчика click,
+// поэтому запоминаем его на mousedown, пока текст еще выделен.
+let pendingSearchSelection = "";
+
+function onSearchMouseDown(): void {
+  pendingSearchSelection = selectedFeedText();
+}
+
+function onSearchToggle(): void {
+  const selected = pendingSearchSelection;
+  pendingSearchSelection = "";
+  toggleSearch(selected);
+}
+
 /** Открывает рабочий каталог сессии в системном проводнике. */
 function openFolder(): void {
   void openInExplorer(props.tab.cwd).catch((error: unknown) => {
     console.error("[onto] Не удалось открыть папку:", error);
+    showCwdNotice("Не удалось открыть папку", true);
   });
 }
 
@@ -59,7 +176,16 @@ async function reload(): Promise<void> {
       <div class="session-info">
         <SessionTitle :tab="tab" />
         <div class="cwd-row">
-          <span class="session-cwd" :title="tab.cwd">{{ tab.cwd }}</span>
+          <button
+            class="session-cwd"
+            :title="`Копировать путь: ${tab.cwd}`"
+            @click="copyPath"
+          >
+            {{ tab.cwd }}
+          </button>
+          <span v-if="cwdNotice" class="path-copied" :class="{ error: cwdNotice.error }" role="status">
+            {{ cwdNotice.text }}
+          </span>
           <button
             v-if="canOpenExplorer"
             class="open-cwd"
@@ -71,16 +197,45 @@ async function reload(): Promise<void> {
         </div>
       </div>
       <div class="session-actions">
+        <span
+          v-if="exportStatus"
+          class="export-status"
+          :class="{ error: exportStatus.error }"
+          role="status"
+        >
+          {{ exportStatus.text }}
+        </span>
         <span v-if="reloadError" class="reload-error" role="status">{{ reloadError }}</span>
+        <button
+          class="search-toggle"
+          :class="{ active: searchOpen }"
+          title="Поиск по сессии (Ctrl+F)"
+          aria-keyshortcuts="Control+F"
+          :aria-expanded="searchOpen"
+          @mousedown="onSearchMouseDown"
+          @click="onSearchToggle"
+        >
+          <Icon name="search" :size="14" />
+        </button>
         <ModelSwitcher :tab="tab" />
         <button
           class="reload"
           :class="{ spinning: reloading }"
           :disabled="tab.busy"
-          title="Обновить сессию: перечитать историю с диска"
+          title="Обновить сессию: перечитать историю с диска (Ctrl+R)"
+          aria-keyshortcuts="Control+R"
           @click="reload"
         >
           <Icon name="refresh" :size="14" />
+        </button>
+        <button
+          class="export-toggle"
+          :disabled="exporting"
+          title="Экспортировать сессию в Markdown (Ctrl+Shift+S)"
+          aria-keyshortcuts="Control+Shift+S"
+          @click="exportSession"
+        >
+          <Icon name="download" :size="14" />
         </button>
       </div>
     </header>
@@ -141,11 +296,35 @@ async function reload(): Promise<void> {
 }
 
 .session-cwd {
+  min-width: 0;
+  /* Вертикальный padding с отрицательным отступом: мишень 24px без роста шапки. */
+  padding: 4px 0;
+  margin: -4px 0;
+  border: none;
+  background: transparent;
+  font: inherit;
   font-size: 12px;
   color: var(--text-faint);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  text-align: left;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.session-cwd:hover {
+  color: var(--text);
+}
+
+.path-copied {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--green);
+}
+
+.path-copied.error {
+  color: var(--danger);
 }
 
 /* Иконка проводника у пути: видна только при наведении на строку пути.
@@ -197,7 +376,19 @@ async function reload(): Promise<void> {
   font-size: 12px;
 }
 
-.reload {
+.export-status {
+  color: var(--green);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.export-status.error {
+  color: var(--danger);
+}
+
+.reload,
+.search-toggle,
+.export-toggle {
   display: inline-flex;
   align-items: center;
   padding: 5px;
@@ -213,19 +404,31 @@ async function reload(): Promise<void> {
     transform 0.12s ease;
 }
 
-.reload:hover:not(:disabled) {
+.reload:hover:not(:disabled),
+.search-toggle:hover,
+.export-toggle:hover:not(:disabled) {
   color: var(--text);
   background: var(--surface-high);
   border-color: var(--border);
 }
 
-.reload:not(:disabled):active {
+.reload:not(:disabled):active,
+.search-toggle:active,
+.export-toggle:not(:disabled):active {
   transform: scale(0.9);
 }
 
-.reload:disabled {
+.reload:disabled,
+.export-toggle:disabled {
   opacity: 0.4;
   cursor: default;
+}
+
+/* Открытый поиск подсвечен акцентом, как активный переключатель. */
+.search-toggle.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
 }
 
 .reload.spinning :deep(svg) {
@@ -248,7 +451,13 @@ async function reload(): Promise<void> {
     gap: 0;
   }
 
+  /* Путь - кнопка копирования: на тач-экране площадка не меньше 42px.
+     Блочный бокс нужен, чтобы длинный путь обрезался многоточием. */
   .session-cwd {
+    display: block;
+    padding: 0;
+    margin: 0;
+    line-height: 42px;
     font-size: 12px;
   }
 
@@ -256,7 +465,9 @@ async function reload(): Promise<void> {
     gap: 2px;
   }
 
-  .reload {
+  .reload,
+  .search-toggle,
+  .export-toggle {
     justify-content: center;
     min-width: 42px;
     min-height: 42px;
@@ -264,23 +475,55 @@ async function reload(): Promise<void> {
     border-radius: 10px;
   }
 
-  .reload svg {
+  /* На телефоне перечитывание истории уступает место поиску и экспорту:
+     четыре кнопки в шапке сжимали имя сессии до пары букв. */
+  .reload {
+    display: none;
+  }
+
+  .reload svg,
+  .search-toggle svg,
+  .export-toggle svg {
     width: 17px;
     height: 17px;
   }
 
-  /* Проводник только в окне Tauri: там наведение есть, на телефоне кнопка
-     скрыта, а на тач-экране показывать ее по фокусу не нужно. */
+  /* Подпись экспорта на телефоне не сжимает шапку, а всплывает под ней. */
+  .session-header {
+    position: relative;
+  }
+
+  .export-status {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 10px;
+    z-index: 10;
+    padding: 3px 8px;
+    background: var(--glass-panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+  }
+
+  /* Проводник только в окне Tauri: там наведение есть, а на узком окне
+     кнопка получает мишень 42px с прежним местом в строке. */
   .open-cwd {
-    width: 30px;
-    height: 30px;
+    width: 42px;
+    height: 42px;
+    margin: -11px -6px;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .open-cwd:active,
-  .reload:not(:disabled):active {
+  .reload:not(:disabled):active,
+  .search-toggle:active,
+  .export-toggle:not(:disabled):active {
     transform: none;
+  }
+
+  .reload.spinning :deep(svg) {
+    animation: none;
   }
 }
 </style>

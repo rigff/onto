@@ -60,6 +60,24 @@ export function useDiagramViewport() {
     void nextTick(centerContent);
   }
 
+  /** Клавиши масштаба просмотрщика: + / - / 0 без модификаторов. */
+  function handleZoomKey(event: KeyboardEvent): boolean {
+    if (event.ctrlKey || event.metaKey || event.altKey) return false;
+    if (event.code === "Equal" || event.code === "NumpadAdd") {
+      zoomBy(1.25);
+      return true;
+    }
+    if (event.code === "Minus" || event.code === "NumpadSubtract") {
+      zoomBy(1 / 1.25);
+      return true;
+    }
+    if (event.code === "Digit0" || event.code === "Numpad0") {
+      resetView();
+      return true;
+    }
+    return false;
+  }
+
   function onWheel(event: WheelEvent): void {
     event.preventDefault();
     const viewport = viewportElement.value;
@@ -102,6 +120,7 @@ export function useDiagramViewport() {
     zoomBy,
     resetView,
     centerContent,
+    handleZoomKey,
     onWheel,
     onPointerDown,
     onPointerMove,

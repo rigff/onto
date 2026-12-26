@@ -269,9 +269,34 @@ async function stop(): Promise<void> {
   color: var(--danger);
 }
 
+@media (max-width: 720px) {
+  /* На тач-экране строка задачи и кнопка остановки - мишени 42px. */
+  .task-toggle {
+    min-height: 42px;
+    padding: 8px;
+    font-size: 13px;
+  }
+
+  .task-stop {
+    min-height: 42px;
+    padding: 8px 12px;
+    font-size: 13px;
+  }
+
+  .task-log {
+    font-size: 12px;
+  }
+}
+
 @keyframes pulse {
   50% {
     opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .task-dot.running {
+    animation: none;
   }
 }
 </style>

@@ -1,4 +1,4 @@
-import { ref } from "vue";
+import { computed, reactive } from "vue";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import { readImageDataUrl } from "../api/files";
@@ -12,12 +12,53 @@ export interface ImageAttachment {
 
 const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 
+// Вложения живут по вкладке, как и черновики: переключение вкладок не должно
+// переносить картинку из одной сессии в другую.
+const attachmentsByTab = reactive<Record<string, ImageAttachment[]>>({});
+// Ошибка прикрепления тоже по вкладке и гаснет сама, как подсказки голоса.
+const attachmentErrorsByTab = reactive<Record<string, string | null>>({});
+const attachmentErrorTimers = new Map<string, number>();
+const ATTACHMENT_ERROR_VISIBLE_MS = 5000;
+
+function clearAttachmentError(tabId: string): void {
+  const timer = attachmentErrorTimers.get(tabId);
+  if (timer !== undefined) window.clearTimeout(timer);
+  attachmentErrorTimers.delete(tabId);
+  attachmentErrorsByTab[tabId] = null;
+}
+
+function reportAttachmentFailures(tabId: string, failed: number): void {
+  if (failed <= 0) return;
+  attachmentErrorsByTab[tabId] =
+    failed === 1
+      ? "Не удалось прикрепить изображение"
+      : `Не удалось прикрепить изображений: ${failed}`;
+  const previous = attachmentErrorTimers.get(tabId);
+  if (previous !== undefined) window.clearTimeout(previous);
+  attachmentErrorTimers.set(
+    tabId,
+    window.setTimeout(() => {
+      attachmentErrorsByTab[tabId] = null;
+      attachmentErrorTimers.delete(tabId);
+    }, ATTACHMENT_ERROR_VISIBLE_MS),
+  );
+}
+
+/** Закрытая вкладка освобождает свои вложения. */
+export function removeImageAttachments(tabId: string): void {
+  delete attachmentsByTab[tabId];
+  clearAttachmentError(tabId);
+  delete attachmentErrorsByTab[tabId];
+}
+
 /** Прикрепленные изображения: выбор файлов, вставка из буфера, превью. */
-export function useImageAttachments() {
-  const attachments = ref<ImageAttachment[]>([]);
+export function useImageAttachments(tabId: () => string) {
+  const attachments = computed<ImageAttachment[]>(() => attachmentsByTab[tabId()] ?? []);
+  const attachmentError = computed<string | null>(() => attachmentErrorsByTab[tabId()] ?? null);
 
   function push(dataUrl: string): void {
-    attachments.value.push({ id: randomUuid(), dataUrl });
+    const id = tabId();
+    (attachmentsByTab[id] ??= []).push({ id: randomUuid(), dataUrl });
   }
 
   /** Нативный диалог выбора файлов в окне Tauri; в браузере - input file
@@ -32,9 +73,17 @@ export function useImageAttachments() {
       filters: [{ name: "Изображения", extensions: IMAGE_EXTENSIONS }],
     });
     const paths = Array.isArray(selected) ? selected : selected ? [selected] : [];
+    clearAttachmentError(tabId());
+    let failed = 0;
+    // Один нечитаемый файл не должен отменять остальные и терять причину.
     for (const path of paths) {
-      push(await readImageDataUrl(path));
+      try {
+        push(await readImageDataUrl(path));
+      } catch {
+        failed += 1;
+      }
     }
+    reportAttachmentFailures(tabId(), failed);
   }
 
   /** Скрытый input type=file: change приходит асинхронно, элемент убираем сами,
@@ -61,10 +110,17 @@ export function useImageAttachments() {
   }
 
   async function addFiles(files: File[]): Promise<void> {
+    clearAttachmentError(tabId());
+    let failed = 0;
     for (const file of files) {
       if (!file.type.startsWith("image/")) continue;
-      push(await readAsDataUrl(file));
+      try {
+        push(await readAsDataUrl(file));
+      } catch {
+        failed += 1;
+      }
     }
+    reportAttachmentFailures(tabId(), failed);
   }
 
   async function addFromClipboard(event: ClipboardEvent): Promise<void> {
@@ -88,14 +144,16 @@ export function useImageAttachments() {
   }
 
   function remove(id: string): void {
-    attachments.value = attachments.value.filter((item) => item.id !== id);
+    const list = attachmentsByTab[tabId()];
+    if (list) attachmentsByTab[tabId()] = list.filter((item) => item.id !== id);
   }
 
   function clear(): void {
-    attachments.value = [];
+    delete attachmentsByTab[tabId()];
+    clearAttachmentError(tabId());
   }
 
-  return { attachments, addFromDialog, addFiles, addFromClipboard, remove, clear };
+  return { attachments, attachmentError, addFromDialog, addFiles, addFromClipboard, remove, clear };
 }
 
 function readAsDataUrl(file: File): Promise<string> {

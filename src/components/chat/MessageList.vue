@@ -2,12 +2,20 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { autoScrollEnabled } from "../../lib/composables/useAutoScroll";
+import { useSessionSearch } from "../../lib/composables/useSessionSearch";
 import { activityCollapseMode } from "../../lib/modules/chat-activity";
+import { provideMessageIndexLookup } from "../../lib/modules/chat-stable-keys";
 import { buildChatEntries, type ChatEntry } from "../../lib/modules/chat-entries";
 import { buildChatTurns } from "../../lib/modules/chat-minimap";
-import { buildMessageFiles, filterMessageFiles, type MessageFileEntry } from "../../lib/modules/message-files";
-import { messageFilesSource, showMessageFiles } from "../../lib/modules/message-files-settings";
-import { loadEarlierHistory } from "../../lib/modules/session-manager";
+import {
+  captureChatScrollPosition,
+  chatScrollPosition,
+  rememberChatScroll,
+  type ChatScrollPosition,
+} from "../../lib/modules/chat-scroll-memory";
+import { buildMessageFiles, type MessageFileEntry } from "../../lib/modules/message-files";
+import { showMessageFiles } from "../../lib/modules/message-files-settings";
+import { hasOpenTab, loadEarlierHistory, retryableApiErrorId, retryApiError } from "../../lib/modules/session-manager";
 import type { DisplayMessage, SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import ActivityGroupCard from "./ActivityGroupCard.vue";
@@ -17,6 +25,7 @@ import CommandMessage from "./CommandMessage.vue";
 import CommandOutputCard from "./CommandOutputCard.vue";
 import CompactSummaryCard from "./CompactSummaryCard.vue";
 import NotificationCard from "./NotificationCard.vue";
+import SessionSearchBar from "./SessionSearchBar.vue";
 import ShellCommandCard from "./ShellCommandCard.vue";
 import ShellOutputCard from "./ShellOutputCard.vue";
 import StreamingMessage from "./StreamingMessage.vue";
@@ -27,6 +36,15 @@ import ToolUseCard from "./ToolUseCard.vue";
 import UserMessage from "./UserMessage.vue";
 
 const props = defineProps<{ tab: SessionTab }>();
+
+// Карта id -> позиция: по ней раскрытия карточек переживают перезагрузку,
+// когда история приходит с другими id сообщений.
+const messageIndexById = computed(() => {
+  const lookup = new Map<string, number>();
+  props.tab.messages.forEach((message, index) => lookup.set(message.id, index));
+  return lookup;
+});
+provideMessageIndexLookup(messageIndexById);
 
 const listElement = ref<HTMLElement | null>(null);
 /** Пользователь у нижнего края: можно следовать за новым контентом. */
@@ -43,6 +61,8 @@ let navigateTimer: number | undefined;
 let prepending = false;
 /** Свежее пользовательское сообщение: короткий вход снизу при появлении. */
 const freshMessageId = ref<string | null>(null);
+/** Сколько сообщений пришло, пока лента отлистана вверх: счетчик на кнопке вниз. */
+const unseenMessages = ref(0);
 let freshTimer: number | undefined;
 
 function markFreshUserMessage(id: string): void {
@@ -92,16 +112,23 @@ const entries = computed<ChatEntry[]>(() =>
 /** Маркеры ходов для мини-карты справа. */
 const turnMarkers = computed(() => buildChatTurns(props.tab.messages));
 
+/** Ошибка API в конце ленты: на ней показываем кнопку "Повторить". */
+const retryableErrorId = computed(() => retryableApiErrorId(props.tab));
+
+async function retryFromError(): Promise<void> {
+  await retryApiError(props.tab.id);
+}
+
 /** Файлы под каждым ответом агента: из вызовов инструментов и из текста. */
 const messageFilesById = computed(() => {
   if (!showMessageFiles.value) return new Map<string, MessageFileEntry[]>();
   return buildMessageFiles(props.tab.messages, props.tab.cwd);
 });
 
+/** Блоку отдаем все файлы сообщения: фильтр источника живет внутри него,
+ *  иначе при пустом источнике блок исчезал бы вместе с тулбаром. */
 function filesForMessage(message: DisplayMessage): MessageFileEntry[] {
-  const files = messageFilesById.value.get(message.id);
-  if (!files || files.length === 0) return [];
-  return filterMessageFiles(files, messageFilesSource.value);
+  return messageFilesById.value.get(message.id) ?? [];
 }
 
 const visibleEntries = computed<ChatEntry[]>(() => {
@@ -245,6 +272,7 @@ function onScroll(): void {
     windowEnd.value === null &&
     element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_BOTTOM_PX;
   stickToBottom.value = atBottom;
+  if (atBottom) unseenMessages.value = 0;
 }
 
 /** Переход по мини-карте: отключаем прилипание к низу на время прокрутки. */
@@ -258,10 +286,30 @@ function onMinimapNavigate(): void {
   }, 800);
 }
 
+const {
+  matches: searchMatches,
+  current: searchCurrent,
+  refresh: refreshSearch,
+  navigate: navigateSearch,
+  dispose: disposeSearch,
+} = useSessionSearch({ listElement, onNavigate: onMinimapNavigate });
+
+// Лента дорисовала новые или раскрытые сообщения: совпадения и подсветка
+// пересобираются под актуальный DOM.
+watch(
+  () => [props.tab.messages.length, visibleEntries.value.length, windowStart.value, windowEnd.value],
+  () => refreshSearch(),
+  { flush: "post" },
+);
+
 onBeforeUnmount(() => {
+  rememberCurrentScrollPosition();
+  pendingScrollRestore = null;
+  window.clearTimeout(pendingScrollTimer);
   window.clearTimeout(navigateTimer);
   window.clearTimeout(freshTimer);
   cancelAnimationFrame(scrollFrame);
+  disposeSearch();
 });
 
 function scrollToBottom(): void {
@@ -278,17 +326,97 @@ function scheduleScrollToBottom(): void {
   if (scrollFrame !== 0) return;
   scrollFrame = requestAnimationFrame(() => {
     scrollFrame = 0;
-    scrollToBottom();
+    // Пока кадр ждал, пользователь мог отлистать вверх - тогда не тянем вниз.
+    if (stickToBottom.value) scrollToBottom();
   });
 }
 
 function jumpToBottom(): void {
   stickToBottom.value = true;
+  unseenMessages.value = 0;
   resetToTail();
   void nextTick(scrollToBottom);
 }
 
-onMounted(scrollToBottom);
+/** Ставит ленту на сохраненный якорь; false - якоря в ленте нет. */
+async function applySavedScroll(saved: ChatScrollPosition): Promise<boolean> {
+  await nextTick();
+  const element = listElement.value;
+  if (!element) return false;
+  let anchor = document.getElementById(saved.anchorId);
+  // После перезагрузки id сообщений истории другие: ищем якорь по индексу
+  // сообщения в той же ленте, затем уже по старому id.
+  if (!anchor && saved.messageIndex !== undefined) {
+    const message = props.tab.messages[Math.min(saved.messageIndex, props.tab.messages.length - 1)];
+    const anchorId = message ? `chat-msg-${message.id}` : null;
+    if (anchorId) anchor = document.getElementById(anchorId) ?? (await revealAnchor(anchorId));
+  }
+  if (!anchor) anchor = await revealAnchor(saved.anchorId);
+  if (!anchor || !listElement.value) return false;
+  const listTop = element.getBoundingClientRect().top;
+  element.scrollTop += anchor.getBoundingClientRect().top - listTop - saved.anchorOffset;
+  const arrived = Math.max(0, props.tab.messages.length - saved.messageCount);
+  if (arrived > 0) unseenMessages.value = arrived;
+  return true;
+}
+
+// После перезагрузки окна история приходит с диска уже после монтирования
+// ленты: ждем первые записи, чтобы встать на сохраненный якорь.
+let pendingScrollRestore: ChatScrollPosition | null = null;
+let pendingScrollTimer: number | undefined;
+
+watch(
+  () => entries.value.length,
+  async (length) => {
+    if (!pendingScrollRestore || length === 0) return;
+    const saved = pendingScrollRestore;
+    pendingScrollRestore = null;
+    window.clearTimeout(pendingScrollTimer);
+    pendingScrollTimer = undefined;
+    if (await applySavedScroll(saved)) return;
+    stickToBottom.value = true;
+    scrollToBottom();
+  },
+  { flush: "post" },
+);
+
+/** Возвращает ленту к месту чтения при повторном открытии вкладки. */
+async function restoreScrollPosition(): Promise<void> {
+  const saved = chatScrollPosition(props.tab.id);
+  if (!saved || saved.atBottom) {
+    scrollToBottom();
+    return;
+  }
+  // Лента не должна уехать вниз от стрима, пока ищем якорь.
+  stickToBottom.value = false;
+  if (entries.value.length === 0) {
+    pendingScrollRestore = saved;
+    window.clearTimeout(pendingScrollTimer);
+    pendingScrollTimer = window.setTimeout(() => {
+      if (!pendingScrollRestore) return;
+      pendingScrollRestore = null;
+      stickToBottom.value = true;
+      scrollToBottom();
+    }, 3000);
+    return;
+  }
+  if (await applySavedScroll(saved)) return;
+  stickToBottom.value = true;
+  scrollToBottom();
+}
+
+/** Запоминает место чтения перед уходом с вкладки или закрытием настроек. */
+function rememberCurrentScrollPosition(): void {
+  const element = listElement.value;
+  if (!element || !hasOpenTab(props.tab.id)) return;
+  const atBottom =
+    windowEnd.value === null &&
+    element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_BOTTOM_PX;
+  const position = captureChatScrollPosition(element, props.tab.messages, atBottom);
+  if (position) rememberChatScroll(props.tab.id, position);
+}
+
+onMounted(() => void restoreScrollPosition());
 
 // Последний id ленты: по нему отличаем новое сообщение внизу от догрузки
 // более ранней истории в начало (там последний id не меняется).
@@ -315,9 +443,14 @@ watch(
     if (appended && (last?.kind === "user" || last?.kind === "compact_summary")) {
       if (last.kind === "user") markFreshUserMessage(last.id);
       stickToBottom.value = true;
+      unseenMessages.value = 0;
       resetToTail();
       scheduleScrollToBottom();
       return;
+    }
+    // Пока пользователь читает выше, считаем пришедшие сообщения на кнопке вниз.
+    if (appended && !stickToBottom.value) {
+      unseenMessages.value += Math.max(1, length - previousLength);
     }
     // Лента следует за хвостом: окно записей сдвигается, иначе за один
     // долгий ход в DOM копились бы все новые записи без ограничения.
@@ -369,6 +502,8 @@ watch(
               :id="`chat-msg-${entry.message.id}`"
               :message="entry.message"
               :files="filesForMessage(entry.message)"
+              :retryable="entry.message.id === retryableErrorId"
+              @retry="retryFromError"
             />
             <ThinkingBlock
               v-else-if="entry.message.kind === 'thinking'"
@@ -423,8 +558,17 @@ watch(
     <!-- Кнопка живет в правой полке, между контентом и рейкой мини-карты,
          и не перекрывает сообщения. -->
     <Transition name="scroll-bottom">
-      <button v-if="!stickToBottom" class="scroll-bottom" title="Прокрутить вниз" @click="jumpToBottom">
+      <button
+        v-if="!stickToBottom"
+        class="scroll-bottom"
+        :title="unseenMessages > 0 ? `Прокрутить вниз: новых сообщений ${unseenMessages}` : 'Прокрутить вниз'"
+        :aria-label="unseenMessages > 0 ? `Прокрутить вниз: новых сообщений ${unseenMessages}` : 'Прокрутить вниз'"
+        @click="jumpToBottom"
+      >
         <Icon name="arrowDown" :size="16" />
+        <span v-if="unseenMessages > 0" class="scroll-bottom-count" aria-hidden="true">
+          {{ unseenMessages > 99 ? "99+" : unseenMessages }}
+        </span>
       </button>
     </Transition>
     <ChatMinimap
@@ -433,6 +577,11 @@ watch(
       :scroll-container="listElement"
       :reveal-anchor="revealAnchor"
       @navigate="onMinimapNavigate"
+    />
+    <SessionSearchBar
+      :matches="searchMatches"
+      :current="searchCurrent"
+      @navigate="navigateSearch"
     />
   </div>
 </template>
@@ -513,6 +662,26 @@ watch(
 .scroll-bottom:hover {
   color: var(--text);
   background: var(--surface-high);
+}
+
+/* Счетчик сообщений, пришедших пока лента отлистана вверх. */
+.scroll-bottom-count {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent-fill);
+  color: var(--on-accent);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Кнопка «вниз» появляется и исчезает мягко, а не рывком. */

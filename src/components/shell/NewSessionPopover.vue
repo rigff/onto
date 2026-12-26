@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { open } from "@tauri-apps/plugin-dialog";
 
 import { isTauri } from "../../lib/api/transport";
+import { useFocusTrap } from "../../lib/composables/useFocusTrap";
 import { loadHomeDir } from "../../lib/modules/home-dir";
 import { registerOverlay } from "../../lib/modules/overlay-stack";
 import {
@@ -11,12 +12,17 @@ import {
   newSessionDialogOpen,
   recentSessions,
 } from "../../lib/modules/session-manager";
+import { focusComposer } from "../../lib/modules/ui-focus";
 import DirectoryPickerDialog from "./DirectoryPickerDialog.vue";
 
 const cwd = ref(localStorage.getItem(LAST_NEW_SESSION_CWD_KEY) ?? "");
 /** Диалог выбора папки в браузере: список каталогов отдает сервер. */
 const pickerOpen = ref(false);
 const inputElement = ref<HTMLInputElement | null>(null);
+const popoverElement = ref<HTMLElement | null>(null);
+// Поповер перекрывает фон модальной шторкой: Tab ходит по его полям и
+// кнопкам, а после закрытия фокус возвращается на кнопку «+».
+useFocusTrap(popoverElement, { initialSelector: ".cwd-input" });
 /** Позиция считается от кнопки «+»: поповер раскрывается под ней, а не у
  *  правого края окна. */
 const position = ref<{ top: string; left: string }>({ top: "44px", left: "12px" });
@@ -28,10 +34,14 @@ function close(): void {
 function placeNearTrigger(): void {
   const trigger = document.querySelector<HTMLElement>(".tabs-bar .new-tab");
   const rect = trigger?.getBoundingClientRect();
-  const width = Math.min(420, window.innerWidth - 24);
-  const top = rect ? rect.bottom + 8 : 44;
-  const rawLeft = rect ? rect.right - width : window.innerWidth - width - 12;
-  const left = Math.min(Math.max(12, rawLeft), Math.max(12, window.innerWidth - width - 12));
+  // При масштабе интерфейса (CSS zoom) координаты окна и стили слоя в разных
+  // единицах: переводим замер кнопки в CSS-пиксели слоя, иначе поповер уезжает.
+  const zoom = Number(document.documentElement.style.getPropertyValue("zoom")) || 1;
+  const viewportWidth = window.innerWidth / zoom;
+  const width = Math.min(420, viewportWidth - 24);
+  const top = rect ? rect.bottom / zoom + 8 : 44;
+  const rawLeft = rect ? rect.right / zoom - width : viewportWidth - width - 12;
+  const left = Math.min(Math.max(12, rawLeft), Math.max(12, viewportWidth - width - 12));
   position.value = { top: `${top}px`, left: `${left}px` };
 }
 
@@ -77,64 +87,82 @@ async function create(): Promise<void> {
   const trimmed = cwd.value.trim();
   if (!trimmed) return;
   await createSession(trimmed);
+  // Сразу можно печатать первое сообщение, не кликая в поле ввода.
+  focusComposer();
 }
 </script>
 
 <template>
-  <div class="popover-backdrop" @click="close" />
-  <div class="popover" :style="position">
-    <p class="popover-title">Новая сессия</p>
-    <p class="popover-label">Рабочий каталог Claude Code</p>
-    <div class="cwd-row">
-      <input
-        ref="inputElement"
-        v-model="cwd"
-        class="cwd-input"
-        placeholder="Путь к папке проекта"
-        @keydown.enter="create"
-      />
-      <button class="browse" title="Выбрать папку" @click="pickFolder">Обзор</button>
+  <!-- Один корень для перехода появления/исчезновения: слой растянут на окно,
+       но сам событий не ловит - фон и поповер кликабельны по отдельности. -->
+  <div class="popover-layer">
+    <div class="popover-backdrop" @click="close" />
+    <div ref="popoverElement" class="popover" role="dialog" aria-modal="true" aria-label="Новая сессия" :style="position">
+      <p class="popover-title">Новая сессия</p>
+      <p class="popover-label">Рабочий каталог Claude Code</p>
+      <div class="cwd-row">
+        <input
+          ref="inputElement"
+          v-model="cwd"
+          class="cwd-input"
+          placeholder="Путь к папке проекта"
+          aria-label="Рабочий каталог"
+          @keydown.enter="create"
+        />
+        <button class="browse" title="Выбрать папку" @click="pickFolder">Обзор</button>
+      </div>
+      <div v-if="recentCwds.length > 0" class="recent">
+        <button
+          v-for="path in recentCwds"
+          :key="path"
+          class="recent-item"
+          :title="path"
+          @click="cwd = path"
+        >
+          {{ path }}
+        </button>
+      </div>
+      <div class="actions">
+        <button class="cancel" @click="close">Отмена</button>
+        <button class="create" :disabled="!cwd.trim()" @click="create">Создать</button>
+      </div>
+      <Transition name="overlay-dialog">
+        <DirectoryPickerDialog
+          v-if="pickerOpen"
+          :initial-path="cwd"
+          @select="applyPickedPath"
+          @close="pickerOpen = false"
+        />
+      </Transition>
     </div>
-    <div v-if="recentCwds.length > 0" class="recent">
-      <button
-        v-for="path in recentCwds"
-        :key="path"
-        class="recent-item"
-        :title="path"
-        @click="cwd = path"
-      >
-        {{ path }}
-      </button>
-    </div>
-    <div class="actions">
-      <button class="cancel" @click="close">Отмена</button>
-      <button class="create" :disabled="!cwd.trim()" @click="create">Создать</button>
-    </div>
-    <DirectoryPickerDialog
-      v-if="pickerOpen"
-      :initial-path="cwd"
-      @select="applyPickedPath"
-      @close="pickerOpen = false"
-    />
   </div>
 </template>
 
 <style scoped>
-.popover-backdrop {
+.popover-layer {
   position: fixed;
   inset: 0;
-  z-index: 9;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.popover-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: auto;
 }
 
 .popover {
-  position: fixed;
-  width: min(420px, calc(100vw - 24px));
+  position: absolute;
+  width: min(420px, calc(100% - 24px));
+  max-height: calc(100% - 60px);
+  overflow-y: auto;
   padding: 14px;
+  pointer-events: auto;
   background: var(--glass-panel);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
-  z-index: 10;
 }
 
 .popover-title {
@@ -266,8 +294,8 @@ async function create(): Promise<void> {
   }
 
   .recent-item {
-    min-height: 34px;
-    padding: 7px 12px;
+    min-height: 42px;
+    padding: 9px 12px;
     font-size: 13px;
   }
 

@@ -2,6 +2,7 @@ mod claude;
 mod commands;
 mod context;
 mod directory_browse;
+mod export_file;
 mod external_url;
 mod file_clipboard;
 mod file_manager;
@@ -118,7 +119,9 @@ pub fn run() {
             commands::remote_clients,
             commands::open_external_url,
             commands::open_in_explorer,
+            commands::open_file,
             commands::copy_files_to_clipboard,
+            commands::save_text_file,
             commands::run_shell_command,
             commands::voice_models_catalog,
             commands::app_version,

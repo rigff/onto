@@ -5,12 +5,25 @@ import {
   settingsTabActive,
 } from "../../lib/modules/settings-tab";
 import Icon from "../ui/Icon.vue";
+
+/** Средняя кнопка мыши по вкладке настроек закрывает ее, как вкладки сессий. */
+function onAuxClick(event: MouseEvent): void {
+  if (event.button !== 1) return;
+  event.preventDefault();
+  closeSettingsTab();
+}
 </script>
 
 <template>
-  <div class="settings-tab" :class="{ active: settingsTabActive }" title="Настройки">
-    <button class="settings-tab-main" @click="activateSettingsTab">
-      <Icon name="settings" :size="13" />
+  <!-- Иконка-шестеренка остается у кнопки в полосе вкладок: здесь, в самой
+       вкладке, она дублировала бы единственный вход в настройки. -->
+  <div class="settings-tab" :class="{ active: settingsTabActive }" title="Настройки" @auxclick="onAuxClick">
+    <button
+      class="settings-tab-main"
+      :aria-current="settingsTabActive ? 'page' : undefined"
+      @click="activateSettingsTab"
+    >
+      <span class="settings-tab-main-dot" />
       <span class="settings-tab-title">Настройки</span>
     </button>
     <button
@@ -26,6 +39,7 @@ import Icon from "../ui/Icon.vue";
 
 <style scoped>
 .settings-tab {
+  position: relative;
   display: flex;
   align-items: center;
   border-radius: 12px;
@@ -66,6 +80,17 @@ import Icon from "../ui/Icon.vue";
   min-width: 0;
 }
 
+/* Точка в покое, как у вкладок сессий: строка настроек не выбивается из полосы. */
+.settings-tab-main-dot {
+  position: relative;
+  top: 1px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  flex-shrink: 0;
+}
+
 .settings-tab.active {
   background: var(--tab-active-bg);
   color: var(--text);
@@ -87,8 +112,9 @@ import Icon from "../ui/Icon.vue";
   flex-shrink: 0;
   color: var(--text-faint);
   border-radius: 8px;
-  padding: 2px;
-  margin-right: 4px;
+  /* Мишень 24x24, как у крестика вкладок сессий. */
+  padding: 6px;
+  margin: -2px 1px -2px -2px;
   transition:
     background-color 0.15s ease,
     color 0.15s ease,
@@ -116,14 +142,14 @@ import Icon from "../ui/Icon.vue";
     gap: 8px;
   }
 
-  .settings-tab-main > svg {
-    width: 16px;
-    height: 16px;
+  .settings-tab-main-dot {
+    width: 9px;
+    height: 9px;
   }
 
   .settings-tab-close {
-    padding: 11px;
-    margin: -8px -2px -8px 0;
+    padding: 15px;
+    margin: -12px -2px -12px 0;
     border-radius: 10px;
   }
 

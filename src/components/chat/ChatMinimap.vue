@@ -23,6 +23,7 @@ const MIN_STEP = 4;
 const RAIL_PADDING = 8;
 
 const navElement = ref<HTMLElement | null>(null);
+const railElement = ref<HTMLElement | null>(null);
 const availableHeight = ref(0);
 const activeIndex = ref(0);
 const hoverIndex = ref<number | null>(null);
@@ -79,6 +80,49 @@ function markerWidth(index: number): number {
 
 function isInWave(index: number): boolean {
   return hoverIndex.value !== null && Math.abs(index - hoverIndex.value) < LENS_RANGE;
+}
+
+/** Маркер под курсором по высоте рейки: при сжатом шаге (4-12px) мишени
+ *  кнопок перекрываются псевдоэлементом, поэтому строку выбираем по
+ *  координате, а не по тому, какая из соседних кнопок поймала событие. */
+function markerIndexAt(clientY: number): number {
+  const rail = railElement.value;
+  const count = props.markers.length;
+  if (!rail || count === 0) return 0;
+  const step = markerStep.value;
+  const index = Math.floor((clientY - rail.getBoundingClientRect().top) / step);
+  return Math.min(count - 1, Math.max(0, index));
+}
+
+function onRailPointerMove(event: MouseEvent): void {
+  if (props.markers.length === 0) return;
+  hoverIndex.value = markerIndexAt(event.clientY);
+}
+
+function onMarkerClick(event: MouseEvent, index: number): void {
+  // Клавиатурный Enter/Space приходит без координат (detail 0): берем
+  // индекс самой кнопки, указатель - по строке рейки под курсором.
+  void jumpToMarker(event.detail === 0 ? index : markerIndexAt(event.clientY));
+}
+
+/** Один таб-стоп на рейку: в таб-порядке активный ход, даже если массив
+ *  только что сократился и активный индекс еще не пересчитан. */
+const tabbableIndex = computed(() =>
+  Math.min(Math.max(0, activeIndex.value), Math.max(0, props.markers.length - 1)),
+);
+
+/** Стрелки, Home и End ведут фокус по штрихам с превью; Enter/Space - переход. */
+function onMarkerKeydown(event: KeyboardEvent, index: number): void {
+  const count = props.markers.length;
+  if (count === 0 || event.altKey || event.ctrlKey || event.metaKey) return;
+  let next = index;
+  if (event.key === "ArrowDown" || event.key === "ArrowRight") next = Math.min(count - 1, index + 1);
+  else if (event.key === "ArrowUp" || event.key === "ArrowLeft") next = Math.max(0, index - 1);
+  else if (event.key === "Home") next = 0;
+  else if (event.key === "End") next = count - 1;
+  else return;
+  event.preventDefault();
+  railElement.value?.querySelectorAll<HTMLElement>(".minimap-item")[next]?.focus();
 }
 
 async function jumpToMarker(index: number): Promise<void> {
@@ -165,8 +209,10 @@ onBeforeUnmount(() => {
 <template>
   <nav ref="navElement" class="chat-minimap" aria-label="Мини-карта чата">
     <div
+      ref="railElement"
       class="minimap-rail"
       :style="{ '--step': `${markerStep}px` }"
+      @mousemove="onRailPointerMove"
       @mouseleave="hoverIndex = null"
     >
       <button
@@ -174,19 +220,22 @@ onBeforeUnmount(() => {
         :key="marker.id"
         class="minimap-item"
         :class="{ current: index === activeIndex, wave: isInWave(index) }"
+        :tabindex="index === tabbableIndex ? 0 : -1"
         :aria-label="marker.title"
         :aria-current="index === activeIndex ? 'location' : undefined"
-        @mouseenter="hoverIndex = index"
         @focus="hoverIndex = index"
         @blur="hoverIndex = null"
-        @click="jumpToMarker(index)"
+        @keydown="onMarkerKeydown($event, index)"
+        @click="onMarkerClick($event, index)"
       >
         <span class="minimap-marker" :style="{ width: `${markerWidth(index)}px` }" />
       </button>
-      <div v-if="hoveredMarker" class="minimap-preview" :style="{ top: previewTop }">
-        <p class="preview-title">{{ hoveredMarker.title }}</p>
-        <p class="preview-description">{{ hoveredMarker.description }}</p>
-      </div>
+      <Transition name="preview-fade">
+        <div v-if="hoveredMarker" class="minimap-preview" :style="{ top: previewTop }">
+          <p class="preview-title">{{ hoveredMarker.title }}</p>
+          <p class="preview-description">{{ hoveredMarker.description }}</p>
+        </div>
+      </Transition>
     </div>
   </nav>
 </template>
@@ -217,6 +266,7 @@ onBeforeUnmount(() => {
 }
 
 .minimap-item {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -229,6 +279,19 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
+/* Сжатая рейка дает шаг 4-12px: псевдоэлемент расширяет мишень до 16px
+   по высоте, не сдвигая сами штрихи. */
+.minimap-item::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 100%;
+  min-height: 16px;
+  transform: translateY(-50%);
+}
+
 .minimap-item:focus-visible {
   outline: 2px solid var(--accent-border);
   outline-offset: 1px;
@@ -239,7 +302,7 @@ onBeforeUnmount(() => {
   height: 2px;
   border-radius: 999px;
   background: var(--text-faint);
-  opacity: 0.45;
+  opacity: 0.6;
   transition: width 0.2s ease-out, background-color 0.2s ease-out, opacity 0.2s ease-out;
 }
 
@@ -265,6 +328,33 @@ onBeforeUnmount(() => {
   transform: translateY(-50%);
   pointer-events: none;
   z-index: 6;
+}
+
+/* Превью проявляется у штрихов; вертикальное центрирование по штриху
+   сохраняется в обоих состояниях перехода. */
+.preview-fade-enter-active {
+  transition:
+    opacity 0.12s ease,
+    transform 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.preview-fade-leave-active {
+  transition:
+    opacity 0.1s ease,
+    transform 0.12s ease-in;
+}
+
+.preview-fade-enter-from,
+.preview-fade-leave-to {
+  opacity: 0;
+  transform: translateY(-50%) translateX(4px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .preview-fade-enter-from,
+  .preview-fade-leave-to {
+    transform: translateY(-50%);
+  }
 }
 
 .preview-title {

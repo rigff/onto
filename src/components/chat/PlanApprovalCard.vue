@@ -46,7 +46,7 @@ watch(
       </button>
       <button
         class="approve"
-        title="Автономные решения без остановок, как auto mode в CLI"
+        title="Автономные решения без остановок, как авто-режим в терминале"
         @click="approvePlan(tab.id, 'auto')"
       >
         Включить авто-режим

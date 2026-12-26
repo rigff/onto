@@ -28,10 +28,13 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
       key="autoscroll"
       class="autoscroll-toggle"
       :class="{ active: autoScrollEnabled }"
-      :title="autoScrollEnabled ? 'Автоскролл включён (клик - выключить)' : 'Автоскролл выключен (клик - включить)'"
+      :aria-pressed="autoScrollEnabled"
+      :aria-label="autoScrollEnabled ? 'Автоскролл включен' : 'Автоскролл выключен'"
+      :title="autoScrollEnabled ? 'Автоскролл включен (клик - выключить)' : 'Автоскролл выключен (клик - включить)'"
       @click="toggleAutoScroll"
     >
       <Icon name="arrowDown" :size="12" />
+      <span class="autoscroll-label">Автоскролл</span>
     </button>
     <ModeSwitcher key="mode" :tab="tab" />
     <ContextMeter key="context" :tab="tab" />
@@ -119,14 +122,15 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
   flex-shrink: 0;
-  width: 22px;
   height: 22px;
-  padding: 0;
+  padding: 0 7px;
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
   color: var(--text-faint);
+  font-size: 12px;
   transition:
     color 0.15s ease,
     background-color 0.15s ease,
@@ -135,7 +139,7 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
 }
 
 .autoscroll-toggle:active {
-  transform: scale(0.9);
+  transform: scale(0.94);
 }
 
 .autoscroll-toggle:hover {
@@ -146,6 +150,11 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
 .autoscroll-toggle.active {
   color: var(--accent);
   background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.autoscroll-label {
+  white-space: nowrap;
 }
 
 .status-spacer {
@@ -182,9 +191,16 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
   }
 
   .autoscroll-toggle {
-    width: 36px;
-    height: 36px;
+    width: 42px;
+    height: 42px;
+    padding: 0;
     border-radius: 10px;
+  }
+
+  /* На телефоне чип сворачивается до значка: состояние читается по
+     aria-pressed и цвету, подпись остается в подсказке. */
+  .autoscroll-label {
+    display: none;
   }
 
   .autoscroll-toggle svg {
@@ -198,10 +214,13 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
     transform: none;
   }
 
-  .status-item-move,
-  .status-item-enter-active,
-  .status-item-leave-active {
+  .status-item-move {
     transition: none;
+  }
+
+  .status-item-enter-from,
+  .status-item-leave-to {
+    transform: none;
   }
 }
 </style>

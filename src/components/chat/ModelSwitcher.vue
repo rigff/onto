@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 
+import { useMenuNavigation } from "../../lib/composables/useMenuNavigation";
 import { modelCatalog } from "../../lib/modules/models";
 import { registerOverlay } from "../../lib/modules/overlay-stack";
 import { changeModel, warmUpSession } from "../../lib/modules/session-manager";
@@ -9,6 +10,15 @@ import Icon from "../ui/Icon.vue";
 
 const props = defineProps<{ tab: SessionTab }>();
 const open = ref(false);
+const triggerElement = ref<HTMLElement | null>(null);
+const menuElement = ref<HTMLElement | null>(null);
+const { onMenuKeydown } = useMenuNavigation({
+  open,
+  menu: menuElement,
+  trigger: triggerElement,
+  itemSelector: ".model-item",
+  activeSelector: ".model-item.active",
+});
 
 // Открытое меню - верхний оверлей: Esc закрывает его, а не прерывает ход.
 let disposeOverlay: (() => void) | null = null;
@@ -44,18 +54,35 @@ function choose(value: string): void {
 
 <template>
   <div class="model-switcher">
-    <button class="model-button" title="Сменить модель" :aria-expanded="open" @click="toggle">
+    <button
+      ref="triggerElement"
+      class="model-button"
+      :title="`Модель: ${tab.model ?? 'не выбрана'} · клик - сменить`"
+      :aria-expanded="open"
+      aria-haspopup="menu"
+      :aria-label="`Модель: ${tab.model ?? 'не выбрана'}`"
+      @click="toggle"
+    >
       <span class="model-name">{{ tab.model ?? "модель" }}</span>
       <Icon name="chevron" :size="12" :rotate="open ? 270 : 90" />
     </button>
     <div v-if="open" class="model-backdrop" @click="open = false" />
     <Transition name="menu-pop">
-      <div v-if="open" class="model-menu">
+      <div
+        v-if="open"
+        ref="menuElement"
+        class="model-menu"
+        role="menu"
+        aria-label="Выбор модели"
+        @keydown="onMenuKeydown"
+      >
         <p v-if="modelCatalog.length === 0" class="model-empty">Загрузка списка моделей...</p>
         <button
           v-for="model in modelCatalog"
           :key="model.value"
           class="model-item"
+          role="menuitemradio"
+          :aria-checked="model.value === currentValue"
           :class="{ active: model.value === currentValue }"
           @click="choose(model.value)"
         >
@@ -191,7 +218,7 @@ function choose(value: string): void {
 
   /* Длинное имя модели уступает место заголовку сессии. */
   .model-name {
-    max-width: 92px;
+    max-width: 76px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -219,6 +246,11 @@ function choose(value: string): void {
 
 @media (prefers-reduced-motion: reduce) {
   .model-button:active {
+    transform: none;
+  }
+
+  .menu-pop-enter-from,
+  .menu-pop-leave-to {
     transform: none;
   }
 }

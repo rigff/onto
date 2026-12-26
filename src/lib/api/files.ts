@@ -10,6 +10,16 @@ export function openInExplorer(path: string): Promise<void> {
   return call<void>("open_in_explorer", { path });
 }
 
+/** Открывает файл приложением по умолчанию (только окно приложения). */
+export function openFile(path: string): Promise<void> {
+  return call<void>("open_file", { path });
+}
+
+/** Сохраняет текст в файл по пути, выбранному в диалоге сохранения. */
+export function saveTextFile(path: string, contents: string): Promise<void> {
+  return call<void>("save_text_file", { path, contents });
+}
+
 /** Итог копирования файлов в системный буфер обмена. */
 export interface CopiedFilesResult {
   /** Сколько существующих файлов легло в буфер. */

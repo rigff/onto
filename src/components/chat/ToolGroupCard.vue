@@ -9,6 +9,7 @@ import {
   rememberChatExpanded,
   toggleAllChatGroups,
 } from "../../lib/modules/chat-expanded";
+import { useStableMessageKeys } from "../../lib/modules/chat-stable-keys";
 import { formatDuration } from "../../lib/modules/timestamps";
 import { displayToolName } from "../../lib/modules/tool-format";
 import type { DisplayMessage } from "../../lib/types";
@@ -19,10 +20,9 @@ import ToolUseCard from "./ToolUseCard.vue";
 
 const props = defineProps<{ items: DisplayMessage[] }>();
 
-const groupKey = computed(() => `group-${props.items[0]?.id ?? ""}`);
-const expanded = ref(
-  isChatExpanded(groupKey.value) || props.items.some((item) => isChatExpanded(item.id)),
-);
+const stableKey = useStableMessageKeys();
+const groupKey = computed(() => stableKey("group", props.items[0]?.id));
+const expanded = ref(isChatExpanded(groupKey.value));
 const { bindHeader, headerStyle, revealHeaderAfterCollapse } = useStickyHeader();
 
 function setExpanded(next: boolean): void {
@@ -292,10 +292,9 @@ const headerTitle = computed(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .group-chip-enter-active,
-  .group-chip-leave-active,
-  .group-entry-enter-active {
-    transition: none;
+  .group-chip-enter-from,
+  .group-entry-enter-from {
+    transform: none;
   }
 }
 
