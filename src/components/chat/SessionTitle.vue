@@ -5,6 +5,7 @@ import type { ComponentPublicInstance } from "vue";
 import { renameSession } from "../../lib/modules/session-manager";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ tab: SessionTab }>();
 
@@ -65,8 +66,8 @@ function cancel(): void {
       @blur="commit"
     />
     <template v-else>
-      <span class="title-text" :title="`${tab.title} · Двойной клик - переименовать`" @dblclick="begin">{{ tab.title }}</span>
-      <button class="rename" title="Переименовать сессию" @click="begin">
+      <span class="title-text" v-tooltip="`${tab.title} · Двойной клик - переименовать`" @dblclick="begin">{{ tab.title }}</span>
+      <button class="rename" v-tooltip="'Переименовать сессию'" @click="begin">
         <Icon name="pencil" :size="12" />
       </button>
     </template>

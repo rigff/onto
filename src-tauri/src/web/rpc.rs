@@ -16,10 +16,13 @@ use serde_json::{json, Value};
 
 use super::events::{is_valid_client_id, ws_subscriber_id, PeerAddr};
 use super::{json_error, WebState};
+use crate::autonomy::{AutonomyControlRequest, AutonomyStartRequest};
 use crate::claude::session_process::SessionEventSink;
 use crate::claude::session_store;
 use crate::directory_browse;
+use crate::capabilities;
 use crate::local_commands;
+use crate::night;
 use crate::models::{ImageAttachment, MessageOrigin, SessionStartRequest};
 use crate::path_search;
 use crate::task_output;
@@ -78,6 +81,18 @@ struct StartArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct AutonomyStartArgs {
+    request: AutonomyStartRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutonomyControlArgs {
+    request: AutonomyControlRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AddTabArgs {
     tab: crate::workspace::WorkspaceTab,
 }
@@ -97,6 +112,8 @@ struct SendMessageArgs {
 struct PermissionArgs {
     session_id: String,
     allow: bool,
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -149,9 +166,45 @@ struct LocalCommandsArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct CwdArgs {
+    cwd: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NightWriteArgs {
+    cwd: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapabilityReadArgs {
+    #[serde(default)]
+    cwd: Option<String>,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapabilityWriteArgs {
+    #[serde(default)]
+    cwd: Option<String>,
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ShellArgs {
     cwd: String,
     command: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerateCommitMessageArgs {
+    request: crate::commit_message::CommitMessageRequest,
 }
 
 #[derive(Deserialize)]
@@ -172,6 +225,97 @@ struct RefreshArgs {
 struct DirectoryArgs {
     #[serde(default)]
     path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckpointCreateArgs {
+    cwd: String,
+    kind: crate::checkpoint::CheckpointKind,
+    session_id: String,
+    turn_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckpointListArgs {
+    cwd: String,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckpointTargetArgs {
+    cwd: String,
+    id: String,
+    #[serde(default)]
+    scope: Option<crate::checkpoint::RestoreScope>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckpointRestoreArgs {
+    cwd: String,
+    id: String,
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    scope: Option<crate::checkpoint::RestoreScope>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckpointDiffArgs {
+    cwd: String,
+    from_id: String,
+    #[serde(default)]
+    to_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckpointFileRestoreArgs {
+    cwd: String,
+    id: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushUpdateArgs {
+    config: crate::push::PushConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushSendArgs {
+    event: crate::push::PushEvent,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryReadArgs {
+    target: crate::project_memory::MemoryTarget,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryWriteArgs {
+    target: crate::project_memory::MemoryTarget,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchHistoryArgs {
+    query: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    since_ms: Option<i64>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 /// Точка входа: разбирает имя команды и упаковывает ответ.
@@ -242,6 +386,9 @@ async fn dispatch(
                 request.resume,
                 request.model.as_deref(),
                 request.allow_bypass_permissions,
+                request.autonomy_guard,
+                &request.disabled_mcp_servers,
+                &request.allowed_mcp_servers,
                 ws_subscriber_id(&client),
                 sink,
             )?;
@@ -281,6 +428,16 @@ async fn dispatch(
             to_json(ctx.workspace.add(args.tab)?)
         }
         "live_sessions" => to_json(ctx.manager.live_sessions()),
+        "autonomy_state" => to_json(ctx.autonomy.snapshot()),
+        "autonomy_start" => {
+            let args: AutonomyStartArgs = parse_args(args)?;
+            to_json(ctx.autonomy.start(args.request)?)
+        }
+        "autonomy_control" => {
+            let args: AutonomyControlArgs = parse_args(args)?;
+            ctx.autonomy.control(args.request)?;
+            to_json(())
+        }
         "remote_clients" => to_json(ctx.remote_clients.snapshot()),
         "send_user_message" => {
             let args: SendMessageArgs = parse_args(args)?;
@@ -298,7 +455,8 @@ async fn dispatch(
         }
         "answer_permission" => {
             let args: PermissionArgs = parse_args(args)?;
-            ctx.manager.answer_permission(&args.session_id, args.allow)?;
+            ctx.manager
+                .answer_permission(&args.session_id, args.allow, args.request_id.as_deref())?;
             to_json(())
         }
         "answer_user_question" => {
@@ -336,6 +494,35 @@ async fn dispatch(
             let cwd = args.cwd;
             to_json(blocking(move || Ok(local_commands::list_local_commands(cwd.as_deref()))).await?)
         }
+        "night_queue_read" => {
+            let args: CwdArgs = parse_args(args)?;
+            let cwd = args.cwd;
+            to_json(blocking(move || night::read_queue(&cwd)).await?)
+        }
+        "night_queue_write" => {
+            let args: NightWriteArgs = parse_args(args)?;
+            let cwd = args.cwd;
+            let text = args.text;
+            to_json(blocking(move || night::write_queue(&cwd, &text)).await?)
+        }
+        "capabilities_list" => {
+            let args: LocalCommandsArgs = parse_args(args)?;
+            let cwd = args.cwd;
+            to_json(blocking(move || Ok(capabilities::list_capabilities(cwd.as_deref()))).await?)
+        }
+        "capability_file_read" => {
+            let args: CapabilityReadArgs = parse_args(args)?;
+            let cwd = args.cwd;
+            let path = args.path;
+            to_json(blocking(move || capabilities::read_capability_file(cwd.as_deref(), &path)).await?)
+        }
+        "capability_file_write" => {
+            let args: CapabilityWriteArgs = parse_args(args)?;
+            let cwd = args.cwd;
+            let path = args.path;
+            let content = args.content;
+            to_json(blocking(move || capabilities::write_capability_file(cwd.as_deref(), &path, &content)).await?)
+        }
         "search_paths" => {
             let args: SearchArgs = parse_args(args)?;
             to_json(blocking(move || path_search::search_paths(&args.cwd, &args.query)).await?)
@@ -345,6 +532,11 @@ async fn dispatch(
                 .map(|path| path.to_string_lossy().to_string())
                 .ok_or("Не удалось определить домашний каталог".to_string())?,
         ),
+        "folder_exists" => {
+            let args: PathArgs = parse_args(args)?;
+            let trimmed = args.path.trim().to_string();
+            to_json(!trimmed.is_empty() && std::path::Path::new(&trimmed).is_dir())
+        }
         "list_directories" => {
             let args: DirectoryArgs = parse_args(args)?;
             to_json(directory_browse::list_directories(args.path).await?)
@@ -353,6 +545,144 @@ async fn dispatch(
         "run_shell_command" => {
             let args: ShellArgs = parse_args(args)?;
             to_json(shell_command::run_shell_command(args.cwd, args.command).await?)
+        }
+        "generate_commit_message" => {
+            let args: GenerateCommitMessageArgs = parse_args(args)?;
+            let request = args.request;
+            // В веб-клиенте канала нет: отдаем сообщение целиком после генерации.
+            to_json(blocking(move || crate::commit_message::generate(&request, |_| {})).await?)
+        }
+        "checkpoint_create" => {
+            let args: CheckpointCreateArgs = parse_args(args)?;
+            let data_dir = ctx.data_dir.clone();
+            to_json(
+                blocking(move || {
+                    crate::checkpoint::create_checkpoint(
+                        &data_dir,
+                        &args.cwd,
+                        args.kind,
+                        &args.session_id,
+                        &args.turn_id,
+                    )
+                })
+                .await?,
+            )
+        }
+        "checkpoint_list" => {
+            let args: CheckpointListArgs = parse_args(args)?;
+            let data_dir = ctx.data_dir.clone();
+            to_json(
+                blocking(move || {
+                    crate::checkpoint::list_checkpoints(
+                        &data_dir,
+                        &args.cwd,
+                        args.session_id.as_deref(),
+                    )
+                })
+                .await?,
+            )
+        }
+        "checkpoint_restore_plan" => {
+            let args: CheckpointTargetArgs = parse_args(args)?;
+            let data_dir = ctx.data_dir.clone();
+            let scope = args.scope.unwrap_or_default();
+            to_json(
+                blocking(move || {
+                    crate::checkpoint::restore_plan(&data_dir, &args.cwd, &args.id, scope)
+                })
+                .await?,
+            )
+        }
+        "checkpoint_restore" => {
+            let args: CheckpointRestoreArgs = parse_args(args)?;
+            let data_dir = ctx.data_dir.clone();
+            let scope = args.scope.unwrap_or_default();
+            to_json(
+                blocking(move || {
+                    crate::checkpoint::restore_checkpoint(
+                        &data_dir,
+                        &args.cwd,
+                        &args.id,
+                        args.force,
+                        scope,
+                    )
+                })
+                .await?,
+            )
+        }
+        "checkpoint_diff" => {
+            let args: CheckpointDiffArgs = parse_args(args)?;
+            let data_dir = ctx.data_dir.clone();
+            to_json(
+                blocking(move || {
+                    crate::checkpoint::diff_checkpoints(
+                        &data_dir,
+                        &args.cwd,
+                        &args.from_id,
+                        args.to_id.as_deref(),
+                    )
+                })
+                .await?,
+            )
+        }
+        "checkpoint_restore_file" => {
+            let args: CheckpointFileRestoreArgs = parse_args(args)?;
+            let data_dir = ctx.data_dir.clone();
+            to_json(
+                blocking(move || {
+                    crate::checkpoint::restore_checkpoint_file(
+                        &data_dir,
+                        &args.cwd,
+                        &args.id,
+                        &args.path,
+                    )
+                })
+                .await?,
+            )
+        }
+        "push_config" => to_json(ctx.pushes.snapshot()),
+        "push_update_config" => {
+            let args: PushUpdateArgs = parse_args(args)?;
+            to_json(ctx.pushes.update(args.config)?)
+        }
+        "push_send" => {
+            let args: PushSendArgs = parse_args(args)?;
+            let mut event = args.event;
+            let base = crate::push::web_base_url(&ctx.data_dir);
+            crate::push::attach_quick_actions(&mut event, base.as_deref(), &ctx.quick_actions);
+            to_json(crate::push::send_event(&ctx.pushes, event).await?)
+        }
+        "push_test" => {
+            crate::push::send_test(&ctx.pushes).await?;
+            to_json(true)
+        }
+        "memory_read" => {
+            let args: MemoryReadArgs = parse_args(args)?;
+            to_json(
+                blocking(move || crate::project_memory::read_memory(&args.target)).await?,
+            )
+        }
+        "memory_write" => {
+            let args: MemoryWriteArgs = parse_args(args)?;
+            to_json(
+                blocking(move || crate::project_memory::write_memory(&args.target, &args.content))
+                    .await?,
+            )
+        }
+        "search_history" => {
+            let args: SearchHistoryArgs = parse_args(args)?;
+            let search = Arc::clone(&ctx.search);
+            to_json(
+                blocking(move || {
+                    search.search(crate::history_search::SearchParams {
+                        query: args.query,
+                        cwd: args.cwd,
+                        since_ms: args.since_ms,
+                        limit: args.limit,
+                    })
+                })
+                .await?,
+            )
         }
         "voice_model_status" => to_json(model_download::status(ctx).await?),
         "voice_models_catalog" => {

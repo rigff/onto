@@ -2,18 +2,32 @@
 import { computed } from "vue";
 
 import { useAutoScroll } from "../../lib/composables/useAutoScroll";
+import {
+  autonomyOf,
+  autopilotDialogTabId,
+  closeAutopilotDialog,
+} from "../../lib/modules/autonomy";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import AutopilotControl from "./AutopilotControl.vue";
+import AutopilotDialog from "./AutopilotDialog.vue";
 import BackgroundProcesses from "./BackgroundProcesses.vue";
 import ContextMeter from "./ContextMeter.vue";
 import ModeSwitcher from "./ModeSwitcher.vue";
 import TurnStatus from "./TurnStatus.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const { autoScrollEnabled, toggle: toggleAutoScroll } = useAutoScroll();
 
 const props = defineProps<{ tab: SessionTab }>();
 
 const turnActive = computed(() => props.tab.busy && props.tab.running);
+/** Автопилот появляется в статус-баре только когда он запущен или на паузе. */
+const autopilotState = computed(() => autonomyOf(props.tab.id));
+/** Пока автопилот активен, переключатель режимов скрыт: единственный
+ *  элемент про автопилот - его чип с поповером (никакого дубля «режим
+ *  автопилота» рядом с чипом). */
+const autopilotActive = computed(() => autopilotState.value?.status === "active");
 </script>
 
 <template>
@@ -30,18 +44,24 @@ const turnActive = computed(() => props.tab.busy && props.tab.running);
       :class="{ active: autoScrollEnabled }"
       :aria-pressed="autoScrollEnabled"
       :aria-label="autoScrollEnabled ? 'Автоскролл включен' : 'Автоскролл выключен'"
-      :title="autoScrollEnabled ? 'Автоскролл включен (клик - выключить)' : 'Автоскролл выключен (клик - включить)'"
+      v-tooltip="autoScrollEnabled ? 'Автоскролл включен (клик - выключить)' : 'Автоскролл выключен (клик - включить)'"
       @click="toggleAutoScroll"
     >
       <Icon name="arrowDown" :size="12" />
       <span class="autoscroll-label">Автоскролл</span>
     </button>
-    <ModeSwitcher key="mode" :tab="tab" />
+    <ModeSwitcher v-if="!autopilotActive" key="mode" :tab="tab" />
+    <AutopilotControl v-if="autopilotState" key="autopilot" :tab="tab" :state="autopilotState" />
     <ContextMeter key="context" :tab="tab" />
     <!-- Фоновые процессы у самого правого края: широкий поповер раскрывается
          влево и не упирается в границу области сессии даже в узком окне. -->
     <BackgroundProcesses v-if="tab.backgroundTasks.length > 0" key="background" :tab="tab" />
     </TransitionGroup>
+    <AutopilotDialog
+      v-if="autopilotDialogTabId === tab.id"
+      :tab-id="tab.id"
+      @close="closeAutopilotDialog"
+    />
   </footer>
 </template>
 

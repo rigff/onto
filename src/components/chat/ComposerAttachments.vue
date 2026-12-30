@@ -4,6 +4,7 @@ import { computed, ref } from "vue";
 import type { ImageAttachment } from "../../lib/composables/useImageAttachments";
 import Icon from "../ui/Icon.vue";
 import ImageViewer from "./ImageViewer.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ attachments: ImageAttachment[] }>();
 
@@ -22,12 +23,12 @@ const gallery = computed(() => props.attachments.map((item) => item.dataUrl));
       <button
         type="button"
         class="attachment-preview"
-        title="Открыть изображение"
+        v-tooltip="'Открыть изображение'"
         @click="openedImage = image.dataUrl"
       >
         <img :src="image.dataUrl" class="attachment-image" />
       </button>
-      <button class="attachment-remove" title="Убрать" @click="$emit('remove', image.id)">
+      <button class="attachment-remove" v-tooltip="'Убрать'" @click="$emit('remove', image.id)">
         <Icon name="x" :size="12" />
       </button>
     </div>

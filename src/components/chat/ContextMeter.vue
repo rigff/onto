@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 
 import { contextWindowForModel, formatTokenCount } from "../../lib/modules/context-window";
 import type { SessionTab } from "../../lib/types";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ tab: SessionTab }>();
 
@@ -164,7 +165,7 @@ onBeforeUnmount(() => bindOutsideListener(false));
           </li>
           <li v-if="modelName" class="context-row">
             <span class="context-row-label model-label">Модель</span>
-            <span class="context-row-value model" :title="modelName">{{ modelName }}</span>
+            <span class="context-row-value model" v-tooltip="modelName">{{ modelName }}</span>
           </li>
         </ul>
       </div>

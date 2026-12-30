@@ -7,6 +7,7 @@ import { focusComposer } from "../../lib/modules/ui-focus";
 import type { QueuedMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import RollingCount from "../ui/RollingCount.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ tabId: string; items: QueuedMessage[] }>();
 
@@ -32,13 +33,13 @@ function editQueued(item: QueuedMessage): void {
       </div>
       <div class="queue-items">
         <div v-for="item in visibleItems" :key="item.id" class="queue-item">
-          <span class="queue-text" :title="item.text || undefined">{{ item.text || "(изображение)" }}</span>
+          <span class="queue-text" v-tooltip="item.text || undefined">{{ item.text || "(изображение)" }}</span>
           <span v-if="item.images?.length" class="queue-images">+{{ item.images.length }} фото</span>
           <button
             v-if="!item.images?.length"
             class="queue-edit"
             :aria-label="`Вернуть в поле ввода: ${item.text || 'изображение'}`"
-            title="Вернуть в поле ввода"
+            v-tooltip="'Вернуть в поле ввода'"
             @click="editQueued(item)"
           >
             <Icon name="pencil" :size="12" />
@@ -46,7 +47,7 @@ function editQueued(item: QueuedMessage): void {
           <button
             class="queue-remove"
             :aria-label="`Убрать из очереди: ${item.text || 'изображение'}`"
-            title="Убрать из очереди"
+            v-tooltip="'Убрать из очереди'"
             @click="removeQueuedMessage(tabId, item.id)"
           >
             <Icon name="x" :size="12" />
@@ -66,7 +67,7 @@ function editQueued(item: QueuedMessage): void {
   flex-direction: column;
   gap: 4px;
   /* Длинная очередь не должна съедать ленту: список листается внутри. */
-  max-height: min(200px, 26vh);
+  max-height: min(200px, calc(var(--viewport-h, 100vh) * 26 / 100));
 }
 
 .queue-title {

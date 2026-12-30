@@ -14,6 +14,8 @@ import {
   markRunningTasksStopped,
   registerBackgroundResult,
 } from "./background-tasks";
+import { isAutonomyContinueText } from "./autonomy";
+import { attachTurnCheckpoint, captureTurnEndCheckpoint, hasActiveTurn } from "./checkpoints";
 import { isCompactSummaryText, orderCompactBlock } from "./compact-summary";
 import { findModelOption, findModelOptionByResolved } from "./models";
 import {
@@ -192,6 +194,8 @@ export function applySessionEvent(tab: SessionTab, event: SessionEventPayload): 
       applyControlResponse(tab, event.data as ControlResponseEnvelope);
       break;
     case "session_exited":
+      // Процесс умер посреди хода: снимок "после" фиксирует, что он успел.
+      captureTurnEndCheckpoint(tab);
       if (tab.busy) tab.outcome = "error";
       tab.running = false;
       tab.busy = false;
@@ -314,6 +318,8 @@ interface UserMessageEnvelope {
   origin?: MessageOrigin;
   /** Сообщение принято сервером и разослано сразу, не дожидаясь эха CLI. */
   accepted?: boolean;
+  /** Эхо нашего stdin-сообщения от CLI (--replay-user-messages). */
+  isReplay?: boolean;
   /** Резюме после /compact: флаг есть в транскрипте, в потоке может не быть. */
   isCompactSummary?: boolean;
   /** Синтетическое служебное user-событие CLI (например, плейсхолдер
@@ -568,6 +574,18 @@ function applyUserMessage(tab: SessionTab, envelope: UserMessageEnvelope): void 
     applyAcceptedUserMessage(tab, envelope);
     return;
   }
+  // Служебный текст CLI (вызов слеш-команды, вывод локальной команды) может
+  // прийти с uuid сообщения из очереди: пузырем его отпускать нельзя, иначе
+  // команда из середины хода превращается в обычное сообщение человека.
+  // Разбираем как команду; handleCommandEcho сам уберет запись из очереди.
+  const serviceText = typeof envelope.message?.content === "string" ? envelope.message.content : null;
+  if (
+    serviceText &&
+    (parseSlashCommandMessage(serviceText) || parseLocalCommandOutput(serviceText) !== null)
+  ) {
+    pushNotification(tab, serviceText);
+    return;
+  }
   // CLI склеивает сообщения, отправленные во время хода, в один user-кадр:
   // его uuid - uuid последнего, а content - тексты всей пачки. Отдельные
   // эхо-пузыри участников заменяем одним общим, как в истории на диске.
@@ -589,6 +607,9 @@ function applyUserMessage(tab: SessionTab, envelope: UserMessageEnvelope): void 
     const existing = tab.messages.find((message) => message.id === envelope.uuid);
     if (existing) {
       if (envelope.origin && !existing.origin) existing.origin = envelope.origin;
+      // Replay-эхо из очереди приходит, когда CLI реально начал ход этого
+      // сообщения: это граница хода для снимка "до хода".
+      if (envelope.isReplay === true) startTurnCheckpointOnEcho(tab, envelope.uuid);
       return;
     }
   }
@@ -611,6 +632,12 @@ function applyUserMessage(tab: SessionTab, envelope: UserMessageEnvelope): void 
     }
   }
   if (typeof content === "string") {
+    if (isAutonomyContinueText(content)) {
+      const id = envelope.uuid ?? `autonomy-${Date.now()}`;
+      pushAutonomyChip(tab, id, content);
+      if (envelope.uuid && envelope.isReplay === true) startTurnCheckpointOnEcho(tab, id);
+      return;
+    }
     pushNotification(tab, content);
     return;
   }
@@ -652,15 +679,32 @@ function applyBatchedUserEcho(
   if (!echo || echo.kind !== "message") return false;
   const batch = new Set(batchUuids);
   tab.queued = tab.queued.filter((message) => !batch.has(message.id));
+  // Снимок "до хода" мог привязаться к сообщению пачки, пока оно шло
+  // отдельным пузырем: переносим привязку на общий пузырь.
+  const inherited = tab.messages.find(
+    (message) => batch.has(message.id) && (message.checkpointId || message.checkpointPostId),
+  );
   tab.messages = tab.messages.filter((message) => !batch.has(message.id));
+  const combinedId = envelope.uuid ?? `batch-${Date.now()}`;
   tab.messages.push({
-    id: envelope.uuid ?? `batch-${Date.now()}`,
+    id: combinedId,
     kind: "user",
     text: echo.text,
     images: echo.images,
     origin: envelope.origin,
     timestampMs: Date.now(),
   });
+  const combined = tab.messages[tab.messages.length - 1];
+  if (combined && inherited) {
+    if (inherited.checkpointId) combined.checkpointId = inherited.checkpointId;
+    if (inherited.checkpointPostId) combined.checkpointPostId = inherited.checkpointPostId;
+    if (inherited.checkpointChanged !== undefined) {
+      combined.checkpointChanged = inherited.checkpointChanged;
+    }
+  }
+  // Склеенный ход начинается сейчас: снимок "до хода" и активный ход
+  // переезжают на общий пузырь (отдельные пузыри пачки из ленты ушли).
+  void attachTurnCheckpoint(tab, combinedId);
   if (tab.title === NEW_SESSION_TITLE) {
     const title = deriveSessionTitle(echo.text);
     if (title) tab.title = title;
@@ -697,10 +741,12 @@ function pushCompactSummary(tab: SessionTab, id: string, text: string): void {
   tab.messages.push({ id, kind: "compact_summary", text, compactStats });
 }
 
-/** Эхо чужого пользовательского сообщения: текст с картинками или команда. */
+/** Эхо чужого пользовательского сообщения: текст с картинками, команда
+ *  или сообщение автопилота (рисуется компактным чипом). */
 type ForeignEcho =
   | { kind: "message"; text: string; images?: string[] }
-  | { kind: "command"; label: string };
+  | { kind: "command"; label: string }
+  | { kind: "autonomy"; text: string };
 
 /**
  * Разбирает content эха пользовательского сообщения. Служебные тексты
@@ -713,6 +759,7 @@ function foreignUserEcho(content: unknown): ForeignEcho | null {
       // Команда, отправленная с другого устройства: покажем чип без дубля.
       return { kind: "command", label: normalizeCommandText(content) };
     }
+    if (isAutonomyContinueText(content)) return { kind: "autonomy", text: content };
     return isServiceUserText(content) ? null : { kind: "message", text: content };
   }
   if (!Array.isArray(content)) return null;
@@ -732,21 +779,49 @@ function foreignUserEcho(content: unknown): ForeignEcho | null {
   // Склеенный кадр очереди история разбирает с двойным переносом между
   // блоками: держим живой пузырь таким же, чтобы текст не менялся после reload.
   const text = texts.join("\n\n");
+  if (texts.length > 0 && isAutonomyContinueText(text)) return { kind: "autonomy", text };
   if (texts.length > 0 && isServiceUserText(text)) return null;
   return { kind: "message", text, images: images.length > 0 ? images : undefined };
 }
 
+/** Чип автопилота вместо пузыря пользователя (живое эхо и история). */
+function pushAutonomyChip(tab: SessionTab, id: string, text: string): void {
+  if (tab.messages.some((message) => message.id === id)) return;
+  tab.messages.push({ id, kind: "autonomy_continue", text, timestampMs: Date.now() });
+}
+
+/**
+ * Replay-эхо CLI приходит на границе хода (сообщение из очереди или
+ * продолжение автопилота): если ход еще не под наблюдением снимков, снимаем
+ * снимок "до хода" и запоминаем активный ход.
+ */
+function startTurnCheckpointOnEcho(tab: SessionTab, uuid: string): void {
+  if (hasActiveTurn(tab.id)) return;
+  void attachTurnCheckpoint(tab, uuid);
+}
+
 /**
  * Сообщение принято сервером и разослано всем устройствам сразу, не дожидаясь
- * эха CLI: пузырь появляется в ленте у всех, а эхо позже только сверит uuid и
- * метку устройства. Очередь отправителя при этом не трогает время текущего хода.
+ * эха CLI: на остальных устройствах пузырь появляется в ленте сразу, а эхо
+ * позже только сверит uuid и метку устройства. Свое сообщение, ушедшее в
+ * очередь отправки, остается в панели очереди до эха CLI: тогда его снимок
+ * "до хода" снимется на границе хода, а не посреди чужого.
  */
 function applyAcceptedUserMessage(tab: SessionTab, envelope: UserMessageEnvelope): void {
   const uuid = envelope.uuid;
   if (!uuid) return;
   const echo = foreignUserEcho(envelope.message?.content);
-  if (!echo || echo.kind !== "message") return;
-  tab.queued = tab.queued.filter((message) => message.id !== uuid);
+  if (!echo) return;
+  if (echo.kind === "autonomy") {
+    // Продолжение автопилота в очередь не встает: чип появляется сразу, а
+    // снимок "до хода" нужен, только когда сессия свободна и ход начинается.
+    pushAutonomyChip(tab, uuid, echo.text);
+    if (!tab.busy) void attachTurnCheckpoint(tab, uuid);
+    return;
+  }
+  if (echo.kind !== "message") return;
+  // Своя запись в очереди: пузырь появится, когда CLI дойдет до сообщения.
+  if (tab.queued.some((message) => message.id === uuid)) return;
   const existing = tab.messages.find((message) => message.id === uuid);
   if (existing) {
     if (envelope.origin && !existing.origin) existing.origin = envelope.origin;
@@ -760,6 +835,9 @@ function applyAcceptedUserMessage(tab: SessionTab, envelope: UserMessageEnvelope
     origin: envelope.origin,
     timestampMs: Date.now(),
   });
+  // Принятое посреди чужого хода сообщение CLI поставит в очередь: снимок
+  // "до хода" снимется на границе, когда начнется его собственный ход.
+  if (!tab.busy) void attachTurnCheckpoint(tab, uuid);
   if (tab.title === NEW_SESSION_TITLE) {
     const title = deriveSessionTitle(echo.text);
     if (title) tab.title = title;
@@ -777,6 +855,11 @@ function pushForeignUserEcho(
     handleCommandEcho(tab, echo.label);
     return;
   }
+  if (echo.kind === "autonomy") {
+    pushAutonomyChip(tab, uuid, echo.text);
+    startTurnCheckpointOnEcho(tab, uuid);
+    return;
+  }
   tab.messages.push({
     id: uuid,
     kind: "user",
@@ -785,6 +868,7 @@ function pushForeignUserEcho(
     origin,
     timestampMs: Date.now(),
   });
+  void attachTurnCheckpoint(tab, uuid);
   if (tab.title === NEW_SESSION_TITLE) {
     const title = deriveSessionTitle(echo.text);
     if (title) tab.title = title;
@@ -820,7 +904,9 @@ function releaseQueuedMessage(tab: SessionTab, uuid: string, origin?: MessageOri
       text: queued.text,
       images: queued.images,
       origin,
+      timestampMs: Date.now(),
     });
+    void attachTurnCheckpoint(tab, queued.id);
     if (tab.title === NEW_SESSION_TITLE) {
       const title = deriveSessionTitle(queued.text);
       if (title) tab.title = title;
@@ -954,6 +1040,8 @@ function pushNotification(tab: SessionTab, text: string): void {
 }
 
 function applyResult(tab: SessionTab, result: ResultMessage): void {
+  // Ход закончился: снимок "после хода" нужен для распознавания поздних правок.
+  captureTurnEndCheckpoint(tab);
   // Если в очереди есть сообщения, CLI сразу начнет следующий ход:
   // секунды статуса отсчитываются заново.
   tab.busy = tab.queued.length > 0;

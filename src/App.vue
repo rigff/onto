@@ -4,10 +4,15 @@ import { computed, onBeforeUnmount, onMounted } from "vue";
 import BypassConfirmDialog from "./components/chat/BypassConfirmDialog.vue";
 import SessionView from "./components/chat/SessionView.vue";
 import NewSessionPopover from "./components/shell/NewSessionPopover.vue";
+import HistorySearchDialog from "./components/shell/HistorySearchDialog.vue";
 import QuickSwitcher from "./components/shell/QuickSwitcher.vue";
 import SessionSidebar from "./components/shell/SessionSidebar.vue";
 import TabsBar from "./components/shell/TabsBar.vue";
 import SettingsView from "./components/settings/SettingsView.vue";
+import FolderPresetDialog from "./components/settings/FolderPresetDialog.vue";
+import ProjectMemoryDialog from "./components/settings/ProjectMemoryDialog.vue";
+import TooltipHost from "./components/ui/TooltipHost.vue";
+import { closeFolderPresetDialog, folderPresetDialogCwd } from "./lib/modules/folder-presets";
 import { useSidebarVisibility } from "./lib/composables/useSidebarVisibility";
 import { SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, useSidebarWidth } from "./lib/composables/useSidebarWidth";
 import { useDocumentTitle } from "./lib/composables/useDocumentTitle";
@@ -18,9 +23,16 @@ import { installBrowserShortcutGuard } from "./lib/modules/browser-shortcuts";
 import { installExternalLinkGuard } from "./lib/modules/external-links";
 import { closeSettingsTab, openSettingsTab, settingsTabActive, settingsTabOpen } from "./lib/modules/settings-tab";
 import { closeTopOverlay, hasOpenOverlay } from "./lib/modules/overlay-stack";
-import { closeQuickSwitcher, openQuickSwitcher, quickSwitcherOpen } from "./lib/modules/quick-switcher";
+import {
+  closeQuickSwitcher,
+  openCommandPalette,
+  openQuickSwitcher,
+  quickSwitcherOpen,
+} from "./lib/modules/quick-switcher";
 import { focusSearchInput, navigateSearch, searchOpen, toggleSearch } from "./lib/modules/session-search";
+import { historySearchOpen, openHistorySearch } from "./lib/modules/history-search";
 import { focusComposer } from "./lib/modules/ui-focus";
+import { startPushNotifications, stopPushNotifications } from "./lib/modules/push-notifier";
 import {
   activateAdjacentTab,
   activeTab,
@@ -35,6 +47,7 @@ import {
   refreshRecentSessionsOnFocus,
   reopenClosedTab,
 } from "./lib/modules/session-manager";
+import { vTooltip } from "./lib/modules/tooltip-directive";
 
 const {
   width: sidebarWidth,
@@ -84,6 +97,16 @@ function onGlobalKeydown(event: KeyboardEvent): void {
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.code === "Comma") {
     event.preventDefault();
     openSettingsTab();
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.code === "KeyF") {
+    // Поиск по всей истории сессий, включая закрытые: Ctrl+Shift+F.
+    event.preventDefault();
+    if (historySearchOpen.value) return;
+    // Модальные диалоги с фокус-трапом не перекрываем, а поле поиска по
+    // ленте и поповеры открытый поиск по истории просто сменяет.
+    if (document.querySelector("[aria-modal='true']")) return;
+    openHistorySearch();
     return;
   }
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.code === "KeyF") {
@@ -160,7 +183,21 @@ function onGlobalKeydown(event: KeyboardEvent): void {
     // сообщения переход работает как обычно.
     const target = event.target;
     if (isEditableTarget(target) && !(target instanceof HTMLTextAreaElement)) return;
-    openQuickSwitcher();
+    openQuickSwitcher("sessions");
+    return;
+  }
+  if (event.ctrlKey && !event.altKey && !event.shiftKey && event.code === "KeyK") {
+    // Ctrl+K - палитра команд (сессии - отдельным окном по Ctrl+P); в веб-версии
+    // перехватываем так же, как Ctrl+F, чтобы окно не уходило в поиск браузера.
+    event.preventDefault();
+    if (quickSwitcherOpen.value) {
+      closeQuickSwitcher();
+      return;
+    }
+    if (hasOpenOverlay() || document.querySelector("[aria-modal='true']")) return;
+    const target = event.target;
+    if (isEditableTarget(target) && !(target instanceof HTMLTextAreaElement)) return;
+    openCommandPalette();
     return;
   }
   if (event.ctrlKey && event.shiftKey && !event.altKey && event.code === "KeyE") {
@@ -254,6 +291,8 @@ onMounted(() => {
   // В браузере поднимаем WebSocket событий: в окне Tauri он не нужен.
   initEventSocket();
   void initSessionManager();
+  // Пуши на телефон шлет только ведущее окно, а не веб-клиенты.
+  startPushNotifications();
   window.addEventListener("keydown", onGlobalKeydown);
   window.addEventListener("focus", onWindowFocus);
   document.addEventListener("visibilitychange", onVisibilityChange);
@@ -266,6 +305,7 @@ onBeforeUnmount(() => {
   disposeBrowserGuard = null;
   disposeLinkGuard?.();
   disposeLinkGuard = null;
+  stopPushNotifications();
   window.removeEventListener("keydown", onGlobalKeydown);
   window.removeEventListener("focus", onWindowFocus);
   document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -302,7 +342,7 @@ onBeforeUnmount(() => {
         :aria-valuemin="SIDEBAR_MIN_WIDTH"
         :aria-valuemax="SIDEBAR_MAX_WIDTH"
         tabindex="0"
-        title="Потяните или стрелками измените ширину панели; двойной клик - стандартная"
+        v-tooltip="'Потяните или стрелками измените ширину панели; двойной клик - стандартная'"
         @pointerdown.prevent="startDrag"
         @dblclick="resetSidebarWidth"
         @keydown="onResizerKeydown"
@@ -314,7 +354,7 @@ onBeforeUnmount(() => {
         <SessionView v-if="activeTab" v-show="!settingsTabActive" :tab="activeTab" />
         <div v-if="!activeTab && !settingsTabActive" class="empty-state">
           <p class="empty-title">Нет открытых сессий</p>
-          <p class="empty-hint">Создайте новую сессию кнопкой «+»{{ recentSessions.length > 0 ? " или выберите последнюю слева" : "" }}{{ recentSessions.length > 0 && isTauri() ? ", а Ctrl+P откроет быстрый переход" : "" }}.</p>
+          <p class="empty-hint">Создайте новую сессию кнопкой «+»{{ recentSessions.length > 0 ? " или выберите последнюю слева" : "" }}{{ recentSessions.length > 0 ? ", а Ctrl+P откроет переход к сессии" : "" }}.</p>
           <div class="empty-actions">
             <button class="empty-new" @click="newSessionDialogOpen = true">Новая сессия</button>
             <button v-if="recentSessions.length > 0" class="empty-open" @click="openLastSession">
@@ -327,8 +367,12 @@ onBeforeUnmount(() => {
     <Transition name="overlay-dialog">
       <NewSessionPopover v-if="newSessionDialogOpen" />
     </Transition>
+    <FolderPresetDialog v-if="folderPresetDialogCwd" @close="closeFolderPresetDialog" />
     <QuickSwitcher />
+    <HistorySearchDialog />
+    <ProjectMemoryDialog />
     <BypassConfirmDialog />
+    <TooltipHost />
     <Transition name="fade">
       <div v-if="indicatorVisible" class="zoom-indicator">{{ Math.round(scale * 100) }}%</div>
     </Transition>
@@ -499,7 +543,7 @@ onBeforeUnmount(() => {
   top: calc(12px + env(safe-area-inset-top));
   left: 50%;
   transform: translateX(-50%);
-  max-width: calc(100vw - 24px);
+  max-width: calc(var(--viewport-w, 100vw) - 24px);
   padding: 6px 14px;
   background: var(--glass-panel);
   border: 1px solid var(--danger);
@@ -535,7 +579,7 @@ onBeforeUnmount(() => {
   /* Шторка панели сессий на телефоне: шире, чем окно настройки на ПК. */
   .drawer:deep(.sidebar),
   .drawer {
-    width: min(86vw, 340px) !important;
+    width: min(calc(var(--viewport-w, 100vw) * 86 / 100), 340px) !important;
   }
 
   .connection-banner {

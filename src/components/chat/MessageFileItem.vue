@@ -1,9 +1,14 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
-import type { MessageFileEntry, MessageFileOrigin } from "../../lib/modules/message-files";
+import type {
+  MessageFileChangeKind,
+  MessageFileEntry,
+  MessageFileOrigin,
+} from "../../lib/modules/message-files";
 import type { MessageFilesView } from "../../lib/modules/message-files-settings";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{
   file: MessageFileEntry;
@@ -23,6 +28,7 @@ const emit = defineEmits<{
   copyPath: [];
   reveal: [];
   open: [];
+  openEditor: [];
   focusKey: [key: string];
   navigate: [fromKey: string, navKey: string, shift: boolean];
 }>();
@@ -54,14 +60,24 @@ const ORIGIN_LABELS: Record<MessageFileOrigin, string> = {
   mentioned: "упомянут",
 };
 
-const originLabel = computed(() => ORIGIN_LABELS[props.file.origin]);
+const CHANGE_LABELS: Record<MessageFileChangeKind, string> = {
+  added: "создан",
+  modified: "изменен",
+};
 
-/** Подпись одинаковая в плитке и списке: каталог, происхождение, инструменты. */
-const subtitle = computed(() => {
-  const directory = props.file.directory ? `${props.file.directory} · ` : "";
-  const tools = props.file.tools.length > 0 ? ` · ${props.file.tools.join(", ")}` : "";
-  return `${directory}${originLabel.value}${tools}`;
+const originLabel = computed(() => {
+  if (props.file.origin === "edited" && props.file.changeKind) {
+    return CHANGE_LABELS[props.file.changeKind];
+  }
+  return ORIGIN_LABELS[props.file.origin];
 });
+
+/** Цветная подпись как в diff: создан зеленым, изменен синим. */
+const originClass = computed(() =>
+  props.file.origin === "edited" && props.file.changeKind
+    ? `change-kind-${props.file.changeKind}`
+    : "",
+);
 
 const title = computed(() => {
   const tools = props.file.tools.length > 0 ? ` · ${props.file.tools.join(", ")}` : "";
@@ -72,10 +88,15 @@ const title = computed(() => {
 const openTitle = computed(() =>
   props.canOpen ? `Открыть файл: ${props.file.absolutePath || props.file.path}` : undefined,
 );
+
+const editorTitle = computed(() => {
+  const line = props.file.line ? `, строка ${props.file.line}` : "";
+  return `Открыть в редакторе${line}`;
+});
 </script>
 
 <template>
-  <li class="file-item" :class="[`view-${view}`, { selected }]" :data-file-key="file.key" :title="title">
+  <li class="file-item" :class="[`view-${view}`, { selected }]" :data-file-key="file.key" v-tooltip="title">
     <label class="file-mark">
       <input
         class="file-check"
@@ -87,23 +108,34 @@ const openTitle = computed(() =>
         @keydown="onCheckKeydown"
         @focus="emit('focusKey', file.key)"
       />
+      <span class="file-icon"><Icon name="file" :size="16" /></span>
     </label>
     <component
       :is="canOpen ? 'button' : 'div'"
       class="file-open"
       :type="canOpen ? 'button' : undefined"
-      :title="openTitle"
+      v-tooltip="openTitle"
       tabindex="-1"
       @click="canOpen && $emit('open')"
     >
       <span class="file-name">{{ file.name }}</span>
-      <span class="file-sub">{{ subtitle }}</span>
+      <span class="file-sub">{{ file.directory ? `${file.directory} · ` : "" }}<span class="file-origin" :class="originClass">{{ originLabel }}</span></span>
     </component>
     <span class="file-actions">
       <button
+        v-if="canOpen"
+        class="file-action"
+        v-tooltip="editorTitle"
+        :aria-label="`${editorTitle}: ${file.name}`"
+        :tabindex="actionsTabbable ? 0 : -1"
+        @click.stop="$emit('openEditor')"
+      >
+        <Icon name="code" :size="14" />
+      </button>
+      <button
         class="file-action"
         :class="{ copied: pathCopied }"
-        :title="pathCopied ? 'Путь скопирован' : 'Копировать путь'"
+        v-tooltip="pathCopied ? 'Путь скопирован' : 'Копировать путь'"
         :aria-label="`Копировать путь ${file.path}`"
         :tabindex="actionsTabbable ? 0 : -1"
         @click.stop="$emit('copyPath')"
@@ -113,7 +145,7 @@ const openTitle = computed(() =>
       <button
         v-if="canReveal"
         class="file-action"
-        title="Открыть папку с файлом"
+        v-tooltip="'Открыть папку с файлом'"
         :aria-label="`Открыть папку с файлом ${file.name}`"
         :tabindex="actionsTabbable ? 0 : -1"
         @click.stop="$emit('reveal')"
@@ -161,7 +193,8 @@ const openTitle = computed(() =>
   border-color: var(--accent);
 }
 
-/* Явный выбор: чекбокс виден всегда, а не только под курсором. */
+/* Слот маркера: в покое иконка, при наведении/выборе чекбокс на том же месте,
+   поэтому слева нет пустого поля и верстка не прыгает. */
 .file-mark {
   position: relative;
   display: inline-flex;
@@ -176,6 +209,17 @@ const openTitle = computed(() =>
   height: 26px;
 }
 
+.file-icon {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+  opacity: 1;
+  transition: opacity 0.15s ease;
+}
+
 .file-check {
   position: absolute;
   inset: 0;
@@ -185,11 +229,24 @@ const openTitle = computed(() =>
   width: 16px;
   height: 16px;
   margin: auto;
-  border: 1.5px solid var(--text-dim);
+  border: 1.5px solid var(--text-faint);
   border-radius: 4px;
   background: transparent;
   cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
+  opacity: 0;
+  transition: opacity 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.file-item:hover .file-check,
+.file-item.selected .file-check,
+.file-check:focus-visible {
+  opacity: 1;
+}
+
+.file-item:hover .file-icon,
+.file-item.selected .file-icon,
+.file-check:focus-visible + .file-icon {
+  opacity: 0;
 }
 
 .file-check:hover {
@@ -309,6 +366,7 @@ button.file-open:focus-visible {
 
 @media (prefers-reduced-motion: reduce) {
   .file-item,
+  .file-icon,
   .file-check,
   .file-actions,
   .file-action {
@@ -325,9 +383,15 @@ button.file-open:focus-visible {
     cursor: pointer;
   }
 
+  /* На тач нет ховера: чекбокс виден всегда на месте иконки. */
   .file-check {
     width: 20px;
     height: 20px;
+    opacity: 1;
+  }
+
+  .file-icon {
+    display: none;
   }
 
   /* На тач основная часть карточки - крупная мишень для открытия файла. */

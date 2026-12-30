@@ -32,9 +32,15 @@ const statsLabel = computed(() => compactSummaryStatsLabel(props.message.compact
         {{ formatClock(message.timestampMs) }}
       </span>
     </button>
-    <div v-if="expanded" class="compact-body">
-      <AssistantMessage :message="bodyMessage" />
-    </div>
+    <Transition name="fold">
+      <div v-if="expanded" class="compact-fold fold">
+        <div class="fold-inner">
+          <div class="compact-body">
+            <AssistantMessage :message="bodyMessage" />
+          </div>
+        </div>
+      </div>
+    </Transition>
   </div>
 </template>
 
@@ -79,7 +85,7 @@ const statsLabel = computed(() => compactSummaryStatsLabel(props.message.compact
 }
 
 .compact-body {
-  max-height: min(420px, 55vh);
+  max-height: min(420px, calc(var(--viewport-h, 100vh) * 55 / 100));
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 8px 14px 10px;
@@ -97,7 +103,7 @@ const statsLabel = computed(() => compactSummaryStatsLabel(props.message.compact
 
 @container (max-width: 480px) {
   .compact-body {
-    max-height: 60vh;
+    max-height: calc(var(--viewport-h, 100vh) * 60 / 100);
   }
 }
 

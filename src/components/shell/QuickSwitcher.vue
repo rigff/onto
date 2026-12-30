@@ -1,70 +1,145 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, ref } from "vue";
 
 import { useQuickSwitcher } from "../../lib/composables/useQuickSwitcher";
-import { closeQuickSwitcher, quickSwitcherOpen } from "../../lib/modules/quick-switcher";
+import {
+  closeQuickSwitcher,
+  paletteMode,
+  quickSwitcherOpen,
+} from "../../lib/modules/quick-switcher";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const dialogElement = ref<HTMLElement | null>(null);
-const inputElement = ref<HTMLInputElement | null>(null);
 const listElement = ref<HTMLElement | null>(null);
-const { query, activeIndex, entries, onInputKeydown, select } = useQuickSwitcher({
-  dialog: dialogElement,
-  input: inputElement,
-  list: listElement,
-});
+const { query, activeIndex, entries, groups, activeOptionId, onInputKeydown, select, hoverItem } =
+  useQuickSwitcher({
+    dialog: dialogElement,
+    list: listElement,
+  });
+
+/** Окно одно, но наборы строго разные: Ctrl+P - сессии, Ctrl+K - команды. */
+const labels = computed(() =>
+  paletteMode.value === "sessions"
+    ? {
+        dialog: "Переход к сессии",
+        placeholder: "Сессия: имя или папка",
+        input: "Поиск по сессиям",
+        list: "Сессии",
+      }
+    : {
+        dialog: "Палитра команд",
+        placeholder: "Команда: действие, git, автопилот…",
+        input: "Поиск команд",
+        list: "Команды",
+      },
+);
 </script>
 
 <template>
   <Transition name="overlay-dialog">
     <div v-if="quickSwitcherOpen" class="switcher-backdrop" @click.self="closeQuickSwitcher">
-      <div ref="dialogElement" class="switcher" role="dialog" aria-modal="true" aria-label="Перейти к сессии">
+      <div
+        ref="dialogElement"
+        class="switcher"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="labels.dialog"
+      >
         <input
-          ref="inputElement"
           v-model="query"
           class="switcher-input"
-          placeholder="Перейти к сессии: имя или папка"
-          aria-label="Поиск сессии"
+          :placeholder="labels.placeholder"
+          :aria-label="labels.input"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-controls="switcher-list"
+          aria-expanded="true"
+          :aria-activedescendant="activeOptionId"
           spellcheck="false"
           @keydown="onInputKeydown"
         />
-        <div ref="listElement" class="switcher-list">
-          <button
-            v-for="(entry, index) in entries"
-            :key="entry.id"
-            class="switcher-item"
-            :class="{ active: index === activeIndex }"
-            @mouseenter="activeIndex = index"
-            @click="select(index)"
-          >
-            <span class="switcher-title-line">
-              <span
-                v-if="entry.status && entry.status !== 'idle'"
-                class="switcher-dot"
-                :class="entry.status"
-                aria-hidden="true"
-              />
-              <span class="switcher-title">{{ entry.title }}</span>
-              <span
-                v-if="entry.draft"
-                class="switcher-draft"
-                role="img"
-                aria-label="Есть неотправленный черновик"
-                title="Есть неотправленный черновик"
+        <div
+          id="switcher-list"
+          ref="listElement"
+          class="switcher-list"
+          role="listbox"
+          :aria-label="labels.list"
+        >
+          <template v-for="group in groups" :key="group.kind">
+            <template v-if="group.items.length > 0">
+              <p class="switcher-group" role="presentation">{{ group.label }}</p>
+              <button
+                v-for="item in group.items"
+                :id="`switcher-option-${item.index}`"
+                :key="item.entry.id"
+                class="switcher-item"
+                :class="{
+                  active: item.index === activeIndex,
+                  disabled: item.entry.kind === 'command' && item.entry.disabled,
+                }"
+                role="option"
+                :aria-selected="item.index === activeIndex"
+                :aria-disabled="item.entry.kind === 'command' && item.entry.disabled ? 'true' : undefined"
+                :disabled="item.entry.kind === 'command' && item.entry.disabled"
+                @mousemove="hoverItem(item.index)"
+                @click="select(item.index)"
               >
-                <Icon name="pencil" :size="11" />
-              </span>
-            </span>
-            <span class="switcher-meta">
-              <span v-if="entry.open" class="switcher-badge">{{ entry.active ? "сейчас" : "открыта" }}</span>
-              <span v-if="entry.statusLabel" class="switcher-status">{{ entry.statusLabel }}</span>
-              <span v-if="entry.timeLabel" class="switcher-time">{{ entry.timeLabel }}</span>
-              <span class="switcher-cwd">{{ entry.cwd }}</span>
-            </span>
-          </button>
+                <span v-if="item.entry.kind === 'command'" class="switcher-command">
+                  <Icon class="switcher-command-icon row-icon" :name="item.entry.icon" :size="13" />
+                  <span class="switcher-title">{{ item.entry.title }}</span>
+                  <span class="switcher-command-meta">
+                    <span
+                      v-if="item.entry.selected"
+                      class="switcher-command-check"
+                      role="img"
+                      aria-label="Текущий выбор"
+                      v-tooltip="'Текущий выбор'"
+                    >
+                      <Icon name="check" :size="12" />
+                    </span>
+                    <span v-if="item.entry.hint" class="switcher-command-hint">{{ item.entry.hint }}</span>
+                    <kbd v-if="item.entry.shortcut" class="switcher-kbd">{{ item.entry.shortcut }}</kbd>
+                  </span>
+                </span>
+                <template v-else>
+                  <span class="switcher-title-line">
+                    <span
+                      v-if="item.entry.entry.status && item.entry.entry.status !== 'idle'"
+                      class="switcher-dot"
+                      :class="item.entry.entry.status"
+                      aria-hidden="true"
+                    />
+                    <span class="switcher-title">{{ item.entry.entry.title }}</span>
+                    <span
+                      v-if="item.entry.entry.draft"
+                      class="switcher-draft"
+                      role="img"
+                      aria-label="Есть неотправленный черновик"
+                      v-tooltip="'Есть неотправленный черновик'"
+                    >
+                      <Icon name="pencil" :size="11" />
+                    </span>
+                  </span>
+                  <span class="switcher-meta">
+                    <span v-if="item.entry.entry.open" class="switcher-badge">
+                      {{ item.entry.entry.active ? "сейчас" : "открыта" }}
+                    </span>
+                    <span v-if="item.entry.entry.statusLabel" class="switcher-status">
+                      {{ item.entry.entry.statusLabel }}
+                    </span>
+                    <span v-if="item.entry.entry.timeLabel" class="switcher-time">
+                      {{ item.entry.entry.timeLabel }}
+                    </span>
+                    <span class="switcher-cwd">{{ item.entry.entry.cwd }}</span>
+                  </span>
+                </template>
+              </button>
+            </template>
+          </template>
           <p v-if="entries.length === 0" class="switcher-empty">Ничего не найдено</p>
         </div>
-        <p class="switcher-foot">Стрелки - выбрать, Enter - открыть, Esc - закрыть</p>
+        <p class="switcher-foot">Стрелки - выбрать, Enter - выполнить, Esc - закрыть</p>
       </div>
     </div>
   </Transition>
@@ -118,6 +193,19 @@ const { query, activeIndex, entries, onInputKeydown, select } = useQuickSwitcher
   padding: 6px;
 }
 
+/* Заголовок группы: подпись без верхнего регистра, как метки секций. */
+.switcher-group {
+  margin: 6px 0 2px;
+  padding: 2px 10px;
+  color: var(--text-faint);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.switcher-group:first-child {
+  margin-top: 0;
+}
+
 .switcher-item {
   display: flex;
   flex-direction: column;
@@ -134,6 +222,66 @@ const { query, activeIndex, entries, onInputKeydown, select } = useQuickSwitcher
 .switcher-item.active {
   background: var(--accent-soft);
   box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.switcher-item.disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+.switcher-command {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.switcher-command-icon {
+  flex-shrink: 0;
+  color: var(--text-faint);
+}
+
+.switcher-command .switcher-title {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.switcher-command-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.switcher-command-check {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.switcher-command-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.switcher-kbd {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: var(--surface-high);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .switcher-title-line {
@@ -263,6 +411,15 @@ const { query, activeIndex, entries, onInputKeydown, select } = useQuickSwitcher
   }
 
   .switcher-meta {
+    font-size: 12px;
+  }
+
+  .switcher-command-hint {
+    display: none;
+  }
+
+  .switcher-group {
+    padding: 2px 8px;
     font-size: 12px;
   }
 }

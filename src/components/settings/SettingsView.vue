@@ -2,11 +2,19 @@
 import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 
 import { appVersion } from "../../lib/api/app";
+import { openSettingsSegment } from "../../lib/modules/settings-segments";
+import { uiZoom } from "../../lib/modules/ui-zoom";
+import SettingsSegment from "./SettingsSegment.vue";
 import ThemeSection from "./ThemeSection.vue";
 import VisualSection from "./VisualSection.vue";
 import ActivitySection from "./ActivitySection.vue";
+import AutopilotSection from "./AutopilotSection.vue";
+import CapabilitiesSection from "./CapabilitiesSection.vue";
+import FolderPresetsSection from "./FolderPresetsSection.vue";
+import ProjectMemorySection from "./ProjectMemorySection.vue";
 import HotkeysSection from "./HotkeysSection.vue";
 import MessageFilesSection from "./MessageFilesSection.vue";
+import NotificationsSection from "./NotificationsSection.vue";
 import StatusBarSection from "./StatusBarSection.vue";
 import VoiceModelsDialog from "./VoiceModelsDialog.vue";
 import VoiceModelsSetting from "./VoiceModelsSetting.vue";
@@ -45,16 +53,26 @@ const SETTINGS_SECTIONS = [
   { id: "settings-activity", label: "Лента" },
   { id: "settings-files", label: "Файлы" },
   { id: "settings-statusbar", label: "Статус-бар" },
+  { id: "settings-autopilot", label: "Автопилот" },
+  { id: "settings-presets", label: "Пресеты" },
+  { id: "settings-memory", label: "Память" },
+  { id: "settings-capabilities", label: "Возможности" },
   { id: "settings-voice", label: "Голос" },
   { id: "settings-hotkeys", label: "Клавиши" },
   { id: "settings-web", label: "Веб-доступ" },
+  { id: "settings-notifications", label: "Уведомления" },
 ] as const;
 
-function scrollToSection(id: string): void {
+async function scrollToSection(id: string): Promise<void> {
+  // Свернутый сегмент сначала раскрываем, потом уже скроллим к нему.
+  openSettingsSegment(id);
+  await nextTick();
   const body = bodyElement.value;
   const target = document.getElementById(id);
   if (!body || !target) return;
-  const top = target.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
+  const top =
+    (target.getBoundingClientRect().top - body.getBoundingClientRect().top) / uiZoom() +
+    body.scrollTop;
   body.scrollTo({ top: Math.max(0, top - 8), behavior: "smooth" });
 }
 
@@ -98,14 +116,89 @@ onBeforeUnmount(saveScrollPosition);
     </header>
     <div ref="bodyElement" class="settings-body" @scroll="onBodyScroll">
       <div class="settings-content">
-        <ThemeSection id="settings-theme" />
-        <VisualSection id="settings-visual" />
-        <ActivitySection id="settings-activity" />
-        <MessageFilesSection id="settings-files" />
-        <StatusBarSection id="settings-statusbar" />
-        <VoiceModelsSetting id="settings-voice" @open="voiceModelsDialogOpen = true" />
-        <HotkeysSection id="settings-hotkeys" />
-        <WebAccessSection id="settings-web" />
+        <SettingsSegment id="settings-theme" title="Тема" hint="Оформление интерфейса приложения">
+          <ThemeSection />
+        </SettingsSegment>
+        <SettingsSegment id="settings-visual" title="Визуал" hint="Фактура и детали оформления интерфейса">
+          <VisualSection />
+        </SettingsSegment>
+        <SettingsSegment
+          id="settings-activity"
+          title="Лента чата"
+          hint="Как показывать действия агента между текстовыми ответами"
+        >
+          <ActivitySection />
+        </SettingsSegment>
+        <SettingsSegment
+          id="settings-files"
+          title="Файлы в сообщениях"
+          hint="Сворачиваемый список файлов под ответами агента: фильтр источника и вид списка - внутри блока"
+        >
+          <MessageFilesSection />
+        </SettingsSegment>
+        <SettingsSegment
+          id="settings-statusbar"
+          title="Статус-бар"
+          hint="Что показывать в нижней строке сессии"
+        >
+          <StatusBarSection />
+        </SettingsSegment>
+        <SettingsSegment
+          id="settings-autopilot"
+          title="Автопилот"
+          hint="Общие значения по умолчанию: в диалоге запуска автопилота (режим «Автопилот» в меню режимов) их можно переопределить для конкретной сессии"
+        >
+          <AutopilotSection />
+        </SettingsSegment>
+        <SettingsSegment
+          id="settings-presets"
+          title="Пресеты папок"
+          hint="Модель, режим разрешений, настройки автопилота и стартовый промпт для новых сессий в папке"
+        >
+          <FolderPresetsSection />
+        </SettingsSegment>
+        <SettingsSegment
+          id="settings-memory"
+          title="Память проекта"
+          hint="CLAUDE.md и AGENTS.md папки и глобальный CLAUDE.md: смотреть и править, не выходя из Onto"
+        >
+          <ProjectMemorySection />
+        </SettingsSegment>
+        <SettingsSegment
+          id="settings-capabilities"
+          title="Возможности"
+          hint="MCP-серверы, скиллы, команды и подагенты проекта и пользователя"
+        >
+          <CapabilitiesSection />
+        </SettingsSegment>
+        <SettingsSegment
+          id="settings-voice"
+          title="Голосовая модель"
+          hint="Распознавание речи идет локально (tinyasr)"
+        >
+          <VoiceModelsSetting @open="voiceModelsDialogOpen = true" />
+        </SettingsSegment>
+        <SettingsSegment
+          id="settings-hotkeys"
+          title="Горячие клавиши"
+          hint="Основные сочетания; в меню, диалогах и списках работают стрелки, Home и End, а Esc закрывает верхний слой"
+        >
+          <HotkeysSection />
+        </SettingsSegment>
+        <SettingsSegment
+          id="settings-web"
+          title="Веб-доступ"
+          hint="Подключение с телефона или другого устройства через браузер"
+        >
+          <WebAccessSection />
+        </SettingsSegment>
+        <SettingsSegment
+          id="settings-notifications"
+          title="Уведомления"
+          hint="Пуши на телефон через ntfy: что и куда отправлять"
+        >
+          <NotificationsSection />
+        </SettingsSegment>
       </div>
     </div>
     <footer v-if="version" class="settings-footer">v{{ version }}</footer>
@@ -141,6 +234,7 @@ onBeforeUnmount(saveScrollPosition);
 
 .settings-nav {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   max-width: 760px;
   overflow-x: auto;
@@ -199,6 +293,11 @@ onBeforeUnmount(saveScrollPosition);
   .settings-header {
     gap: 8px;
     padding: 10px 14px;
+  }
+
+  /* На телефоне чипы не переносятся, а листаются по горизонтали одной строкой. */
+  .settings-nav {
+    flex-wrap: nowrap;
   }
 
   .settings-nav-chip {

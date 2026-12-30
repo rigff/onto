@@ -5,6 +5,7 @@ import {
   settingsTabActive,
 } from "../../lib/modules/settings-tab";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 /** Средняя кнопка мыши по вкладке настроек закрывает ее, как вкладки сессий. */
 function onAuxClick(event: MouseEvent): void {
@@ -17,7 +18,7 @@ function onAuxClick(event: MouseEvent): void {
 <template>
   <!-- Иконка-шестеренка остается у кнопки в полосе вкладок: здесь, в самой
        вкладке, она дублировала бы единственный вход в настройки. -->
-  <div class="settings-tab" :class="{ active: settingsTabActive }" title="Настройки" @auxclick="onAuxClick">
+  <div class="settings-tab" :class="{ active: settingsTabActive }" v-tooltip="'Настройки'" @auxclick="onAuxClick">
     <button
       class="settings-tab-main"
       :aria-current="settingsTabActive ? 'page' : undefined"
@@ -29,7 +30,7 @@ function onAuxClick(event: MouseEvent): void {
     <button
       class="settings-tab-close"
       aria-label="Закрыть настройки"
-      title="Закрыть настройки"
+      v-tooltip="'Закрыть настройки'"
       @click.stop="closeSettingsTab"
     >
       <Icon name="x" :size="12" />

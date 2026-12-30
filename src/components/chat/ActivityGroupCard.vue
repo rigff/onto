@@ -31,6 +31,8 @@ import ThinkingBlock from "./ThinkingBlock.vue";
 import ToolGroupCard from "./ToolGroupCard.vue";
 import ToolResultCard from "./ToolResultCard.vue";
 import ToolUseCard from "./ToolUseCard.vue";
+import type { TooltipContent } from "../../lib/modules/tooltip";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ items: DisplayMessage[]; live?: boolean }>();
 
@@ -244,14 +246,13 @@ const compositionChips = computed<CompositionChip[]>(() => {
   return chips.map((chip, index) => ({ ...chip, comma: index > 0 }));
 });
 
-const headerTitle = computed(() => {
-  const parts = compositionChips.value.map((chip) => `${chip.label} ×${chip.count}`);
-  if (summary.value.actionCount > 0) parts.push(actionsLabel(summary.value.actionCount));
-  if (summary.value.errorCount > 0) parts.push(errorsLabel(summary.value.errorCount));
-  if (tokensLabel.value) parts.push(tokensLabel.value);
-  if (durationLabel.value) parts.push(durationLabel.value);
-  return `Активность: ${parts.join(" · ")} (Shift+клик - все группы)`;
-});
+/** Состав и числа уже видны в шапке, поэтому подсказка - только про
+ *  скрытое действие Shift+клик, без пересказа строки. */
+const headerTitle = computed<TooltipContent>(() => ({
+  description: expanded.value
+    ? "Shift+клик - свернуть все группы ленты"
+    : "Shift+клик - раскрыть все группы ленты",
+}));
 
 // Обрезанный в узкой колонке состав получает явный счетчик скрытых чипов.
 const compositionList = ref<HTMLElement | null>(null);
@@ -296,7 +297,7 @@ watch(
       :ref="bindHeader"
       class="activity-header"
       :style="headerStyle"
-      :title="headerTitle"
+      v-tooltip="headerTitle"
       :aria-expanded="expanded"
       @click="onToggle"
     >
@@ -312,7 +313,7 @@ watch(
             </span>
           </TransitionGroup>
         </span>
-        <span v-if="hiddenChips > 0" class="activity-more" :title="`Скрыто чипов: ${hiddenChips}`">
+        <span v-if="hiddenChips > 0" class="activity-more" v-tooltip="`Скрыто чипов: ${hiddenChips}`">
           +{{ hiddenChips }}
         </span>
       </template>
@@ -321,7 +322,7 @@ watch(
         <span class="activity-cli">
           <template v-for="(part, index) in cliParts" :key="part.key">
             <span v-if="index > 0" class="activity-sep"> · </span>
-            <span :title="part.title">
+            <span v-tooltip="part.title">
               <template v-if="part.lead">
                 <RollingCount :value="part.lead" :class="part.tone" /><template v-if="part.text">{{ " " }}</template>
               </template>
@@ -335,7 +336,7 @@ watch(
         <span class="activity-minimal">
           <template v-for="(part, index) in minimalParts" :key="part.key">
             <span v-if="index > 0" class="activity-sep"> · </span>
-            <span :title="part.title">
+            <span v-tooltip="part.title">
               <template v-if="part.live">{{ part.text }}</template>
               <RollingCount v-else :value="part.text" />
             </span>
@@ -349,7 +350,7 @@ watch(
         <span v-if="activitySummaryStyle === 'summary'" class="activity-total">
           <template v-for="(part, index) in summaryParts" :key="part.key">
             <span v-if="index > 0" class="activity-sep"> · </span>
-            <span :title="part.title">
+            <span v-tooltip="part.title">
               <template v-if="part.live">{{ part.text }}</template>
               <RollingCount v-else :value="part.text" />
             </span>
@@ -357,28 +358,34 @@ watch(
         </span>
       </span>
     </button>
-    <TransitionGroup v-if="expanded" name="activity-entry" tag="div" class="activity-body">
-      <div v-for="entry in innerEntries" :key="entry.key" class="activity-entry">
-        <ToolGroupCard v-if="entry.kind === 'toolGroup'" :items="entry.items" />
-        <ToolUseCard
-          v-else-if="entry.kind === 'toolCall'"
-          :message="entry.message"
-          :result="entry.result"
-        />
-        <ToolUseCard
-          v-else-if="entry.kind === 'message' && entry.message.kind === 'tool_use'"
-          :message="entry.message"
-        />
-        <ToolResultCard
-          v-else-if="entry.kind === 'message' && entry.message.kind === 'tool_result'"
-          :message="entry.message"
-        />
-        <ThinkingBlock
-          v-else-if="entry.kind === 'message' && entry.message.kind === 'thinking'"
-          :message="entry.message"
-        />
+    <Transition name="fold">
+      <div v-if="expanded" class="activity-fold fold">
+        <div class="fold-inner">
+          <TransitionGroup name="activity-entry" tag="div" class="activity-body">
+            <div v-for="entry in innerEntries" :key="entry.key" class="activity-entry">
+              <ToolGroupCard v-if="entry.kind === 'toolGroup'" :items="entry.items" />
+              <ToolUseCard
+                v-else-if="entry.kind === 'toolCall'"
+                :message="entry.message"
+                :result="entry.result"
+              />
+              <ToolUseCard
+                v-else-if="entry.kind === 'message' && entry.message.kind === 'tool_use'"
+                :message="entry.message"
+              />
+              <ToolResultCard
+                v-else-if="entry.kind === 'message' && entry.message.kind === 'tool_result'"
+                :message="entry.message"
+              />
+              <ThinkingBlock
+                v-else-if="entry.kind === 'message' && entry.message.kind === 'thinking'"
+                :message="entry.message"
+              />
+            </div>
+          </TransitionGroup>
+        </div>
       </div>
-    </TransitionGroup>
+    </Transition>
   </div>
 </template>
 

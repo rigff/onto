@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 
 import { formatModelSize, type VoiceModelRow } from "../../lib/modules/voice-models";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{
   row: VoiceModelRow;
@@ -57,7 +58,7 @@ function confirmRemove(): void {
           v-if="!row.selected"
           class="select-button"
           :disabled="busy"
-          title="Использовать эту модель для распознавания"
+          v-tooltip="'Использовать эту модель для распознавания'"
           @click="emit('select')"
         >
           Применить
@@ -80,7 +81,7 @@ function confirmRemove(): void {
           class="delete-button"
           :disabled="busy"
           :aria-label="`Удалить модель ${row.code} с диска`"
-          title="Удалить с диска"
+          v-tooltip="'Удалить с диска'"
           @click="confirmingRemove = true"
         >
           <Icon

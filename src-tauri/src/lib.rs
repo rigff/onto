@@ -1,16 +1,33 @@
+/// Общий замок тестов, меняющих переменные окружения (CLAUDE_CONFIG_DIR):
+/// env один на процесс, а тестовые модули идут параллельно.
+#[cfg(test)]
+pub(crate) mod test_env {
+    use std::sync::Mutex;
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
+}
+
+mod autonomy;
+mod capabilities;
+mod checkpoint;
 mod claude;
 mod commands;
+mod commit_message;
 mod context;
 mod directory_browse;
 mod export_file;
 mod external_url;
 mod file_clipboard;
 mod file_manager;
+mod history_search;
 mod local_commands;
 mod message_origins;
 mod model_download;
 mod models;
+mod night;
 mod path_search;
+mod project_memory;
+mod push;
+mod quick_actions;
 mod remote_clients;
 mod session_titles;
 mod shell_command;
@@ -21,12 +38,24 @@ mod workspace;
 
 use std::sync::Arc;
 
+use autonomy::{AutonomySink, AutonomyState};
 use context::AppContext;
 use remote_clients::{RemoteClient, RemoteClientsSink};
 use session_titles::{SessionTitleChange, SessionTitlesSink};
 use tauri::{Emitter, Manager};
 use web::WebAccess;
 use workspace::{WorkspaceSink, WorkspaceTab};
+
+/// Изменения автопилота уходят окну приложения событием.
+struct TauriAutonomySink {
+    app: tauri::AppHandle,
+}
+
+impl AutonomySink for TauriAutonomySink {
+    fn state_changed(&self, states: &[AutonomyState]) {
+        let _ = self.app.emit("autonomy-state", states.to_vec());
+    }
+}
 
 /// Изменения общего списка вкладок уходят окну приложения событием.
 struct TauriWorkspaceSink {
@@ -79,6 +108,8 @@ pub fn run() {
                 .subscribe(Arc::new(TauriSessionTitlesSink { app: app.handle().clone() }));
             ctx.remote_clients
                 .subscribe(Arc::new(TauriRemoteClientsSink { app: app.handle().clone() }));
+            ctx.autonomy
+                .subscribe(Arc::new(TauriAutonomySink { app: app.handle().clone() }));
             app.manage(Arc::clone(&ctx));
             let web_access = Arc::new(WebAccess::new(ctx));
             app.manage(Arc::clone(&web_access));
@@ -113,9 +144,18 @@ pub fn run() {
             commands::stop_background_task,
             commands::read_task_output,
             commands::list_local_commands,
+            commands::capabilities_list,
+            commands::capability_file_read,
+            commands::capability_file_write,
+            commands::night_queue_read,
+            commands::night_queue_write,
             commands::search_paths,
             commands::home_dir,
+            commands::folder_exists,
             commands::live_sessions,
+            commands::autonomy_state,
+            commands::autonomy_start,
+            commands::autonomy_control,
             commands::remote_clients,
             commands::open_external_url,
             commands::open_in_explorer,
@@ -123,6 +163,20 @@ pub fn run() {
             commands::copy_files_to_clipboard,
             commands::save_text_file,
             commands::run_shell_command,
+            commands::generate_commit_message,
+            commands::checkpoint_create,
+            commands::checkpoint_list,
+            commands::checkpoint_restore_plan,
+            commands::checkpoint_restore,
+            commands::checkpoint_diff,
+            commands::checkpoint_restore_file,
+            commands::push_config,
+            commands::push_update_config,
+            commands::push_send,
+            commands::push_test,
+            commands::search_history,
+            commands::memory_read,
+            commands::memory_write,
             commands::voice_models_catalog,
             commands::app_version,
             directory_browse::list_directories,

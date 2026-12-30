@@ -7,6 +7,7 @@ import { plural } from "./activity-summary";
 
 export type MessageFileSource = "tools" | "mentions";
 export type MessageFileOrigin = "edited" | "read" | "mentioned";
+export type MessageFileChangeKind = "added" | "modified";
 export type MessageFileTone = "blue" | "green" | "orange" | "amber" | "neutral";
 
 export interface MessageFileEntry {
@@ -20,10 +21,14 @@ export interface MessageFileEntry {
   directory: string;
   tone: MessageFileTone;
   origin: MessageFileOrigin;
+  /** Вид правки для цветной подписи в ленте: Write - создан, Edit - изменен. */
+  changeKind?: MessageFileChangeKind;
   /** Инструменты, которые работали с файлом, в порядке появления. */
   tools: string[];
   mentioned: boolean;
   fromTools: boolean;
+  /** Строка файла, к которой ведет «открыть в редакторе» (по последнему инструменту). */
+  line?: number;
 }
 
 /** Поля ввода инструментов, в которых лежит путь к файлу. */
@@ -203,16 +208,44 @@ function addEntry(
   return entry;
 }
 
+/** Строка из вывода `cat -n` в результате Edit/Write: первая пронумерованная строка. */
+function snippetStartLine(text: string | undefined): number | undefined {
+  if (!text) return undefined;
+  const match = /^[ \t]*(\d+)[\t→]/m.exec(text);
+  if (!match?.[1]) return undefined;
+  const line = Number(match[1]);
+  return Number.isFinite(line) && line > 0 ? line : undefined;
+}
+
+function toolTargetLine(
+  toolName: string,
+  input: Record<string, unknown>,
+  resultText: string | undefined,
+): number | undefined {
+  if (toolName === "Read") {
+    const offset = input.offset;
+    return typeof offset === "number" && Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : undefined;
+  }
+  if (toolName === "Write") return 1;
+  if (toolName === "Edit" || toolName === "MultiEdit" || toolName === "NotebookEdit") {
+    return snippetStartLine(resultText);
+  }
+  return undefined;
+}
+
 function entryFromTools(
   target: Map<string, MessageFileEntry>,
   message: DisplayMessage,
   knownByName: Map<string, string>,
+  resultTexts: ReadonlyMap<string, string>,
   cwd?: string,
 ): void {
   const toolName = message.toolName ?? message.text;
   const fields = TOOL_PATH_FIELDS[toolName];
   if (!fields || !message.input || typeof message.input !== "object") return;
   const input = message.input as Record<string, unknown>;
+  const resultText = message.toolUseId ? resultTexts.get(message.toolUseId) : undefined;
+  const targetLine = toolTargetLine(toolName, input, resultText);
   for (const field of fields) {
     const value = input[field];
     if (typeof value !== "string" || !value.trim()) continue;
@@ -222,8 +255,13 @@ function entryFromTools(
     entry.fromTools = true;
     knownByName.set(entry.name.toLowerCase(), entry.absolutePath);
     if (!entry.tools.includes(toolName)) entry.tools.push(toolName);
-    if (edited) entry.origin = "edited";
-    else if (entry.origin === "mentioned") entry.origin = "read";
+    if (edited) {
+      entry.origin = "edited";
+      // Write по уже измененному файлу - это правка, а не создание.
+      entry.changeKind =
+        toolName === "Write" && entry.changeKind !== "modified" ? "added" : "modified";
+    } else if (entry.origin === "mentioned") entry.origin = "read";
+    if (targetLine !== undefined) entry.line = targetLine;
   }
 }
 
@@ -322,6 +360,14 @@ function collectMentionsInto(
 export function buildMessageFiles(messages: DisplayMessage[], cwd?: string): Map<string, MessageFileEntry[]> {
   const result = new Map<string, MessageFileEntry[]>();
   const knownByName = new Map<string, string>();
+  // Результаты инструментов несут номера строк правки: собираем их заранее,
+  // потому что строки результата могут идти и до повторного вызова.
+  const resultTexts = new Map<string, string>();
+  for (const message of messages) {
+    if (message.kind === "tool_result" && message.toolUseId) {
+      resultTexts.set(message.toolUseId, message.text);
+    }
+  }
   let pendingTools = new Map<string, MessageFileEntry>();
   for (const message of messages) {
     if (message.kind === "user" || message.kind === "compact_summary") {
@@ -329,7 +375,7 @@ export function buildMessageFiles(messages: DisplayMessage[], cwd?: string): Map
       continue;
     }
     if (message.kind === "tool_use") {
-      entryFromTools(pendingTools, message, knownByName, cwd);
+      entryFromTools(pendingTools, message, knownByName, resultTexts, cwd);
       continue;
     }
     if (message.kind !== "assistant") continue;

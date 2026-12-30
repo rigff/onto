@@ -33,8 +33,20 @@ impl PendingPermissions {
     }
 
     /// Allow передает исходный ввод инструмента; Deny не прерывает ход.
-    pub fn answer(&self, session_id: &str, allow: bool) -> Result<Value, String> {
+    /// expected_request_id - id запроса, на который отвечает удаленная кнопка:
+    /// если в сессии уже другой запрос, ответ не уходит чужому разрешению.
+    pub fn answer(
+        &self,
+        session_id: &str,
+        allow: bool,
+        expected_request_id: Option<&str>,
+    ) -> Result<Value, String> {
         let pending = self.pending_for(session_id)?;
+        if let Some(expected) = expected_request_id {
+            if pending.request_id != expected {
+                return Err("Запрос уже неактуален: в сессии ожидает другой запрос".to_string());
+            }
+        }
         Ok(if allow {
             protocol::permission_allow(&pending.request_id, &pending.input)
         } else {
@@ -62,5 +74,30 @@ impl PendingPermissions {
             .get(session_id)
             .cloned()
             .ok_or_else(|| "Нет ожидающего запроса разрешения".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(id: &str, command: &str) -> Value {
+        serde_json::json!({
+            "request_id": id,
+            "request": { "input": { "command": command } }
+        })
+    }
+
+    #[test]
+    fn answer_rejects_stale_request_id() {
+        let pending = PendingPermissions::default();
+        pending.remember("s-1", &request("req-1", "ls"));
+        // В сессии уже следующий запрос, а кнопка старого пуша привязана к req-1.
+        pending.remember("s-1", &request("req-2", "rm"));
+        assert!(pending.answer("s-1", true, Some("req-1")).is_err());
+        let frame = pending.answer("s-1", true, Some("req-2")).unwrap();
+        assert_eq!(frame["response"]["request_id"], "req-2");
+        // Без ожидания id (окно) отвечает на текущий запрос сессии.
+        assert!(pending.answer("s-1", false, None).is_ok());
     }
 }

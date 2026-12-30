@@ -2,6 +2,12 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 
 import { useMenuNavigation } from "../../lib/composables/useMenuNavigation";
+import {
+  autonomyOf,
+  formatAutonomyRemaining,
+  openAutopilotDialog,
+} from "../../lib/modules/autonomy";
+import { autonomyThresholdFor } from "../../lib/modules/autonomy-settings";
 import { registerOverlay } from "../../lib/modules/overlay-stack";
 import {
   PERMISSION_MODES,
@@ -11,10 +17,14 @@ import {
 import { setPermissionMode } from "../../lib/modules/session-manager";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ tab: SessionTab }>();
 
 const open = ref(false);
+/** Момент открытия меню: остаток времени в подписи считается от него, а не
+ *  от застывшего значения в reactive-состоянии. */
+const openedAt = ref(Date.now());
 const triggerElement = ref<HTMLElement | null>(null);
 const menuElement = ref<HTMLElement | null>(null);
 const { onMenuKeydown } = useMenuNavigation({
@@ -26,12 +36,38 @@ const { onMenuKeydown } = useMenuNavigation({
 });
 const current = computed(() => props.tab.permissionMode ?? "default");
 
+/** Автопилот - не режим Claude, а отдельный пункт меню под режимами. Пока
+ *  автопилот активен, переключатель режимов скрыт: в статус-баре за него
+ *  отвечает один чип автопилота со своим поповером. */
+const autopilotState = computed(() => autonomyOf(props.tab.id));
+const autopilotHint = computed(() => {
+  const state = autopilotState.value;
+  if (!state) {
+    // Порог у сессии может быть переопределен в диалоге запуска: показываем
+    // тот, что реально сработает при старте.
+    return `сам продолжит работу до дедлайна, сжатие при ${autonomyThresholdFor(props.tab.id)}%`;
+  }
+  if (state.status === "active") {
+    return `идет · осталось ${formatAutonomyRemaining(state.endAt - openedAt.value)}`;
+  }
+  if (state.status === "paused") return "на паузе";
+  return "завершен";
+});
+
+function chooseAutopilot(): void {
+  open.value = false;
+  openAutopilotDialog(props.tab.id);
+}
+
 // Открытое меню - верхний оверлей: Esc закрывает его, а не прерывает ход.
 let disposeOverlay: (() => void) | null = null;
 watch(open, (value) => {
   disposeOverlay?.();
   disposeOverlay = null;
-  if (value) disposeOverlay = registerOverlay(() => { open.value = false; });
+  if (value) {
+    openedAt.value = Date.now();
+    disposeOverlay = registerOverlay(() => { open.value = false; });
+  }
 });
 onBeforeUnmount(() => disposeOverlay?.());
 
@@ -50,7 +86,7 @@ async function choose(mode: PermissionMode): Promise<void> {
       :aria-expanded="open"
       aria-haspopup="menu"
       :aria-label="`Режим разрешений: ${permissionModeLabel(current)}`"
-      :title="`Режим разрешений: ${permissionModeLabel(current)} · клик - выбрать, Ctrl+Shift+M - переключить`"
+      v-tooltip="`Режим разрешений: ${permissionModeLabel(current)} · клик - выбрать, Ctrl+Shift+M - переключить`"
       @click="open = !open"
     >
       <span class="mode-dot" />
@@ -82,6 +118,19 @@ async function choose(mode: PermissionMode): Promise<void> {
             <span class="mode-hint">{{ mode.hint }}</span>
           </span>
         </button>
+        <div class="mode-divider" aria-hidden="true" />
+        <button
+          class="mode-item mode-autopilot"
+          :class="{ active: autopilotState?.status === 'active' }"
+          role="menuitem"
+          @click="chooseAutopilot"
+        >
+          <span class="mode-dot" />
+          <span class="mode-text">
+            <span class="mode-name">Автопилот</span>
+            <span class="mode-hint">{{ autopilotHint }}</span>
+          </span>
+        </button>
       </div>
     </Transition>
   </div>
@@ -111,6 +160,16 @@ async function choose(mode: PermissionMode): Promise<void> {
 
 .mode-bypassPermissions {
   --mode-color: var(--danger);
+}
+
+.mode-autopilot {
+  --mode-color: var(--accent);
+}
+
+.mode-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
 }
 
 .mode-dot {
@@ -160,7 +219,7 @@ async function choose(mode: PermissionMode): Promise<void> {
      влево от нее, иначе правый край обрезается overflow области сессии. */
   bottom: calc(100% + 6px);
   right: 0;
-  width: min(300px, calc(100vw - 32px));
+  width: min(300px, calc(var(--viewport-w, 100vw) - 32px));
   padding: 6px;
   background: var(--glass-panel);
   border: 1px solid var(--border);

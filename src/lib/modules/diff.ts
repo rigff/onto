@@ -67,6 +67,61 @@ export function diffStats(lines: DiffLine[]): DiffStats {
   return { added, removed };
 }
 
+const DIFF_HEADER_PREFIXES = [
+  "index ",
+  "new file mode ",
+  "deleted file mode ",
+  "old mode ",
+  "new mode ",
+  "similarity index ",
+  "rename from ",
+  "rename to ",
+  "--- ",
+  "+++ ",
+  "\\ No newline",
+];
+
+function unifiedDiffLine(raw: string): DiffLine | null {
+  if (raw.startsWith("@@")) return { kind: "same", text: raw };
+  const sign = raw[0];
+  const text = raw.slice(1);
+  if (sign === "+") return { kind: "add", text };
+  if (sign === "-") return { kind: "del", text };
+  if (sign === " ") return { kind: "same", text };
+  return null;
+}
+
+/** Unified git diff в строки DiffView: шапки файла пропускаются, хунки
+ *  остаются разделителями-контекстом, +/- строки красятся как add/del. */
+export function parseUnifiedDiff(output: string): DiffLine[] {
+  const lines: DiffLine[] = [];
+  for (const raw of output.replace(/\r\n/g, "\n").split("\n")) {
+    if (!raw || raw.startsWith("diff --git ")) continue;
+    if (DIFF_HEADER_PREFIXES.some((prefix) => raw.startsWith(prefix))) continue;
+    const line = unifiedDiffLine(raw);
+    if (line) lines.push(line);
+  }
+  return lines;
+}
+
+/** Unified diff нескольких файлов (git show коммита): перед файлом идет
+ *  строка с его путем, остальное разбирается как обычный diff. */
+export function parseCommitUnifiedDiff(output: string): DiffLine[] {
+  const lines: DiffLine[] = [];
+  for (const raw of output.replace(/\r\n/g, "\n").split("\n")) {
+    if (!raw) continue;
+    if (raw.startsWith("diff --git ")) {
+      const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(raw);
+      lines.push({ kind: "same", text: match?.[2] ?? raw.slice("diff --git ".length) });
+      continue;
+    }
+    if (DIFF_HEADER_PREFIXES.some((prefix) => raw.startsWith(prefix))) continue;
+    const line = unifiedDiffLine(raw);
+    if (line) lines.push(line);
+  }
+  return lines;
+}
+
 /** Запасной вариант: общий префикс и суффикс как same, середина - del + add. */
 function blockDiff(oldLines: string[], newLines: string[]): DiffLine[] {
   let prefix = 0;

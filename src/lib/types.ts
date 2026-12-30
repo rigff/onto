@@ -84,6 +84,65 @@ export interface ContextBreakdown {
   cacheCreation: number;
 }
 
+/** Состояние автопилота одной сессии (одинаково на всех устройствах). */
+export type AutonomyStatus = "active" | "paused" | "finished";
+
+/** Автопилот сессии: сам продолжает ход, сжимает контекст, ждет дедлайн. */
+export interface AutonomyState {
+  sessionId: string;
+  status: AutonomyStatus;
+  /** Причина паузы или завершения: manual, interrupted, api-errors, timeout, ... */
+  reason?: string;
+  startedAt: number;
+  endAt: number;
+  instruction: string;
+  contextThreshold: number;
+  contextWindow: number;
+  guardEnabled: boolean;
+  maxFailures: number;
+  continueDelayMs: number;
+  retryBaseMs: number;
+  retryMaxMs: number;
+  continueText: string;
+  afterCompactText: string;
+  turns: number;
+  compactions: number;
+  failures: number;
+  contextUsed: number;
+  updatedAt: number;
+  /** Папка сессии: в ней выполняются проверки после хода. */
+  cwd?: string;
+  /** Команды проверки после хода; пусто - проверок нет. */
+  verifyCommands?: string[];
+  /** Сколько раз упавшую проверку возвращаем агенту до паузы. */
+  verifyMaxAttempts?: number;
+  /** Неудачных кругов проверки подряд с последнего прохода. */
+  verifyFailures?: number;
+  /** Проверки идут прямо сейчас. */
+  verifyRunning?: boolean;
+  /** Последний отчет о проверках: показывается в ленте и после перезагрузки. */
+  lastVerify?: VerifyReport | null;
+  /** Лимит расходов смены в долларах; 0 или нет - без лимита. */
+  budgetUsd?: number;
+  /** Расход смены: сумма total_cost_usd ответов модели с запуска. */
+  spentUsd?: number;
+}
+
+/** Итог одной команды проверки после хода автопилота. */
+export interface VerifyCommandResult {
+  command: string;
+  ok: boolean;
+  exitCode?: number | null;
+  output: string;
+}
+
+/** Отчет о проверках после одного хода автопилота. */
+export interface VerifyReport {
+  ranAt: number;
+  ok: boolean;
+  results: VerifyCommandResult[];
+}
+
 /** Отображаемое сообщение в чате. */
 export interface DisplayMessage {
   id: string;
@@ -98,7 +157,9 @@ export interface DisplayMessage {
     | "command_output"
     | "compact_summary"
     | "shell_command"
-    | "shell";
+    | "shell"
+    | "autonomy_continue"
+    | "verify";
   text: string;
   /** Изображения пользовательского сообщения как data URL. */
   images?: string[];
@@ -126,6 +187,16 @@ export interface DisplayMessage {
   thinkingTokens?: number;
   /** Код возврата локальной shell-команды (ненулевой - ошибка). */
   exitCode?: number;
+  /** Точка отката до этого хода (только у пользовательских сообщений). */
+  checkpointId?: string;
+  /** Снимок после этого хода: по нему видно, что именно изменил ход. */
+  checkpointPostId?: string;
+  /** Ход точно что-то изменил в файлах (false - точно ничего; undefined - неизвестно). */
+  checkpointChanged?: boolean;
+  /** Отчет о проверках после хода (только у карточек проверки). */
+  verify?: VerifyReport;
+  /** Проверки еще идут: карточка ждет отчета. */
+  verifyPending?: boolean;
 }
 
 /** Сообщение, отправленное пока Claude занят: ждет своей очереди. */
@@ -203,8 +274,12 @@ export interface SessionTab {
    *  поэтому старая модель в message_start текущего - не расхождение. */
   modelSwitchWhileBusy?: boolean;
   permissionMode?: string;
+  /** Режим из пресета папки: уходит в CLI при первом запуске процесса. */
+  presetPermissionMode?: string;
   /** Процесс запущен с флагом, разрешающим режим "без подтверждений". */
   allowBypassPermissions?: boolean;
+  /** Процесс запущен со стражем правил безопасности автопилота. */
+  allowAutonomyGuard?: boolean;
   /** Отправленный CLI запрос смены режима: нужен для отката при ошибке. */
   pendingPermissionMode?: { mode: string; previous?: string };
   statusLine?: string;

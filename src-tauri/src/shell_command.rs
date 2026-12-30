@@ -29,6 +29,19 @@ pub async fn run_shell_command(cwd: String, command: String) -> Result<ShellComm
         .map_err(|error| error.to_string())?
 }
 
+/// Синхронный запуск команды для фоновых потоков вне async-рантайма
+/// (проверки после хода автопилота).
+pub(crate) fn run_shell_command_blocking(
+    cwd: &str,
+    command: &str,
+) -> Result<ShellCommandResult, String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Err("Пустая команда".to_string());
+    }
+    run_blocking(cwd, command)
+}
+
 fn run_blocking(cwd: &str, command: &str) -> Result<ShellCommandResult, String> {
     let mut shell = shell_command(command);
     shell

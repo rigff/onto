@@ -7,6 +7,7 @@ import { registerOverlay } from "../../lib/modules/overlay-stack";
 import { changeModel, warmUpSession } from "../../lib/modules/session-manager";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ tab: SessionTab }>();
 const open = ref(false);
@@ -57,7 +58,7 @@ function choose(value: string): void {
     <button
       ref="triggerElement"
       class="model-button"
-      :title="`Модель: ${tab.model ?? 'не выбрана'} · клик - сменить`"
+      v-tooltip="`Модель: ${tab.model ?? 'не выбрана'} · клик - сменить`"
       :aria-expanded="open"
       aria-haspopup="menu"
       :aria-label="`Модель: ${tab.model ?? 'не выбрана'}`"
@@ -99,15 +100,18 @@ function choose(value: string): void {
   position: relative;
 }
 
+/* Чип модели той же высоты и формы, что чип ветки слева: оба - машинные
+   значения шапки и набраны одним моноширинным шрифтом. */
 .model-button {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 8px;
+  height: 30px;
+  padding: 0 10px;
   background: transparent;
   border: 1px solid transparent;
-  border-radius: 8px;
-  color: var(--text-faint);
+  border-radius: 10px;
+  color: var(--text-dim);
   font-size: 12px;
   white-space: nowrap;
   transition:
@@ -121,6 +125,10 @@ function choose(value: string): void {
   background: var(--hover);
   border-color: var(--border);
   color: var(--text);
+}
+
+.model-name {
+  font-family: var(--mono);
 }
 
 .model-button:active {
@@ -205,7 +213,7 @@ function choose(value: string): void {
 @media (max-width: 720px) {
   .model-button {
     min-height: 42px;
-    padding: 8px;
+    padding: 8px 10px;
     gap: 4px;
     border-radius: 10px;
     font-size: 13px;
@@ -225,7 +233,7 @@ function choose(value: string): void {
   }
 
   .model-menu {
-    width: min(320px, calc(100vw - 24px));
+    width: min(320px, calc(var(--viewport-w, 100vw) - 24px));
     padding: 6px;
     border-radius: 14px;
   }

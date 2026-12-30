@@ -65,7 +65,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 
 .dialog {
   width: 420px;
-  max-width: calc(100vw - 40px);
+  max-width: calc(var(--viewport-w, 100vw) - 40px);
   padding: 16px 18px;
   background: var(--glass-panel);
   border: 1px solid var(--border);
@@ -125,7 +125,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 @media (max-width: 720px) {
   .dialog {
     width: 100%;
-    max-width: calc(100vw - 24px);
+    max-width: calc(var(--viewport-w, 100vw) - 24px);
     padding: 16px;
   }
 

@@ -81,8 +81,10 @@ export interface LocalSlashCommand {
   raw: string;
 }
 
-// Команды, которые Onto выполняет сама, не ставя в очередь CLI.
-const LOCAL_COMMAND_NAMES: ReadonlySet<string> = new Set(["/model", "/context"]);
+// Команды, которые Onto выполняет сама, не ставя в очередь CLI. /rename
+// идет через хостовый rename_session: у живой сессии он просит CLI, у
+// спящей пишет custom-title, и сразу рассылает имя всем устройствам.
+const LOCAL_COMMAND_NAMES: ReadonlySet<string> = new Set(["/model", "/context", "/rename"]);
 
 /** Разбор ввода локальной слеш-команды; null для всего остального. */
 export function parseLocalSlashCommand(text: string): LocalSlashCommand | null {

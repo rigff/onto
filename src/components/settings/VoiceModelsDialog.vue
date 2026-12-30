@@ -4,6 +4,7 @@ import { onBeforeUnmount, onMounted, ref } from "vue";
 import { useFocusTrap } from "../../lib/composables/useFocusTrap";
 import Icon from "../ui/Icon.vue";
 import VoiceModelsBrowser from "./VoiceModelsBrowser.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const emit = defineEmits<{ close: [] }>();
 const dialogElement = ref<HTMLElement | null>(null);
@@ -31,7 +32,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
             Распознавание речи идет локально (tinyasr). Модели скачиваются с Hugging Face.
           </p>
         </div>
-        <button class="dialog-close" aria-label="Закрыть" title="Закрыть" @click="emit('close')">
+        <button class="dialog-close" aria-label="Закрыть" v-tooltip="'Закрыть'" @click="emit('close')">
           <Icon name="x" :size="16" />
         </button>
       </header>

@@ -1,6 +1,9 @@
 // Позиция чтения ленты по вкладке: возврат на вкладку открывает ленту там,
 // где пользователь остановился, а не у самого низа. Хранилище браузера
 // переживает перезагрузку окна, поэтому место чтения не теряется и после нее.
+
+import { uiZoom } from "./ui-zoom";
+
 export interface ChatScrollPosition {
   anchorId: string;
   /** Смещение верха якоря относительно верха ленты в момент запоминания. */
@@ -105,6 +108,7 @@ export function captureChatScrollPosition(
   atBottom: boolean,
 ): ChatScrollPosition | null {
   const listTop = listElement.getBoundingClientRect().top;
+  const zoom = uiZoom();
   const anchors = listElement.querySelectorAll<HTMLElement>(".message-column > [id^='chat-msg-']");
   for (const anchor of anchors) {
     const rect = anchor.getBoundingClientRect();
@@ -113,7 +117,7 @@ export function captureChatScrollPosition(
     const messageIndex = messages.findIndex((message) => message.id === messageId);
     return {
       anchorId: anchor.id,
-      anchorOffset: rect.top - listTop,
+      anchorOffset: (rect.top - listTop) / zoom,
       atBottom,
       messageCount: messages.length,
       ...(messageIndex >= 0 ? { messageIndex } : {}),

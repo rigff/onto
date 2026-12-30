@@ -5,9 +5,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,6 +17,7 @@ use tauri::ipc::Channel;
 
 use super::permissions::PendingPermissions;
 use super::{process, protocol, stream_reader};
+use crate::autonomy::AutonomyManager;
 use crate::message_origins::MessageOrigins;
 use crate::models::{ImageAttachment, LiveSessionInfo, MessageOrigin, SessionEvent};
 
@@ -153,6 +155,8 @@ struct RunningSession {
     busy_since_ms: Option<i64>,
     /// Процесс запущен с --allow-dangerously-skip-permissions.
     allow_bypass_permissions: bool,
+    /// Процесс запущен со стражем правил безопасности автопилота (--settings).
+    autonomy_guard: bool,
     /// Остановка запрошена приложением (перезапуск/закрытие вкладки):
     /// watcher выхода не шлет session_exited, чтобы не сбить новый процесс.
     stop_requested: Arc<AtomicBool>,
@@ -169,12 +173,40 @@ pub struct SessionProcessManager {
     permissions: PendingPermissions,
     /// Откуда отправлены сообщения (uuid -> удаленное устройство).
     origins: Arc<MessageOrigins>,
+    /// Автопилот сессий (ставится один раз при сборке контекста приложения).
+    autonomy: OnceLock<Arc<AutonomyManager>>,
+    /// Каталог данных приложения: сюда пишутся --mcp-config сессий (B9).
+    state_dir: OnceLock<PathBuf>,
 }
 
 impl SessionProcessManager {
     /// Менеджер с общим хранилищем происхождения сообщений.
     pub fn with_origins(origins: Arc<MessageOrigins>) -> Self {
         Self { origins, ..Self::default() }
+    }
+
+    /// Подключает автопилот: события ходов и занятость контекста идут ему.
+    pub fn set_autonomy(&self, autonomy: Arc<AutonomyManager>) {
+        let _ = self.autonomy.set(autonomy);
+    }
+
+    /// Каталог данных приложения для файлов --mcp-config.
+    pub fn set_state_dir(&self, dir: PathBuf) {
+        let _ = self.state_dir.set(dir);
+    }
+
+    /// Автопилот, если он подключен (в тестах менеджера может не быть).
+    pub fn autonomy(&self) -> Option<Arc<AutonomyManager>> {
+        self.autonomy.get().cloned()
+    }
+
+    /// Идет ли сейчас ход сессии (есть незавершенное отправление).
+    pub fn is_busy(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|session| session.busy_since_ms.is_some())
     }
 
     /// Происхождение сообщения по uuid: эху из потока и истории нужно знать,
@@ -209,6 +241,9 @@ impl SessionProcessManager {
         resume: bool,
         model: Option<&str>,
         allow_bypass_permissions: bool,
+        autonomy_guard: bool,
+        disabled_mcp_servers: &[String],
+        allowed_mcp_servers: &[String],
         subscriber_id: String,
         sink: Arc<dyn SessionEventSink>,
     ) -> Result<(), String> {
@@ -253,6 +288,23 @@ impl SessionProcessManager {
             args.push("--model".into());
             args.push(model.into());
         }
+        // Автопилот с правилами безопасности: страж запретов (git push и
+        // прочее) подключается к процессу через --settings с PreToolUse-hook.
+        if autonomy_guard {
+            if let Some(settings_path) = self.autonomy().and_then(|autonomy| autonomy.ensure_guard_settings()) {
+                args.push("--settings".into());
+                args.push(settings_path);
+            }
+        }
+        // Политика MCP сессии (B9): выключенные серверы исключаются из
+        // запуска (строгий --mcp-config), разрешенные - без подтверждения.
+        args.extend(crate::capabilities::mcp_cli_args(
+            self.state_dir.get().map(PathBuf::as_path),
+            session_id,
+            cwd,
+            disabled_mcp_servers,
+            allowed_mcp_servers,
+        ));
 
         let mut child = process::spawn_claude(cwd, &args)
             .map_err(|error| format!("Не удалось запустить claude: {error}"))?;
@@ -274,6 +326,7 @@ impl SessionProcessManager {
                 pending_sends: PendingSends::default(),
                 busy_since_ms: None,
                 allow_bypass_permissions,
+                autonomy_guard,
                 stop_requested: stop_requested.clone(),
                 bus: bus.clone(),
             },
@@ -359,13 +412,15 @@ impl SessionProcessManager {
 
     /// Результат хода пришел из потока. CLI может склеить несколько
     /// сообщений очереди в один ход: ход закрыт, когда не осталось
-    /// отправлений без replay-эха.
-    pub fn mark_turn_finished(&self, session_id: &str) {
+    /// отправлений без replay-эха. true - ход еще идет (очередь впереди).
+    pub fn mark_turn_finished(&self, session_id: &str) -> bool {
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(session) = sessions.get_mut(session_id) {
             let queued_ahead = session.pending_sends.finish_turn();
             session.busy_since_ms = if queued_ahead { Some(now_millis()) } else { None };
+            return queued_ahead;
         }
+        false
     }
 
     /// Узнает в replay-эхе пользователя склейку очереди CLI: кадр несет
@@ -421,6 +476,7 @@ impl SessionProcessManager {
                 session_id: session_id.clone(),
                 busy_since_ms: session.busy_since_ms,
                 allow_bypass_permissions: session.allow_bypass_permissions,
+                autonomy_guard: session.autonomy_guard,
             })
             .collect();
         live.sort_by(|left, right| left.session_id.cmp(&right.session_id));
@@ -428,8 +484,13 @@ impl SessionProcessManager {
     }
 
     /// Allow передает исходный ввод инструмента; Deny не прерывает ход.
-    pub fn answer_permission(&self, session_id: &str, allow: bool) -> Result<(), String> {
-        let frame = self.permissions.answer(session_id, allow)?;
+    pub fn answer_permission(
+        &self,
+        session_id: &str,
+        allow: bool,
+        expected_request_id: Option<&str>,
+    ) -> Result<(), String> {
+        let frame = self.permissions.answer(session_id, allow, expected_request_id)?;
         self.write_frame(session_id, &frame)
     }
 
@@ -655,6 +716,11 @@ fn spawn_exit_watcher(
         }
         manager.sessions.lock().unwrap().remove(&session_id);
         manager.permissions.forget(&session_id);
+        // Процесс умер (в том числе при намеренной остановке): активный
+        // автопилот встает на паузу, продолжать больше некому.
+        if let Some(autonomy) = manager.autonomy() {
+            autonomy.on_session_exited(&session_id);
+        }
         // Процесс завершился: пустая шина закрытой вкладки больше не нужна.
         let mut buses = manager.buses.lock().unwrap();
         if buses.get(&session_id).is_some_and(SessionEventBus::is_empty) {

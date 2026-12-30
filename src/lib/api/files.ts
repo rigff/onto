@@ -10,6 +10,11 @@ export function openInExplorer(path: string): Promise<void> {
   return call<void>("open_in_explorer", { path });
 }
 
+/** Есть ли каталог на диске: проверка хоста, работает и в веб-клиенте. */
+export function folderExists(path: string): Promise<boolean> {
+  return call<boolean>("folder_exists", { path });
+}
+
 /** Открывает файл приложением по умолчанию (только окно приложения). */
 export function openFile(path: string): Promise<void> {
   return call<void>("open_file", { path });

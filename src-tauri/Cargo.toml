@@ -1,6 +1,6 @@
 [package]
 name = "onto"
-version = "0.3.3"
+version = "0.4.0"
 description = "Onto - оболочка для сессий Claude Code с голосовым вводом"
 authors = ["rigff"]
 edition = "2021"
@@ -48,3 +48,13 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+# Повседневная сборка exe (build-fast.bat): без жирного LTO и с инкрементальной
+# компиляцией. Пересборка после правок фронтенда занимает десятки секунд
+# вместо минут; оптимизация чуть слабее release, но для оболочки достаточна.
+[profile.fast]
+inherits = "release"
+lto = false
+opt-level = 2
+codegen-units = 16
+incremental = true

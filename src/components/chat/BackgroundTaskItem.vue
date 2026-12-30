@@ -6,6 +6,7 @@ import { stopBackgroundProcess } from "../../lib/modules/session-manager";
 import { formatElapsedSeconds } from "../../lib/modules/timestamps";
 import type { BackgroundTask } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ tabId: string; task: BackgroundTask; processAlive: boolean }>();
 
@@ -119,12 +120,12 @@ async function stop(): Promise<void> {
     <div class="task-row">
       <button
         class="task-toggle"
-        :title="expanded ? 'Свернуть лог' : 'Показать лог'"
+        v-tooltip="expanded ? 'Свернуть лог' : 'Показать лог'"
         @click="expanded = !expanded"
       >
         <Icon class="row-icon" name="chevron" :size="12" :rotate="expanded ? 90 : 0" />
         <span class="task-dot" :class="task.status" />
-        <span class="task-title" :title="task.command || task.description">{{ title }}</span>
+        <span class="task-title" v-tooltip="task.command || task.description">{{ title }}</span>
         <span class="task-status">
           {{ STATUS_LABELS[task.status] }}<template v-if="elapsedLabel"> · {{ elapsedLabel }}</template>
         </span>
@@ -133,18 +134,22 @@ async function stop(): Promise<void> {
         v-if="task.status === 'running'"
         class="task-stop"
         :disabled="stopping || !processAlive"
-        title="Остановить фоновый процесс"
+        v-tooltip="'Остановить фоновый процесс'"
         @click="stop"
       >
         <Icon name="stop" :size="11" />
         Выключить
       </button>
     </div>
-    <div v-if="expanded" class="task-log-wrap">
-      <pre v-if="logError" class="task-log error">{{ logError }}</pre>
-      <pre v-else-if="logText === null" class="task-log">Загрузка...</pre>
-      <pre v-else ref="logElement" class="task-log">{{ logText || "(лог пока пуст)" }}</pre>
-    </div>
+    <Transition name="fold">
+      <div v-if="expanded" class="task-log-wrap fold">
+        <div class="fold-inner">
+          <pre v-if="logError" class="task-log error">{{ logError }}</pre>
+          <pre v-else-if="logText === null" class="task-log">Загрузка...</pre>
+          <pre v-else ref="logElement" class="task-log">{{ logText || "(лог пока пуст)" }}</pre>
+        </div>
+      </div>
+    </Transition>
   </div>
 </template>
 

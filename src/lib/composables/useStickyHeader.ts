@@ -14,6 +14,8 @@ import {
   type InjectionKey,
 } from "vue";
 
+import { uiZoom } from "../modules/ui-zoom";
+
 /** Контекст вложенности липких шапок: отступ от верха ленты (сумма высот
  *  шапок раскрытых предков) и слой (у внешних выше, чтобы проезжающие
  *  вложенные шапки уходили под прилипшую внешнюю, а не поверх нее). */
@@ -26,6 +28,8 @@ const stickyContextKey: InjectionKey<StickyContext> = Symbol("onto.sticky-contex
 
 /** Слой корневой шапки: с запасом под вложенность любой глубины. */
 const ROOT_LAYER = 6;
+/** Сколько держим шапку в кадре после сворачивания: длительность fold-анимации. */
+const COLLAPSE_REVEAL_MS = 320;
 
 export interface StickyHeader {
   /** Биндинг ref для кнопки-шапки: :ref="bindHeader". */
@@ -54,7 +58,7 @@ export function useStickyHeader(): StickyHeader {
 
   function measureHeader(): void {
     // Дробная высота: иначе вложенная шапка на полпикселя наезжает на внешнюю.
-    headerHeight.value = headerRef.value?.getBoundingClientRect().height ?? 0;
+    headerHeight.value = (headerRef.value?.getBoundingClientRect().height ?? 0) / uiZoom();
   }
 
   onMounted(() => {
@@ -86,10 +90,25 @@ export function useStickyHeader(): StickyHeader {
     const scroller = scrollableAncestor(header);
     if (!scroller) return;
     // Куда шапка должна попасть: верх ленты плюс отступ липких предков.
-    const offscreen =
-      header.getBoundingClientRect().top -
-      (scroller.getBoundingClientRect().top + stickyTop.value);
-    if (offscreen < 0) scroller.scrollTop += offscreen;
+    const keepInView = (): void => {
+      const offscreen =
+        (header.getBoundingClientRect().top -
+          (scroller.getBoundingClientRect().top + stickyTop.value * uiZoom())) /
+        uiZoom();
+      if (offscreen < 0) scroller.scrollTop += offscreen;
+    };
+    keepInView();
+    // Тело карточки сворачивается анимацией: пока оно оседает, шапка уезжает
+    // вверх, поэтому подтягиваем ленту каждый кадр, а не один раз.
+    await new Promise<void>((resolve) => {
+      const deadline = performance.now() + COLLAPSE_REVEAL_MS;
+      const step = (): void => {
+        keepInView();
+        if (performance.now() < deadline) requestAnimationFrame(step);
+        else resolve();
+      };
+      requestAnimationFrame(step);
+    });
   }
 
   return { bindHeader, headerStyle, revealHeaderAfterCollapse };

@@ -1,8 +1,21 @@
 import { computed, nextTick, ref, shallowRef, watch, type ComputedRef, type Ref } from "vue";
 
-import { applySearchHighlights, clearSearchHighlights, findTextRanges } from "../modules/search-highlights";
+import {
+  applySearchHighlights,
+  clearSearchHighlights,
+  findTextRanges,
+  findTokenRanges,
+} from "../modules/search-highlights";
 import { registerOverlay } from "../modules/overlay-stack";
-import { closeSearch, searchOpen, searchQuery, setSearchNavigator } from "../modules/session-search";
+import { uiZoom } from "../modules/ui-zoom";
+import {
+  closeSearch,
+  searchMatchCount,
+  searchOpen,
+  searchQuery,
+  searchTokenHighlight,
+  setSearchNavigator,
+} from "../modules/session-search";
 
 const SEARCH_HIT_LIMIT = 500;
 const SEARCH_INPUT_DELAY_MS = 120;
@@ -36,7 +49,12 @@ export function useSessionSearch(options: {
     if (rect.width === 0 && rect.height === 0) return;
     options.onNavigate();
     const listRect = list.getBoundingClientRect();
-    const top = list.scrollTop + (rect.top - listRect.top) - list.clientHeight / 2 + rect.height / 2;
+    const zoom = uiZoom();
+    const top =
+      list.scrollTop +
+      (rect.top - listRect.top) / zoom -
+      list.clientHeight / 2 +
+      rect.height / (2 * zoom);
     list.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
   }
 
@@ -48,11 +66,23 @@ export function useSessionSearch(options: {
       ranges.value = [];
       current.value = 0;
       scrollPending = false;
+      searchMatchCount.value = 0;
       clearSearchHighlights();
       return;
     }
-    const found = findTextRanges(container, searchQuery.value, SEARCH_HIT_LIMIT);
+    // Переход из поиска по истории ищет по всем словам запроса: и подсветка
+    // тогда идет по словам, пока запрос в панели не изменили.
+    const tokenHighlight = searchTokenHighlight.value;
+    const tokens =
+      tokenHighlight && tokenHighlight.query === searchQuery.value.trim()
+        ? tokenHighlight.tokens
+        : [];
+    const found =
+      tokens.length > 1
+        ? findTokenRanges(container, tokens, SEARCH_HIT_LIMIT)
+        : findTextRanges(container, searchQuery.value, SEARCH_HIT_LIMIT);
     ranges.value = found;
+    searchMatchCount.value = found.length;
     if (current.value >= found.length) current.value = 0;
     applySearchHighlights(found, current.value);
     if (scrollPending && found.length > 0) scrollToCurrent();
@@ -109,6 +139,7 @@ export function useSessionSearch(options: {
     disposeSearchOverlay?.();
     disposeSearchOverlay = null;
     disposeSearchNavigator();
+    searchMatchCount.value = 0;
     clearSearchHighlights();
   }
 

@@ -6,6 +6,7 @@ import { marked } from "marked";
 import { approvePlan, resolvePermission } from "../../lib/modules/session-manager";
 import { canTakeAutofocus, onArrowNavigate } from "../../lib/modules/ui-focus";
 import type { SessionTab } from "../../lib/types";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ tab: SessionTab }>();
 
@@ -39,14 +40,14 @@ watch(
       <button class="deny" @click="resolvePermission(tab.id, false)">Отклонить</button>
       <button
         class="approve"
-        title="Правки файлов будут применяться без подтверждения"
+        v-tooltip="'Правки файлов будут применяться без подтверждения'"
         @click="approvePlan(tab.id, 'acceptEdits')"
       >
         Разрешить правку файлов
       </button>
       <button
         class="approve"
-        title="Автономные решения без остановок, как авто-режим в терминале"
+        v-tooltip="'Автономные решения без остановок, как авто-режим в терминале'"
         @click="approvePlan(tab.id, 'auto')"
       >
         Включить авто-режим
@@ -79,7 +80,7 @@ watch(
 }
 
 .plan-body {
-  max-height: 34vh;
+  max-height: calc(var(--viewport-h, 100vh) * 34 / 100);
   overflow-y: auto;
   padding: 10px 12px;
   background: var(--bg);

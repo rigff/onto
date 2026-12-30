@@ -26,7 +26,11 @@ function isActivity(message: DisplayMessage): boolean {
 function isTurnBoundary(message: DisplayMessage): boolean {
   // Резюме компактизации - тоже граница: активность после него относится
   // к новому ходу, даже если оно пришло посреди работы (авто-сжатие).
-  return message.kind === "user" || message.kind === "compact_summary";
+  return (
+    message.kind === "user" ||
+    message.kind === "compact_summary" ||
+    message.kind === "autonomy_continue"
+  );
 }
 
 /** Результат, парный одиночному вызову: по toolUseId, а без него - единственный. */

@@ -6,8 +6,15 @@ import { formatClock } from "../../lib/modules/timestamps";
 import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import ImageViewer from "./ImageViewer.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
-const props = defineProps<{ message: DisplayMessage; fresh?: boolean }>();
+const props = defineProps<{
+  message: DisplayMessage;
+  fresh?: boolean;
+  /** Причина, по которой откат сейчас недоступен (идет ход); null - можно. */
+  rollbackReason?: string | null;
+}>();
+const emit = defineEmits<{ rollback: []; review: [] }>();
 
 const openedImage = ref<string | null>(null);
 /** Метка удаленного отправителя: подпись устройства и подсказка с адресом. */
@@ -24,7 +31,7 @@ const origin = computed(() =>
           v-for="(source, index) in message.images"
           :key="index"
           class="image-button"
-          title="Открыть изображение на весь экран"
+          v-tooltip="'Открыть изображение на весь экран'"
           @click="openedImage = source"
         >
           <img :src="source" class="image" alt="Вложение" />
@@ -32,8 +39,34 @@ const origin = computed(() =>
       </div>
       <div v-if="message.text" class="text">{{ message.text }}</div>
     </div>
-    <div v-if="origin || message.timestampMs" class="message-meta">
-      <span v-if="origin" class="origin-chip" :title="origin.title">
+    <div v-if="origin || message.timestampMs || message.checkpointId" class="message-meta">
+      <button
+        v-if="message.checkpointId"
+        class="review-button"
+        type="button"
+        :disabled="message.checkpointChanged === false"
+        v-tooltip="
+          message.checkpointChanged === false
+            ? 'За этот ход файлы не менялись: показывать нечего'
+            : 'Показать, что изменилось в файлах за этот ход'
+        "
+        @click="emit('review')"
+      >
+        <Icon class="row-icon" name="file" :size="11" />
+        Что изменилось
+      </button>
+      <button
+        v-if="message.checkpointId"
+        class="rollback-button"
+        type="button"
+        :disabled="Boolean(rollbackReason)"
+        v-tooltip="rollbackReason || 'Вернуть файлы папки к состоянию до этого сообщения'"
+        @click="emit('rollback')"
+      >
+        <Icon class="row-icon" name="undo" :size="11" />
+        Откатить ход
+      </button>
+      <span v-if="origin" class="origin-chip" v-tooltip="origin.title">
         <Icon name="smartphone" :size="11" />
         {{ origin.label }}
       </span>
@@ -99,6 +132,67 @@ const origin = computed(() =>
   font-variant-numeric: tabular-nums;
 }
 
+/* Кнопки у сообщения (ревью и откат) появляются при наведении на сообщение
+   или фокусе с клавиатуры; на тач-экране видны всегда. Место в строке
+   зарезервировано, поэтому метка времени не прыгает. */
+.rollback-button,
+.review-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.5;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    color 0.12s ease,
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    opacity 0.12s ease;
+}
+
+/* Появляются только при наведении на сам пузырь или строку под ним (там,
+   где кнопки и живут), а не на всю ширину ленты. */
+.user-message:has(.bubble:hover) .rollback-button,
+.user-message:has(.bubble:hover) .review-button,
+.user-message:has(.message-meta:hover) .rollback-button,
+.user-message:has(.message-meta:hover) .review-button,
+.user-message:focus-within .rollback-button,
+.user-message:focus-within .review-button,
+.rollback-button:focus-visible,
+.review-button:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.rollback-button:hover:not(:disabled),
+.review-button:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-high);
+  border-color: var(--border);
+}
+
+.rollback-button:disabled,
+.review-button:disabled {
+  cursor: default;
+}
+
+/* Недоступные действия (идет ход или ход ничего не менял) тоже прячутся до
+   наведения и показываются приглушенно-серыми, как и обычный откат. */
+.user-message:has(.bubble:hover) .rollback-button:disabled,
+.user-message:has(.bubble:hover) .review-button:disabled,
+.user-message:has(.message-meta:hover) .rollback-button:disabled,
+.user-message:has(.message-meta:hover) .review-button:disabled,
+.user-message:focus-within .rollback-button:disabled,
+.user-message:focus-within .review-button:disabled {
+  opacity: 0.45;
+}
+
 .bubble {
   max-width: 72%;
   padding: 9px 14px;
@@ -151,6 +245,26 @@ const origin = computed(() =>
 
   .message-time {
     font-size: 12px;
+  }
+
+  .rollback-button,
+  .review-button {
+    min-height: 42px;
+    padding: 6px 10px;
+    font-size: 12px;
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .rollback-button:disabled,
+  .review-button:disabled {
+    opacity: 0.45;
+  }
+
+  .rollback-button svg,
+  .review-button svg {
+    width: 12px;
+    height: 12px;
   }
 
   .origin-chip {

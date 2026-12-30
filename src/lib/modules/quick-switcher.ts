@@ -1,5 +1,6 @@
-// Быстрый переход к сессии (Ctrl+P в окне): открытые вкладки и последние
-// сессии в одном списке с фильтром по имени и папке.
+// Быстрый переход к сессии (Ctrl+P) и палитра команд (Ctrl+K) - одно окно
+// с двумя строго разными наборами: Ctrl+P ищет только сессии (открытые
+// вкладки и последние сессии), Ctrl+K - только команды и действия.
 import { nextTick, ref } from "vue";
 
 import {
@@ -10,6 +11,11 @@ import {
   tabs,
 } from "./session-manager";
 import { hasComposerDraft } from "./composer-drafts";
+import {
+  paletteCommandMatches,
+  type PaletteCommand,
+} from "./palette-command";
+import { paletteCommands } from "./palette-commands";
 import { sessionDisplayTitle } from "./session-titles";
 import { TAB_STATUS_LABELS, tabStatus, type TabStatus } from "./tab-status";
 import { formatSessionMoment } from "./timestamps";
@@ -20,7 +26,10 @@ const { closeDrawer } = useSidebarVisibility();
 
 const MAX_ENTRIES = 60;
 
+export type PaletteMode = "sessions" | "commands";
 export const quickSwitcherOpen = ref(false);
+/** Что показывает открытое окно: Ctrl+P - только сессии, Ctrl+K - только команды. */
+export const paletteMode = ref<PaletteMode>("sessions");
 
 export interface SwitcherEntry {
   id: string;
@@ -39,8 +48,27 @@ export interface SwitcherEntry {
   active: boolean;
 }
 
-export function openQuickSwitcher(): void {
+export interface PaletteCommandItem extends PaletteCommand {
+  kind: "command";
+}
+
+export interface PaletteSessionItem {
+  kind: "session";
+  id: string;
+  title: string;
+  entry: SwitcherEntry;
+}
+
+export type PaletteItem = PaletteCommandItem | PaletteSessionItem;
+
+export function openQuickSwitcher(mode: PaletteMode = "sessions"): void {
+  paletteMode.value = mode;
   quickSwitcherOpen.value = true;
+}
+
+/** Ctrl+K: палитра команд и действий (без списка сессий). */
+export function openCommandPalette(): void {
+  openQuickSwitcher("commands");
 }
 
 export function closeQuickSwitcher(): void {
@@ -90,6 +118,23 @@ export function switcherEntries(query: string): SwitcherEntry[] {
     .slice(0, MAX_ENTRIES);
 }
 
+/** Список окна по режиму: Ctrl+P - только сессии, Ctrl+K - только команды.
+ *  Запрос фильтрует по названию и папке (сессии) или по словам команды. */
+export function paletteEntries(query: string, mode: PaletteMode): PaletteItem[] {
+  if (mode === "sessions") {
+    return switcherEntries(query).map((entry) => ({
+      kind: "session",
+      id: entry.id,
+      title: entry.title,
+      entry,
+    }));
+  }
+  const needle = query.trim().toLowerCase();
+  return paletteCommands()
+    .filter((command) => paletteCommandMatches(command, needle))
+    .map((command) => ({ kind: "command", ...command }));
+}
+
 /** Переход к выбранной сессии: открытая вкладка активируется, закрытая
  *  открывается просмотром; фокус сразу в поле ввода, как в сайдбаре. */
 export async function chooseSwitcherEntry(entry: SwitcherEntry): Promise<void> {
@@ -110,4 +155,16 @@ export async function chooseSwitcherEntry(entry: SwitcherEntry): Promise<void> {
   if (!meta) return;
   await openSession(meta);
   focusComposer();
+}
+
+/** Выбор строки палитры: сессия открывается, команда выполняется. */
+export async function choosePaletteItem(item: PaletteItem): Promise<void> {
+  if (item.kind === "session") {
+    await chooseSwitcherEntry(item.entry);
+    return;
+  }
+  if (item.disabled) return;
+  closeQuickSwitcher();
+  closeDrawer();
+  await item.run();
 }

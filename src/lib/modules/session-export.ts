@@ -43,8 +43,18 @@ function messageBlock(message: DisplayMessage): string | null {
       return fencedBlock(message.text);
     case "compact_summary":
       return detailsBlock("Контекст диалога сжат", message.text);
+    case "autonomy_continue":
+      return `_Автопилот: продолжение_`;
     case "notification":
       return `_${message.text}_`;
+    case "verify":
+      if (!message.verify) return null;
+      return detailsBlock(
+        `Проверки после хода: ${message.verify.ok ? "прошла" : "не прошла"}`,
+        message.verify.results
+          .map((result) => `\`${result.command}\` - ${result.ok ? "прошла" : "провалена"}`)
+          .join("\n"),
+      );
     case "tool_use":
     case "tool_result":
       return null;

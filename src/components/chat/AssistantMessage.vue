@@ -12,6 +12,7 @@ import Icon from "../ui/Icon.vue";
 import ImageViewer from "./ImageViewer.vue";
 import MermaidBlock from "./MermaidBlock.vue";
 import MessageFileList from "./MessageFileList.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ message: DisplayMessage; files?: MessageFileEntry[]; retryable?: boolean }>();
 defineEmits<{ retry: [] }>();
@@ -156,7 +157,7 @@ onMounted(attachCopyButtons);
     <button
       v-if="message.isError && retryable"
       class="retry"
-      title="Отправить последнюю реплику еще раз"
+      v-tooltip="'Отправить последнюю реплику еще раз'"
       @click="$emit('retry')"
     >
       <Icon class="row-icon" name="refresh" :size="12" />

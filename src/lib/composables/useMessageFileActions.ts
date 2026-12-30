@@ -3,6 +3,7 @@ import { onBeforeUnmount, ref, type Ref } from "vue";
 import { describeError } from "../api/call";
 import { copyFilesToClipboard, openFile, openInExplorer } from "../api/files";
 import { copyText } from "../modules/code-copy";
+import { openFileInEditor } from "../modules/editor-links";
 import type { MessageFileEntry } from "../modules/message-files";
 
 export type NoticeSeverity = "ok" | "warn" | "error";
@@ -22,6 +23,7 @@ export interface MessageFileActions {
   copySelectedPaths: () => Promise<void>;
   revealFolder: (file: MessageFileEntry) => void;
   openOnHost: (file: MessageFileEntry) => void;
+  openInEditor: (file: MessageFileEntry) => void;
 }
 
 /** Действия блока файлов: копирование путей и файлов, открытие, уведомления. */
@@ -111,10 +113,28 @@ export function useMessageFileActions(options: {
     });
   }
 
+  /** Открывает файл в VS Code на строке последнего обращения инструмента. */
+  function openInEditor(file: MessageFileEntry): void {
+    void openFileInEditor(file.absolutePath || file.path, file.line).catch((error: unknown) => {
+      const failure = humanError(error, "Не удалось открыть файл в редакторе");
+      showNotice(failure.text, "error", failure.detail);
+    });
+  }
+
   onBeforeUnmount(() => {
     window.clearTimeout(copiedTimer);
     window.clearTimeout(noticeTimer);
   });
 
-  return { copiedKey, notice, showNotice, copySinglePath, copySelectedFiles, copySelectedPaths, revealFolder, openOnHost };
+  return {
+    copiedKey,
+    notice,
+    showNotice,
+    copySinglePath,
+    copySelectedFiles,
+    copySelectedPaths,
+    revealFolder,
+    openOnHost,
+    openInEditor,
+  };
 }

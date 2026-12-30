@@ -7,9 +7,12 @@ use std::sync::Arc;
 use tauri::ipc::Channel;
 use tauri::State;
 
+use crate::autonomy::{AutonomyControlRequest, AutonomyStartRequest, AutonomyState};
 use crate::claude::session_process::ChannelEventSink;
 use crate::claude::session_store;
 use crate::context::AppContext;
+use crate::capabilities::{self, Capabilities};
+use crate::night::{self, NightQueue};
 use crate::local_commands::{self, LocalCommand};
 use crate::models::{
     ImageAttachment, LiveSessionInfo, SessionEvent, SessionHistory, SessionMeta, SessionStartRequest,
@@ -126,6 +129,9 @@ pub fn start_session(
         request.resume,
         request.model.as_deref(),
         request.allow_bypass_permissions,
+        request.autonomy_guard,
+        &request.disabled_mcp_servers,
+        &request.allowed_mcp_servers,
         window_subscriber_id(&window),
         sink,
     )
@@ -208,6 +214,30 @@ pub fn workspace_replace_tabs(
 
 /// Живые процессы сессий: после перезагрузки окна фронтенд возвращает
 /// вкладкам статус "идет ответ" и снова слушает их события.
+/// Состояние автопилота всех сессий (окно и веб-клиенты видят одно и то же).
+#[tauri::command]
+pub fn autonomy_state(ctx: State<'_, Arc<AppContext>>) -> Vec<AutonomyState> {
+    ctx.autonomy.snapshot()
+}
+
+/// Запуск автопилота для сессии: фронтенд уже поднял процесс с нужными флагами.
+#[tauri::command]
+pub fn autonomy_start(
+    ctx: State<'_, Arc<AppContext>>,
+    request: AutonomyStartRequest,
+) -> Result<AutonomyState, String> {
+    ctx.autonomy.start(request)
+}
+
+/// Управление автопилотом: pause | resume | stop | extend.
+#[tauri::command]
+pub fn autonomy_control(
+    ctx: State<'_, Arc<AppContext>>,
+    request: AutonomyControlRequest,
+) -> Result<(), String> {
+    ctx.autonomy.control(request)
+}
+
 #[tauri::command]
 pub fn live_sessions(ctx: State<'_, Arc<AppContext>>) -> Vec<LiveSessionInfo> {
     ctx.manager.live_sessions()
@@ -237,8 +267,9 @@ pub fn answer_permission(
     ctx: State<'_, Arc<AppContext>>,
     session_id: String,
     allow: bool,
+    request_id: Option<String>,
 ) -> Result<(), String> {
-    ctx.manager.answer_permission(&session_id, allow)
+    ctx.manager.answer_permission(&session_id, allow, request_id.as_deref())
 }
 
 #[tauri::command]
@@ -291,6 +322,50 @@ pub async fn read_task_output(path: String) -> Result<String, String> {
         .map_err(|error| error.to_string())?
 }
 
+/// MCP-серверы, скиллы, команды и подагенты проекта и пользователя.
+#[tauri::command]
+pub async fn capabilities_list(cwd: Option<String>) -> Result<Capabilities, String> {
+    tauri::async_runtime::spawn_blocking(move || capabilities::list_capabilities(cwd.as_deref()))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Текст файла возможности (команды, скилла, подагента) для редактора.
+#[tauri::command]
+pub async fn capability_file_read(cwd: Option<String>, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || capabilities::read_capability_file(cwd.as_deref(), &path))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Сохраняет правки редактора в файл возможности.
+#[tauri::command]
+pub async fn capability_file_write(
+    cwd: Option<String>,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || capabilities::write_capability_file(cwd.as_deref(), &path, &content))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Очередь ночной смены (B10): чек-лист `.onto-night.md` в папке сессии.
+#[tauri::command]
+pub async fn night_queue_read(cwd: String) -> Result<NightQueue, String> {
+    tauri::async_runtime::spawn_blocking(move || night::read_queue(&cwd))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Сохраняет markdown очереди ночной смены в папку сессии.
+#[tauri::command]
+pub async fn night_queue_write(cwd: String, text: String) -> Result<NightQueue, String> {
+    tauri::async_runtime::spawn_blocking(move || night::write_queue(&cwd, &text))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 /// Локальные скиллы и команды из ~/.claude и .claude проекта: подсказки до старта процесса.
 #[tauri::command]
 pub async fn list_local_commands(cwd: Option<String>) -> Result<Vec<LocalCommand>, String> {
@@ -313,6 +388,13 @@ pub fn home_dir() -> Result<String, String> {
     session_store::home_dir()
         .map(|path| path.to_string_lossy().to_string())
         .ok_or_else(|| "Не удалось определить домашний каталог".to_string())
+}
+
+/// Есть ли каталог на диске: сессия удаленной папки остается только историей.
+#[tauri::command]
+pub fn folder_exists(path: String) -> bool {
+    let trimmed = path.trim();
+    !trimmed.is_empty() && std::path::Path::new(trimmed).is_dir()
 }
 
 /// Открывает внешнюю ссылку системным браузером (только окно приложения).
@@ -345,6 +427,200 @@ pub fn copy_files_to_clipboard(
 #[tauri::command]
 pub async fn run_shell_command(cwd: String, command: String) -> Result<crate::shell_command::ShellCommandResult, String> {
     crate::shell_command::run_shell_command(cwd, command).await
+}
+
+/// Сообщение коммита от модели: дельты и токены идут в канал окна.
+#[tauri::command]
+pub async fn generate_commit_message(
+    request: crate::commit_message::CommitMessageRequest,
+    stream: Channel<crate::commit_message::CommitMessageEvent>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::commit_message::generate(&request, |event| {
+            let _ = stream.send(event);
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Точки отката: снимок папки сессии на границе хода; общая логика с веб-API.
+#[tauri::command]
+pub async fn checkpoint_create(
+    ctx: State<'_, Arc<AppContext>>,
+    cwd: String,
+    kind: crate::checkpoint::CheckpointKind,
+    session_id: String,
+    turn_id: String,
+) -> Result<crate::checkpoint::CheckpointInfo, String> {
+    let data_dir = ctx.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::checkpoint::create_checkpoint(&data_dir, &cwd, kind, &session_id, &turn_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Список точек отката папки (по желанию - только одной сессии).
+#[tauri::command]
+pub async fn checkpoint_list(
+    ctx: State<'_, Arc<AppContext>>,
+    cwd: String,
+    session_id: Option<String>,
+) -> Result<Vec<crate::checkpoint::CheckpointInfo>, String> {
+    let data_dir = ctx.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::checkpoint::list_checkpoints(&data_dir, &cwd, session_id.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// План отката к снимку: какие файлы вернутся или удалятся и конфликты.
+/// scope - весь каталог к снимку или только файлы этого хода.
+#[tauri::command]
+pub async fn checkpoint_restore_plan(
+    ctx: State<'_, Arc<AppContext>>,
+    cwd: String,
+    id: String,
+    scope: Option<crate::checkpoint::RestoreScope>,
+) -> Result<crate::checkpoint::RestorePlan, String> {
+    let data_dir = ctx.data_dir.clone();
+    let scope = scope.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::checkpoint::restore_plan(&data_dir, &cwd, &id, scope)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Возвращает файлы папки к снимку; поздние правки - только с force.
+#[tauri::command]
+pub async fn checkpoint_restore(
+    ctx: State<'_, Arc<AppContext>>,
+    cwd: String,
+    id: String,
+    force: bool,
+    scope: Option<crate::checkpoint::RestoreScope>,
+) -> Result<crate::checkpoint::RestoreOutcome, String> {
+    let data_dir = ctx.data_dir.clone();
+    let scope = scope.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::checkpoint::restore_checkpoint(&data_dir, &cwd, &id, force, scope)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Сводный diff от снимка к снимку или к текущему состоянию папки.
+#[tauri::command]
+pub async fn checkpoint_diff(
+    ctx: State<'_, Arc<AppContext>>,
+    cwd: String,
+    from_id: String,
+    to_id: Option<String>,
+) -> Result<crate::checkpoint::ChangesSummary, String> {
+    let data_dir = ctx.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::checkpoint::diff_checkpoints(&data_dir, &cwd, &from_id, to_id.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Откат одного файла к снимку; остальные файлы не трогаются.
+#[tauri::command]
+pub async fn checkpoint_restore_file(
+    ctx: State<'_, Arc<AppContext>>,
+    cwd: String,
+    id: String,
+    path: String,
+) -> Result<crate::checkpoint::FileRestoreOutcome, String> {
+    let data_dir = ctx.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::checkpoint::restore_checkpoint_file(&data_dir, &cwd, &id, &path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Настройки пушей на телефон (ntfy): адрес, тема и что пушить.
+#[tauri::command]
+pub fn push_config(ctx: State<'_, Arc<AppContext>>) -> crate::push::PushConfig {
+    ctx.pushes.snapshot()
+}
+
+/// Обновляет настройки пушей; неверный адрес или тема возвращаются ошибкой.
+#[tauri::command]
+pub fn push_update_config(
+    ctx: State<'_, Arc<AppContext>>,
+    config: crate::push::PushConfig,
+) -> Result<crate::push::PushConfig, String> {
+    ctx.pushes.update(config)
+}
+
+/// Отправляет пуш о событии, если оно включено в настройках.
+#[tauri::command]
+pub async fn push_send(
+    ctx: State<'_, Arc<AppContext>>,
+    mut event: crate::push::PushEvent,
+) -> Result<bool, String> {
+    let manager = Arc::clone(&ctx.pushes);
+    // Веб-доступ включен: телефон получит клик в приложение и, для запроса
+    // разрешения, одноразовые кнопки «Разрешить»/«Отклонить».
+    let base = crate::push::web_base_url(&ctx.data_dir);
+    crate::push::attach_quick_actions(&mut event, base.as_deref(), &ctx.quick_actions);
+    crate::push::send_event(&manager, event).await
+}
+
+/// Тестовый пуш на настроенный адрес и тему.
+#[tauri::command]
+pub async fn push_test(ctx: State<'_, Arc<AppContext>>) -> Result<(), String> {
+    let manager = Arc::clone(&ctx.pushes);
+    crate::push::send_test(&manager).await
+}
+
+/// Поиск по всей истории сессий (включая закрытые): локальный индекс.
+#[tauri::command]
+pub async fn search_history(
+    ctx: State<'_, Arc<AppContext>>,
+    query: String,
+    cwd: Option<String>,
+    since_ms: Option<i64>,
+    limit: Option<usize>,
+) -> Result<crate::history_search::SearchResponse, String> {
+    let search = Arc::clone(&ctx.search);
+    tauri::async_runtime::spawn_blocking(move || {
+        search.search(crate::history_search::SearchParams {
+            query,
+            cwd,
+            since_ms,
+            limit,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Память проекта: чтение CLAUDE.md / AGENTS.md и глобального CLAUDE.md.
+#[tauri::command]
+pub async fn memory_read(
+    target: crate::project_memory::MemoryTarget,
+) -> Result<crate::project_memory::MemoryFile, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::project_memory::read_memory(&target))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Память проекта: сохранение CLAUDE.md / AGENTS.md.
+#[tauri::command]
+pub async fn memory_write(
+    target: crate::project_memory::MemoryTarget,
+    content: String,
+) -> Result<crate::project_memory::MemoryFile, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::project_memory::write_memory(&target, &content))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// Каталог голосовых моделей tinyasr; общая логика с веб-API.

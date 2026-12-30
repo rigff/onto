@@ -10,6 +10,8 @@ export interface ChatTurnMarker {
   anchorId: string;
   title: string;
   description: string;
+  /** У хода есть точка отката: файлы можно вернуть до этого сообщения. */
+  checkpoint: boolean;
 }
 
 const TITLE_MAX_CHARS = 80;
@@ -27,6 +29,7 @@ interface TurnBucket {
   toolCount: number;
   thinkingCount: number;
   thinkingMs: number;
+  checkpoint: boolean;
 }
 
 export function buildChatTurns(messages: DisplayMessage[]): ChatTurnMarker[] {
@@ -41,6 +44,7 @@ export function buildChatTurns(messages: DisplayMessage[]): ChatTurnMarker[] {
       toolCount: 0,
       thinkingCount: 0,
       thinkingMs: 0,
+      checkpoint: anchor.kind === "user" && Boolean(anchor.checkpointId),
     };
     buckets.push(bucket);
     current = bucket;
@@ -74,6 +78,7 @@ export function buildChatTurns(messages: DisplayMessage[]): ChatTurnMarker[] {
     anchorId: bucket.anchorId,
     title: bucket.title,
     description: describeBucket(bucket),
+    checkpoint: bucket.checkpoint,
   }));
 }
 

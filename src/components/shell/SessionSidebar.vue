@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
 import type { ComponentPublicInstance } from "vue";
 
+import { describeError } from "../../lib/api/call";
 import { openInExplorer } from "../../lib/api/files";
 import { isTauri } from "../../lib/api/transport";
 import { sidebarFocusRequest, useSidebarVisibility } from "../../lib/composables/useSidebarVisibility";
@@ -11,7 +12,9 @@ import { openQuickSwitcher } from "../../lib/modules/quick-switcher";
 import { tabStatus, type TabStatus } from "../../lib/modules/tab-status";
 import { formatSessionMoment } from "../../lib/modules/timestamps";
 import { focusComposer } from "../../lib/modules/ui-focus";
+import { openFolderPresetDialog } from "../../lib/modules/folder-presets";
 import { openSettingsTab } from "../../lib/modules/settings-tab";
+import { createWorktreeSession } from "../../lib/modules/worktrees";
 import {
   createSession,
   openSession,
@@ -26,12 +29,35 @@ import { sessionDisplayTitle } from "../../lib/modules/session-titles";
 import type { SessionMeta } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import DeleteSessionDialog from "./DeleteSessionDialog.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
-/** Поиск по сессиям: показывается, когда список длинный. */
+/** Поиск по сессиям: поле раскрывается кнопкой в шапке и сворачивается
+ *  повторным кликом или Esc, чтобы не висеть в панели без надобности. */
 const filterQuery = ref("");
-const showFilter = computed(() => recentSessions.value.length > 10);
+const filterOpen = ref(false);
 const filterInput = ref<HTMLInputElement | null>(null);
+const filterButton = ref<HTMLButtonElement | null>(null);
 const filterActive = computed(() => filterQuery.value.trim().length > 0);
+
+async function openFilter(): Promise<void> {
+  filterOpen.value = true;
+  await nextTick();
+  filterInput.value?.focus();
+}
+
+/** Закрытие убирает и запрос: иначе список остался бы отфильтрованным. */
+function closeFilter(): void {
+  filterOpen.value = false;
+  filterQuery.value = "";
+}
+
+function toggleFilter(): void {
+  if (filterOpen.value) {
+    closeFilter();
+    return;
+  }
+  void openFilter();
+}
 
 function clearFilter(): void {
   filterQuery.value = "";
@@ -48,14 +74,18 @@ function focusFirstFoundRow(): void {
   first?.focus();
 }
 
-/** В поле поиска: Esc чистит запрос, Enter открывает первую находку,
- *  стрелка вниз переводит фокус в список найденных сессий. */
+/** В поле поиска: Esc чистит запрос (пустое поле сворачивает поиск),
+ *  Enter открывает первую находку, стрелка вниз переводит фокус в список. */
 function onFilterKeydown(event: KeyboardEvent): void {
   if (event.key === "Escape") {
-    if (!filterActive.value) return;
     event.preventDefault();
     event.stopPropagation();
-    clearFilter();
+    if (filterActive.value) {
+      clearFilter();
+      return;
+    }
+    closeFilter();
+    filterButton.value?.focus();
     return;
   }
   if (event.key === "Enter" || event.key === "ArrowDown") {
@@ -231,10 +261,41 @@ function openGroupFolder(cwd: string): void {
   });
 }
 
+/** Редактор пресета папки: модель, режим, автопилот и стартовый промпт. */
+function openGroupPreset(cwd: string): void {
+  openFolderPresetDialog(cwd);
+}
+
 /** Создает новую сессию в папке группы и ставит фокус в поле ввода. */
 function createGroupSession(cwd: string): void {
   closeDrawer();
   void createSession(cwd).then(() => focusComposer());
+}
+
+/** Подпись у шапки панели: ход создания worktree или его ошибка. */
+const worktreeNotice = ref<{ text: string; error: boolean } | null>(null);
+let worktreeNoticeTimer: number | undefined;
+
+function showWorktreeNotice(text: string | null, error = false): void {
+  window.clearTimeout(worktreeNoticeTimer);
+  worktreeNotice.value = text === null ? null : { text, error };
+  if (text === null) return;
+  worktreeNoticeTimer = window.setTimeout(
+    () => {
+      worktreeNotice.value = null;
+    },
+    error ? 9000 : 2500,
+  );
+}
+
+/** Новая сессия в отдельном worktree: своя ветка и папка рядом с репозиторием. */
+function createGroupWorktree(cwd: string): void {
+  if (worktreeNotice.value && !worktreeNotice.value.error) return;
+  showWorktreeNotice("Создаю worktree…");
+  closeDrawer();
+  void createWorktreeSession(cwd)
+    .then(() => showWorktreeNotice(null))
+    .catch((error: unknown) => showWorktreeNotice(describeError(error), true));
 }
 
 // На телефоне панель - шторка поверх сессии: выбор закрывает ее сразу.
@@ -281,7 +342,9 @@ const panelElement = ref<HTMLElement | null>(null);
 function visibleRows(): HTMLElement[] {
   const panel = panelElement.value;
   if (!panel) return [];
-  return Array.from(panel.querySelectorAll<HTMLElement>(".group-header, .session-open"));
+  return Array.from(panel.querySelectorAll<HTMLElement>(".group-header, .session-open")).filter(
+    (row) => !row.closest(".group-fold-leave-active"),
+  );
 }
 
 function focusRow(row: HTMLElement | undefined): void {
@@ -424,17 +487,29 @@ function onKeydown(event: KeyboardEvent): void {
       <span class="sidebar-title">Сессии</span>
       <div class="sidebar-header-actions">
         <button
+          ref="filterButton"
+          class="sidebar-filter-toggle"
+          :class="{ active: filterOpen }"
+          v-tooltip="'Поиск по сессиям'"
+          aria-label="Поиск по сессиям"
+          :aria-expanded="filterOpen"
+          aria-controls="sidebar-filter"
+          @click="toggleFilter"
+        >
+          <Icon name="filter" :size="14" />
+        </button>
+        <button
           class="sidebar-search"
-          title="Перейти к сессии (Ctrl+P)"
+          v-tooltip="'Перейти к сессии (Ctrl+P)'"
           aria-label="Перейти к сессии"
-          @click="openQuickSwitcher"
+          @click="openQuickSwitcher()"
         >
           <Icon name="search" :size="14" />
         </button>
         <button
           v-if="compactViewport"
           class="sidebar-settings"
-          title="Настройки"
+          v-tooltip="'Настройки'"
           @click="openSettings"
         >
           <Icon name="settings" :size="14" />
@@ -443,7 +518,7 @@ function onKeydown(event: KeyboardEvent): void {
           class="refresh"
           :class="{ spinning: sessionsRefreshing }"
           :disabled="sessionsRefreshing"
-          title="Обновить список"
+          v-tooltip="'Обновить список'"
           @click="refreshRecentSessions"
         >
           <Icon name="refresh" :size="14" />
@@ -451,23 +526,31 @@ function onKeydown(event: KeyboardEvent): void {
         <button
           v-if="compactViewport"
           class="sidebar-close"
-          title="Закрыть панель"
+          v-tooltip="'Закрыть панель'"
           @click="closeDrawer"
         >
           <Icon name="x" :size="15" />
         </button>
       </div>
     </div>
+    <p
+      v-if="worktreeNotice"
+      class="sidebar-worktree-notice"
+      :class="{ error: worktreeNotice.error }"
+      role="status"
+    >
+      {{ worktreeNotice.text }}
+    </p>
     <div
       v-if="sessionsRefreshError"
       class="sidebar-error"
       role="status"
-      :title="sessionsRefreshError"
+      v-tooltip="sessionsRefreshError"
     >
       <span>Не удалось обновить список</span>
       <button class="sidebar-retry" @click="refreshRecentSessions">Повторить</button>
     </div>
-    <div v-if="showFilter" class="sidebar-filter">
+    <div v-if="filterOpen" id="sidebar-filter" class="sidebar-filter">
       <input
         ref="filterInput"
         v-model="filterQuery"
@@ -479,7 +562,7 @@ function onKeydown(event: KeyboardEvent): void {
       <button
         v-if="filterActive"
         class="sidebar-filter-clear"
-        title="Очистить поиск (Esc)"
+        v-tooltip="'Очистить поиск (Esc)'"
         aria-label="Очистить поиск"
         @click="clearFilter"
       >
@@ -491,7 +574,7 @@ function onKeydown(event: KeyboardEvent): void {
         <div class="group-row" :class="{ 'no-explorer': !canOpenExplorer }">
           <button
             class="group-header"
-            :title="group.cwd"
+            v-tooltip="group.cwd"
             :aria-expanded="isGroupVisibleExpanded(group.cwd)"
             @click="toggleGroup(group.cwd, $event)"
           >
@@ -506,88 +589,108 @@ function onKeydown(event: KeyboardEvent): void {
               v-if="groupAlert(group.cwd)"
               class="group-alert"
               :class="groupAlert(group.cwd)"
-              :title="groupAlertTitle(group.cwd)"
+              v-tooltip="groupAlertTitle(group.cwd)"
             />
             <span class="group-count">{{ group.sessions.length }}</span>
           </button>
           <button
+            class="group-preset"
+            v-tooltip="'Пресет папки: модель, режим, автопилот и стартовый промпт'"
+            aria-label="Пресет папки"
+            @click.stop="openGroupPreset(group.cwd)"
+          >
+            <Icon name="sliders" :size="14" />
+          </button>
+          <button
             class="group-new"
-            title="Новая сессия в этой папке"
+            v-tooltip="'Новая сессия в этой папке'"
             @click.stop="createGroupSession(group.cwd)"
           >
             <Icon name="plus" :size="14" />
           </button>
           <button
+            class="group-worktree"
+            v-tooltip="'Новая сессия в worktree: своя ветка и папка, две сессии не мешают друг другу'"
+            aria-label="Новая сессия в worktree"
+            @click.stop="createGroupWorktree(group.cwd)"
+          >
+            <Icon name="gitBranch" :size="14" />
+          </button>
+          <button
             v-if="canOpenExplorer"
             class="group-open"
-            title="Открыть папку в проводнике"
+            v-tooltip="'Открыть папку в проводнике'"
             @click.stop="openGroupFolder(group.cwd)"
           >
             <Icon name="folderOpen" :size="14" />
           </button>
         </div>
-        <template v-if="isGroupVisibleExpanded(group.cwd)">
-          <div
-            v-for="session in group.sessions"
-            :key="session.id"
-            class="session-item"
-            :class="{ open: isOpen(session) }"
-          >
-            <input
-              v-if="editingId === session.id"
-              :ref="captureRenameInput"
-              v-model="draftTitle"
-              class="session-rename-input"
-              @keydown.enter.prevent="commitRename"
-              @keydown.esc.prevent="cancelRename"
-              @mousedown="onRenameMouseDown"
-              @blur="commitRename"
-            />
-            <template v-else>
-              <button
-                class="session-open"
-                :title="`${sessionDisplayTitle(session.id, session.title)} · Открыть сессию (двойной клик - переименовать)`"
-                @click="openFromList(session)"
-                @dblclick="beginRename(session)"
+        <Transition name="group-fold">
+          <div v-if="isGroupVisibleExpanded(group.cwd)" class="group-sessions">
+            <div class="group-sessions-inner">
+              <div
+                v-for="session in group.sessions"
+                :key="session.id"
+                class="session-item"
+                :class="{ open: isOpen(session) }"
               >
-                <span class="session-title-line">
-                  <span
-                    v-if="sessionStatus(session)"
-                    class="session-dot"
-                    :class="sessionStatus(session)"
-                  />
-                  <span class="session-title">{{ sessionDisplayTitle(session.id, session.title) }}</span>
-                  <span
-                    v-if="hasComposerDraft(session.id)"
-                    class="session-draft"
-                    role="img"
-                    aria-label="Есть неотправленный черновик"
-                    title="Есть неотправленный черновик"
+                <input
+                  v-if="editingId === session.id"
+                  :ref="captureRenameInput"
+                  v-model="draftTitle"
+                  class="session-rename-input"
+                  @keydown.enter.prevent="commitRename"
+                  @keydown.esc.prevent="cancelRename"
+                  @mousedown="onRenameMouseDown"
+                  @blur="commitRename"
+                />
+                <template v-else>
+                  <button
+                    class="session-open"
+                    v-tooltip="`${sessionDisplayTitle(session.id, session.title)} · Открыть сессию (двойной клик - переименовать)`"
+                    @click="openFromList(session)"
+                    @dblclick="beginRename(session)"
                   >
-                    <Icon name="pencil" :size="11" />
-                  </span>
-                </span>
-                <span class="session-meta" :title="fullDate(session.lastUpdatedMs)">{{ formattedDate(session.lastUpdatedMs) }}</span>
-              </button>
-              <button
-                class="session-rename"
-                title="Переименовать сессию (F2)"
-                aria-keyshortcuts="F2"
-                @click.stop="beginRename(session)"
-              >
-                <Icon name="pencil" :size="14" />
-              </button>
-              <button
-                class="session-delete"
-                title="Удалить сессию с диска (Delete)"
-                aria-keyshortcuts="Delete"
-                @click.stop="pendingDelete = session"
-              >
-                <Icon name="trash" :size="14" />
-              </button>
-            </template>
+                    <span class="session-title-line">
+                      <span
+                        v-if="sessionStatus(session)"
+                        class="session-dot"
+                        :class="sessionStatus(session)"
+                      />
+                      <span class="session-title">{{ sessionDisplayTitle(session.id, session.title) }}</span>
+                      <span
+                        v-if="hasComposerDraft(session.id)"
+                        class="session-draft"
+                        role="img"
+                        aria-label="Есть неотправленный черновик"
+                        v-tooltip="'Есть неотправленный черновик'"
+                      >
+                        <Icon name="pencil" :size="11" />
+                      </span>
+                    </span>
+                    <span class="session-meta" v-tooltip="fullDate(session.lastUpdatedMs)">{{ formattedDate(session.lastUpdatedMs) }}</span>
+                  </button>
+                  <button
+                    class="session-rename"
+                    v-tooltip="'Переименовать сессию (F2)'"
+                    aria-keyshortcuts="F2"
+                    @click.stop="beginRename(session)"
+                  >
+                    <Icon name="pencil" :size="14" />
+                  </button>
+                  <button
+                    class="session-delete"
+                    v-tooltip="'Удалить сессию с диска (Delete)'"
+                    aria-keyshortcuts="Delete"
+                    @click.stop="pendingDelete = session"
+                  >
+                    <Icon name="trash" :size="14" />
+                  </button>
+                </template>
+              </div>
+            </div>
           </div>
-        </template>
+        </Transition>
       </section>
       <p v-if="groups.length === 0" class="sidebar-empty">
         {{ filterQuery.trim() ? "Ничего не найдено." : "Последних сессий пока нет: создайте новую кнопкой «+»." }}
@@ -623,6 +726,25 @@ function onKeydown(event: KeyboardEvent): void {
   border-bottom: 1px solid var(--border);
 }
 
+/* Ход создания worktree и его ошибка: короткая строка под шапкой панели. */
+.sidebar-worktree-notice {
+  margin: 6px 8px 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-high);
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.sidebar-worktree-notice.error {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--text);
+}
+
 /* Подпись панели: спокойный обычный регистр с нейтральной точкой-маркером.
    Точка серая и без свечения: синяя мимикрировала под статус working. */
 .sidebar-title {
@@ -644,7 +766,8 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 .refresh,
-.sidebar-search {
+.sidebar-search,
+.sidebar-filter-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -662,14 +785,22 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 .refresh:hover:not(:disabled),
-.sidebar-search:hover {
+.sidebar-search:hover,
+.sidebar-filter-toggle:hover {
   color: var(--text);
   background: var(--hover-strong);
 }
 
 .refresh:not(:disabled):active,
-.sidebar-search:active {
+.sidebar-search:active,
+.sidebar-filter-toggle:active {
   transform: scale(0.9);
+}
+
+/* Открытый поиск по списку подсвечен, как активный переключатель. */
+.sidebar-filter-toggle.active {
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .sidebar-header-actions {
@@ -818,7 +949,35 @@ function onKeydown(event: KeyboardEvent): void {
 .group {
   display: flex;
   flex-direction: column;
+}
+
+/* Список сессий папки: строка сетки едет от 0fr к высоте содержимого,
+   поэтому папка раскрывается и сворачивается плавно, без прыжка вёрстки. */
+.group-sessions {
+  display: grid;
+  grid-template-rows: 1fr;
+}
+
+.group-sessions-inner {
+  display: flex;
+  flex-direction: column;
   gap: 2px;
+  min-height: 0;
+  overflow: hidden;
+  padding-top: 2px;
+}
+
+.group-fold-enter-active,
+.group-fold-leave-active {
+  transition:
+    grid-template-rows 0.22s cubic-bezier(0.2, 0.9, 0.3, 1),
+    opacity 0.16s ease;
+}
+
+.group-fold-enter-from,
+.group-fold-leave-to {
+  grid-template-rows: 0fr;
+  opacity: 0;
 }
 
 .group + .group {
@@ -855,16 +1014,22 @@ function onKeydown(event: KeyboardEvent): void {
    новой сессии и проводника: счетчик сдвигается вместе с текстом, не
    наезжая на название папки. */
 .group-row:hover .group-header,
+.group-row:has(.group-preset:focus-visible) .group-header,
 .group-row:has(.group-new:focus-visible) .group-header,
+.group-row:has(.group-worktree:focus-visible) .group-header,
 .group-row:has(.group-open:focus-visible) .group-header {
-  padding-right: 58px;
+  padding-right: 114px;
 }
 
 .group-row.no-explorer:hover .group-header,
-.group-row.no-explorer:has(.group-new:focus-visible) .group-header {
-  padding-right: 34px;
+.group-row.no-explorer:has(.group-preset:focus-visible) .group-header,
+.group-row.no-explorer:has(.group-new:focus-visible) .group-header,
+.group-row.no-explorer:has(.group-worktree:focus-visible) .group-header {
+  padding-right: 88px;
 }
+.group-preset,
 .group-new,
+.group-worktree,
 .group-open {
   position: absolute;
   top: 50%;
@@ -889,24 +1054,46 @@ function onKeydown(event: KeyboardEvent): void {
   right: 32px;
 }
 
+.group-worktree {
+  right: 60px;
+}
+
+.group-preset {
+  right: 88px;
+}
+
+.group-row:hover .group-preset,
 .group-row:hover .group-new,
+.group-row:hover .group-worktree,
 .group-row:hover .group-open,
+.group-row:has(.group-preset:focus-visible) .group-preset,
 .group-row:has(.group-new:focus-visible) .group-new,
+.group-row:has(.group-worktree:focus-visible) .group-worktree,
 .group-row:has(.group-open:focus-visible) .group-open {
   opacity: 1;
   pointer-events: auto;
   transform: translateY(-50%) scale(1);
 }
 
+.group-preset:hover,
 .group-new:hover,
+.group-worktree:hover,
 .group-open:hover {
   color: var(--text);
   background: var(--hover-strong);
 }
 
-/* Без кнопки проводника (браузер) новая сессия встает к самому краю. */
+/* Без кнопки проводника (браузер) кнопки сдвигаются к самому краю. */
 .group-row.no-explorer .group-new {
   right: 4px;
+}
+
+.group-row.no-explorer .group-worktree {
+  right: 32px;
+}
+
+.group-row.no-explorer .group-preset {
+  right: 60px;
 }
 
 .group-header:hover {
@@ -1162,6 +1349,12 @@ function onKeydown(event: KeyboardEvent): void {
     height: 17px;
   }
 
+  /* На телефоне шапка и без того тесная: фильтр списка открывается
+     быстрым переходом из кнопки поиска. */
+  .sidebar-filter-toggle {
+    display: none;
+  }
+
   .sidebar-settings,
   .sidebar-close {
     justify-content: center;
@@ -1207,7 +1400,7 @@ function onKeydown(event: KeyboardEvent): void {
   .group-header {
     min-height: 44px;
     gap: 8px;
-    padding: 8px 96px 8px 8px;
+    padding: 8px 140px 8px 8px;
     font-size: 15px;
   }
 
@@ -1219,7 +1412,14 @@ function onKeydown(event: KeyboardEvent): void {
     line-height: 20px;
   }
 
-  /* На тач-экране кнопки папки видны всегда, без наведения; мишень 42x42. */
+  /* На тач-экране кнопки папки видны всегда, без наведения; мишень 42x42.
+     Worktree на телефоне создается из окна новой сессии: четыре кнопки в
+     строке папки не помещаются. */
+  .group-worktree {
+    display: none;
+  }
+
+  .group-preset,
   .group-new,
   .group-open {
     padding: 13px;
@@ -1236,25 +1436,36 @@ function onKeydown(event: KeyboardEvent): void {
     right: 46px;
   }
 
+  .group-preset {
+    right: 90px;
+  }
+
   .group-row.no-explorer .group-new {
     right: 2px;
   }
 
+  .group-row.no-explorer .group-preset {
+    right: 46px;
+  }
+
   .group-row.no-explorer .group-header {
-    padding-right: 50px;
+    padding-right: 94px;
   }
 
   .group-row:hover .group-header,
+  .group-row:has(.group-preset:focus-visible) .group-header,
   .group-row:has(.group-new:focus-visible) .group-header,
   .group-row:has(.group-open:focus-visible) .group-header {
-    padding-right: 96px;
+    padding-right: 140px;
   }
 
   .group-row.no-explorer:hover .group-header,
+  .group-row.no-explorer:has(.group-preset:focus-visible) .group-header,
   .group-row.no-explorer:has(.group-new:focus-visible) .group-header {
-    padding-right: 50px;
+    padding-right: 94px;
   }
 
+  .group-preset svg,
   .group-new svg,
   .group-open svg {
     width: 16px;
@@ -1307,6 +1518,7 @@ function onKeydown(event: KeyboardEvent): void {
 @media (prefers-reduced-motion: reduce) {
   .refresh:not(:disabled):active,
   .sidebar-search:active,
+  .sidebar-filter-toggle:active,
   .sidebar-settings:active,
   .sidebar-close:active,
   .sidebar-retry:active,
@@ -1317,6 +1529,11 @@ function onKeydown(event: KeyboardEvent): void {
 
   .refresh.spinning svg {
     animation: none;
+  }
+
+  .group-fold-enter-active,
+  .group-fold-leave-active {
+    transition: none;
   }
 }
 </style>

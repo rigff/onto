@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 
 import { useDiagramViewport } from "../../lib/composables/useDiagramViewport";
 import { useFocusTrap } from "../../lib/composables/useFocusTrap";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 // Компонент живет постоянно, а показом управляет src: так у просмотрщика
 // есть и появление, и полноценное исчезновение, а не мгновенное удаление.
@@ -104,11 +105,11 @@ onBeforeUnmount(() => bindKeydown(false));
             <span class="viewer-label">Изображение</span>
             <span v-if="isGallery" class="viewer-counter">{{ activeIndex + 1 }} из {{ images.length }}</span>
             <span class="viewer-spacer" />
-            <button class="icon-button" title="Уменьшить (-)" @click="zoomBy(1 / 1.25)">-</button>
+            <button class="icon-button" v-tooltip="'Уменьшить (-)'" @click="zoomBy(1 / 1.25)">-</button>
             <span class="viewer-zoom">{{ Math.round(scale * 100) }}%</span>
-            <button class="icon-button" title="Увеличить (+)" @click="zoomBy(1.25)">+</button>
-            <button class="bar-button" title="Сбросить масштаб (0)" @click="resetView">Сброс</button>
-            <button class="bar-button" title="Закрыть (Esc)" @click="close">Закрыть</button>
+            <button class="icon-button" v-tooltip="'Увеличить (+)'" @click="zoomBy(1.25)">+</button>
+            <button class="bar-button" v-tooltip="'Сбросить масштаб (0)'" @click="resetView">Сброс</button>
+            <button class="bar-button" v-tooltip="'Закрыть (Esc)'" @click="close">Закрыть</button>
           </div>
           <div
             ref="viewportElement"
@@ -124,7 +125,7 @@ onBeforeUnmount(() => bindKeydown(false));
             <button
               v-if="isGallery"
               class="viewer-nav prev"
-              title="Предыдущее изображение (←)"
+              v-tooltip="'Предыдущее изображение (←)'"
               aria-label="Предыдущее изображение"
               @pointerdown.stop
               @click="stepImage(-1)"
@@ -134,7 +135,7 @@ onBeforeUnmount(() => bindKeydown(false));
             <button
               v-if="isGallery"
               class="viewer-nav next"
-              title="Следующее изображение (→)"
+              v-tooltip="'Следующее изображение (→)'"
               aria-label="Следующее изображение"
               @pointerdown.stop
               @click="stepImage(1)"

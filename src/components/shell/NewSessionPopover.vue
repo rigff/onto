@@ -2,8 +2,15 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { open } from "@tauri-apps/plugin-dialog";
 
+import { describeError } from "../../lib/api/call";
 import { isTauri } from "../../lib/api/transport";
 import { useFocusTrap } from "../../lib/composables/useFocusTrap";
+import {
+  folderPresetDialogCwd,
+  folderPresetFor,
+  folderPresetSummary,
+  openFolderPresetDialog,
+} from "../../lib/modules/folder-presets";
 import { loadHomeDir } from "../../lib/modules/home-dir";
 import { registerOverlay } from "../../lib/modules/overlay-stack";
 import {
@@ -13,16 +20,28 @@ import {
   recentSessions,
 } from "../../lib/modules/session-manager";
 import { focusComposer } from "../../lib/modules/ui-focus";
+import { createWorktree } from "../../lib/modules/worktrees";
+import Icon from "../ui/Icon.vue";
 import DirectoryPickerDialog from "./DirectoryPickerDialog.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const cwd = ref(localStorage.getItem(LAST_NEW_SESSION_CWD_KEY) ?? "");
+const preset = computed(() => folderPresetFor(cwd.value));
+const presetSummary = computed(() => folderPresetSummary(preset.value));
+const autopilotReady = computed(
+  () => preset.value?.autopilotEnabled === true && Boolean(preset.value?.starterPrompt?.trim()),
+);
 /** Диалог выбора папки в браузере: список каталогов отдает сервер. */
 const pickerOpen = ref(false);
 const inputElement = ref<HTMLInputElement | null>(null);
 const popoverElement = ref<HTMLElement | null>(null);
 // Поповер перекрывает фон модальной шторкой: Tab ходит по его полям и
-// кнопкам, а после закрытия фокус возвращается на кнопку «+».
-useFocusTrap(popoverElement, { initialSelector: ".cwd-input" });
+// кнопкам, а после закрытия фокус возвращается на кнопку «+». Пока открыт
+// диалог пресета, трап поповера уступает ему фокус.
+useFocusTrap(popoverElement, {
+  initialSelector: ".cwd-input",
+  active: computed(() => folderPresetDialogCwd.value === null),
+});
 /** Позиция считается от кнопки «+»: поповер раскрывается под ней, а не у
  *  правого края окна. */
 const position = ref<{ top: string; left: string }>({ top: "44px", left: "12px" });
@@ -83,12 +102,36 @@ function applyPickedPath(path: string): void {
   pickerOpen.value = false;
 }
 
+/** Создать сессию в новом worktree: своя ветка и папка у репозитория. */
+const worktreeMode = ref(false);
+const creating = ref(false);
+const createError = ref<string | null>(null);
+const createLabel = computed(() => {
+  if (creating.value) return worktreeMode.value ? "Создаю worktree…" : "Создаю…";
+  if (worktreeMode.value) return "Создать в worktree";
+  return autopilotReady.value ? "Запустить автопилот" : "Создать";
+});
+
 async function create(): Promise<void> {
   const trimmed = cwd.value.trim();
-  if (!trimmed) return;
-  await createSession(trimmed);
-  // Сразу можно печатать первое сообщение, не кликая в поле ввода.
-  focusComposer();
+  if (!trimmed || creating.value) return;
+  creating.value = true;
+  createError.value = null;
+  try {
+    const target = worktreeMode.value ? (await createWorktree(trimmed)).path : trimmed;
+    await createSession(target, worktreeMode.value ? { presetFrom: trimmed } : undefined);
+    // Сразу можно печатать первое сообщение, не кликая в поле ввода.
+    focusComposer();
+  } catch (caught) {
+    createError.value = describeError(caught);
+  } finally {
+    creating.value = false;
+  }
+}
+
+function openPreset(): void {
+  const trimmed = cwd.value.trim();
+  if (trimmed) openFolderPresetDialog(trimmed);
 }
 </script>
 
@@ -109,22 +152,48 @@ async function create(): Promise<void> {
           aria-label="Рабочий каталог"
           @keydown.enter="create"
         />
-        <button class="browse" title="Выбрать папку" @click="pickFolder">Обзор</button>
+        <button class="browse" v-tooltip="'Выбрать папку'" @click="pickFolder">Обзор</button>
       </div>
       <div v-if="recentCwds.length > 0" class="recent">
         <button
           v-for="path in recentCwds"
           :key="path"
           class="recent-item"
-          :title="path"
+          v-tooltip="path"
           @click="cwd = path"
         >
           {{ path }}
         </button>
       </div>
+      <div class="preset-block">
+        <div class="preset-row">
+          <span class="preset-info">
+            <span class="preset-label">Пресет папки</span>
+            <span class="preset-summary" :class="{ empty: !presetSummary }">
+              {{ presetSummary ?? "не задан" }}
+            </span>
+          </span>
+          <button class="preset-edit" :disabled="!cwd.trim()" @click="openPreset">
+            <Icon class="row-icon" name="sliders" :size="12" />
+            <span>Настроить…</span>
+          </button>
+        </div>
+      </div>
+      <label class="worktree-option">
+        <input v-model="worktreeMode" type="checkbox" :disabled="creating" />
+        <span class="worktree-option-text">
+          <span class="worktree-option-title">В новом worktree</span>
+          <span class="worktree-option-hint">
+            Своя ветка и папка рядом с репозиторием: две сессии в одной папке не конфликтуют
+          </span>
+        </span>
+      </label>
+      <p v-if="createError" class="create-error" role="alert">{{ createError }}</p>
       <div class="actions">
         <button class="cancel" @click="close">Отмена</button>
-        <button class="create" :disabled="!cwd.trim()" @click="create">Создать</button>
+        <button class="create" :disabled="!cwd.trim() || creating" @click="create">
+          {{ createLabel }}
+        </button>
       </div>
       <Transition name="overlay-dialog">
         <DirectoryPickerDialog
@@ -229,6 +298,73 @@ async function create(): Promise<void> {
   color: var(--text);
 }
 
+.preset-block {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.preset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.preset-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.preset-label {
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.preset-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.preset-summary.empty {
+  color: var(--text-faint);
+}
+
+.preset-edit {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 4px;
+  padding: 4px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 12px;
+  transition:
+    color 0.12s ease,
+    background-color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.preset-edit:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--hover);
+  border-color: var(--border-strong);
+}
+
+.preset-edit:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .actions {
   display: flex;
   justify-content: flex-end;
@@ -242,6 +378,51 @@ async function create(): Promise<void> {
   border: 1px solid var(--border);
   border-radius: 6px;
   color: var(--text-dim);
+}
+
+.worktree-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.worktree-option input {
+  width: 15px;
+  height: 15px;
+  margin: 1px 0 0;
+  accent-color: var(--accent);
+}
+
+.worktree-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.worktree-option-title {
+  color: var(--text);
+  font-size: 13px;
+}
+
+.worktree-option-hint {
+  color: var(--text-faint);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.create-error {
+  margin: 6px 0 0;
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.4;
+  word-break: break-word;
 }
 
 .create {
@@ -261,6 +442,8 @@ async function create(): Promise<void> {
   .popover {
     padding: 16px;
     border-radius: 16px;
+    /* Редактор пресета делает окно высоким: снизу оставляем воздух под палец. */
+    max-height: calc(100% - 72px);
   }
 
   .popover-title {
@@ -299,6 +482,21 @@ async function create(): Promise<void> {
     font-size: 13px;
   }
 
+  .preset-label {
+    font-size: 13px;
+  }
+
+  .preset-summary {
+    font-size: 13px;
+  }
+
+  .preset-edit {
+    min-height: 42px;
+    padding: 9px 12px;
+    font-size: 13px;
+    border-radius: 10px;
+  }
+
   .actions {
     gap: 10px;
     margin-top: 14px;
@@ -310,6 +508,16 @@ async function create(): Promise<void> {
     padding: 10px 18px;
     font-size: 15px;
     border-radius: 10px;
+  }
+
+  .worktree-option {
+    min-height: 42px;
+    padding: 8px 10px;
+  }
+
+  .worktree-option input {
+    width: 18px;
+    height: 18px;
   }
 }
 </style>

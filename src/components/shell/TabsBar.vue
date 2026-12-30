@@ -17,9 +17,11 @@ import {
   settingsTabOpen,
 } from "../../lib/modules/settings-tab";
 import Icon from "../ui/Icon.vue";
+import AttentionInbox from "./AttentionInbox.vue";
 import RemoteClientsBadge from "./RemoteClientsBadge.vue";
 import SettingsTabItem from "./SettingsTabItem.vue";
 import TabItem from "./TabItem.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const { sidebarVisible, toggle: toggleSidebar, closeDrawer } = useSidebarVisibility();
 
@@ -102,7 +104,7 @@ onBeforeUnmount(() => {
   <header class="tabs-bar" @dblclick="onTabsBarDblClick">
     <button
       class="sidebar-toggle"
-      :title="sidebarVisible ? 'Скрыть панель сессий (Ctrl+B)' : 'Показать панель сессий (Ctrl+B)'"
+      v-tooltip="sidebarVisible ? 'Скрыть панель сессий (Ctrl+B)' : 'Показать панель сессий (Ctrl+B)'"
       @click="toggleSidebar"
     >
       <Icon name="panelLeft" :size="15" />
@@ -121,7 +123,7 @@ onBeforeUnmount(() => {
     </div>
     <button
       class="new-tab"
-      :title="isTauri() ? 'Новая сессия (Ctrl+N)' : 'Новая сессия'"
+      v-tooltip="isTauri() ? 'Новая сессия (Ctrl+N)' : 'Новая сессия'"
       :aria-keyshortcuts="isTauri() ? 'Control+N' : undefined"
       :aria-expanded="newSessionDialogOpen"
       aria-haspopup="dialog"
@@ -132,11 +134,12 @@ onBeforeUnmount(() => {
     <button
       class="settings-toggle"
       :class="{ active: settingsTabActive }"
-      title="Настройки (Ctrl+,)"
+      v-tooltip="'Настройки (Ctrl+,)'"
       @click="openSettingsTab"
     >
       <Icon name="settings" :size="15" />
     </button>
+    <AttentionInbox />
     <RemoteClientsBadge />
   </header>
 </template>
@@ -228,8 +231,9 @@ onBeforeUnmount(() => {
   transform: scale(0.94);
 }
 
-/* Индикатор подключений стоит справа от шестеренки, если он виден. */
-.settings-toggle + :deep(.remote-clients) {
+/* Индикатор подключений стоит справа от шестеренки (или inbox внимания). */
+.settings-toggle + :deep(.remote-clients),
+.attention-wrap + :deep(.remote-clients) {
   margin-left: 4px;
 }
 

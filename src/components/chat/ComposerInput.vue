@@ -2,6 +2,7 @@
 import { computed, ref } from "vue";
 
 import { useComposerResize } from "../../lib/composables/useComposerResize";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{
   placeholder: string;
@@ -79,7 +80,7 @@ defineExpose({ caretPosition, focusAt });
       aria-valuemin="56"
       :aria-valuemax="composerMaxHeight || undefined"
       tabindex="0"
-      title="Потяните вверх или стрелками измените высоту поля; двойной клик - обычная"
+      v-tooltip="'Потяните вверх или стрелками измените высоту поля; двойной клик - обычная'"
       @pointerdown.prevent="startResize"
       @dblclick="resetHeight"
       @keydown="onHandleKeydown"
@@ -139,7 +140,7 @@ defineExpose({ caretPosition, focusAt });
   width: 100%;
   resize: none;
   min-height: 56px;
-  max-height: 50vh;
+  max-height: calc(var(--viewport-h, 100vh) * 50 / 100);
   padding: 10px 12px;
   background: var(--bg);
   border: 1px solid var(--border);
@@ -196,7 +197,7 @@ defineExpose({ caretPosition, focusAt });
        над композером на телефоне получает больше высоты. */
     field-sizing: content;
     /* Длинное письмо прокручивается внутри поля и не съедает ленту. */
-    max-height: 30vh;
+    max-height: calc(var(--viewport-h, 100vh) * 30 / 100);
   }
 
   .input-wrap.shell-mode .input {

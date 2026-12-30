@@ -7,6 +7,7 @@ import { formatCount } from "../../lib/modules/format-count";
 import { formatClock, formatDuration } from "../../lib/modules/timestamps";
 import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ message: DisplayMessage }>();
 
@@ -68,15 +69,19 @@ watch(
         <span class="thinking-duration">{{ formatDuration(message.durationMs) }}</span>
       </template>
     </button>
-    <template v-if="expanded">
-      <p v-if="details.length > 0" class="thinking-details">
-        <template v-for="(detail, index) in details" :key="detail.key">
-          <span v-if="index > 0" class="thinking-sep" aria-hidden="true"> · </span>
-          <span :title="detail.title">{{ detail.text }}</span>
-        </template>
-      </p>
-      <pre ref="textElement" class="thinking-text">{{ message.text }}</pre>
-    </template>
+    <Transition name="fold">
+      <div v-if="expanded" class="thinking-fold fold">
+        <div class="fold-inner">
+          <p v-if="details.length > 0" class="thinking-details">
+            <template v-for="(detail, index) in details" :key="detail.key">
+              <span v-if="index > 0" class="thinking-sep" aria-hidden="true"> · </span>
+              <span v-tooltip="detail.title">{{ detail.text }}</span>
+            </template>
+          </p>
+          <pre ref="textElement" class="thinking-text">{{ message.text }}</pre>
+        </div>
+      </div>
+    </Transition>
   </div>
 </template>
 

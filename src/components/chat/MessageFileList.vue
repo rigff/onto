@@ -163,11 +163,20 @@ function clearSelection(): void {
   clearSelectedKeys(props.messageId);
 }
 
-const { copiedKey, notice, showNotice, copySinglePath, copySelectedFiles, copySelectedPaths, revealFolder, openOnHost } =
-  useMessageFileActions({
-    canReveal,
-    selectedPaths: () => selectedFiles.value.map((file) => file.absolutePath || file.path),
-  });
+const {
+  copiedKey,
+  notice,
+  showNotice,
+  copySinglePath,
+  copySelectedFiles,
+  copySelectedPaths,
+  revealFolder,
+  openOnHost,
+  openInEditor,
+} = useMessageFileActions({
+  canReveal,
+  selectedPaths: () => selectedFiles.value.map((file) => file.absolutePath || file.path),
+});
 
 let unregisterBlock: (() => void) | undefined;
 onMounted(() => {
@@ -226,6 +235,7 @@ onBeforeUnmount(() => {
             @copy-path="copySinglePath(file)"
             @reveal="revealFolder(file)"
             @open="openOnHost(file)"
+            @open-editor="openInEditor(file)"
           />
         </ul>
         <p v-else class="files-empty">В этом источнике файлов нет.</p>

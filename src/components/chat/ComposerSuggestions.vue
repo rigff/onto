@@ -2,6 +2,7 @@
 import { nextTick, ref, watch } from "vue";
 
 import type { CommandSuggestion } from "../../lib/modules/slash-commands";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{
   /** Набранный текст: по нему подсвечивается совпавшая часть команды. */
@@ -52,7 +53,7 @@ watch(
           <span
             v-if="command.description"
             class="suggestion-description"
-            :title="command.description"
+            v-tooltip="command.description"
           >
             {{ command.description }}
           </span>
@@ -156,7 +157,7 @@ watch(
 
 @media (max-width: 720px) {
   .suggestions {
-    max-height: 42vh;
+    max-height: calc(var(--viewport-h, 100vh) * 42 / 100);
     padding: 6px;
     border-radius: 12px;
   }

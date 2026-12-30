@@ -5,6 +5,7 @@ import { useDirectoryBrowser } from "../../lib/composables/useDirectoryBrowser";
 import { useFocusTrap } from "../../lib/composables/useFocusTrap";
 import { registerOverlay } from "../../lib/modules/overlay-stack";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ initialPath?: string }>();
 const emit = defineEmits<{ select: [path: string]; close: [] }>();
@@ -26,10 +27,10 @@ onBeforeUnmount(() => disposeOverlay?.());
   <div class="picker-backdrop" @click.self="emit('close')">
     <div ref="pickerElement" class="picker" role="dialog" aria-modal="true" aria-label="Выбор рабочей папки">
       <header class="picker-header">
-        <span class="picker-path" :title="listing?.path">{{ listing?.path ?? "..." }}</span>
+        <span class="picker-path" v-tooltip="listing?.path">{{ listing?.path ?? "..." }}</span>
         <button
           class="picker-icon"
-          title="На уровень вверх"
+          v-tooltip="'На уровень вверх'"
           :disabled="!listing?.parent || loading"
           @click="up"
         >

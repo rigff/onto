@@ -31,6 +31,44 @@ export function findTextRanges(container: HTMLElement, query: string, limit: num
   return ranges;
 }
 
+/**
+ * Диапазоны вхождений любого из слов запроса: переход из поиска по истории
+ * находит сообщение по всем словам, поэтому и подсветка должна идти по ним,
+ * а не по целой фразе.
+ */
+export function findTokenRanges(container: HTMLElement, tokens: string[], limit: number): Range[] {
+  const needles = tokens
+    .map((token) => token.trim().toLowerCase())
+    .filter((token) => token.length > 0);
+  if (needles.length === 0) return [];
+  const ranges: Range[] = [];
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode() && ranges.length < limit) {
+    const node = walker.currentNode as Text;
+    const text = node.data.toLowerCase();
+    const found: Array<[number, number]> = [];
+    for (const needle of needles) {
+      let index = text.indexOf(needle);
+      while (index >= 0) {
+        found.push([index, index + needle.length]);
+        index = text.indexOf(needle, index + needle.length);
+      }
+    }
+    found.sort((left, right) => left[0] - right[0] || right[1] - left[1]);
+    let coveredTo = -1;
+    for (const [start, end] of found) {
+      if (ranges.length >= limit) break;
+      if (start < coveredTo) continue;
+      coveredTo = end;
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, end);
+      ranges.push(range);
+    }
+  }
+  return ranges;
+}
+
 /** Регистрирует все совпадения и текущее; без совпадений снимает подсветку. */
 export function applySearchHighlights(ranges: Range[], currentIndex: number): void {
   const highlights = highlightRegistry();

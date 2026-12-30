@@ -8,6 +8,7 @@ pub mod auth;
 pub mod config;
 pub mod events;
 pub mod models;
+pub mod quick;
 pub mod rpc;
 pub mod tls;
 
@@ -85,6 +86,8 @@ impl WebAccess {
             .subscribe(Arc::new(events::WsWorkspaceSink::new(Arc::clone(&ws_clients))));
         ctx.titles
             .subscribe(Arc::new(events::WsSessionTitlesSink::new(Arc::clone(&ws_clients))));
+        ctx.autonomy
+            .subscribe(Arc::new(events::WsAutonomySink::new(Arc::clone(&ws_clients))));
         Self {
             config: Arc::new(SharedWebConfig::load(config_path)),
             ws_clients,
@@ -219,6 +222,8 @@ impl WebAccess {
             .route("/api/auth/status", get(auth::status))
             .route("/api/auth/login", post(auth::login))
             .route("/api/auth/logout", post(auth::logout))
+            // Одноразовые кнопки из пуша: пропуск - случайный id действия.
+            .route("/api/quick/{id}", post(quick::handle))
             .merge(protected)
             .fallback(get(assets::serve))
             .layer(middleware::from_fn(assets::security_headers))

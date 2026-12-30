@@ -1,8 +1,20 @@
 import { computed, reactive, ref, watch } from "vue";
 
-import { isTauri, onEventSocketOpen, onSessionTitleChanged, onWorkspaceTabs, type SessionTitleChange } from "../api/transport";
-import { pruneComposerDrafts, removeComposerDraft } from "./composer-drafts";
-import { forgetClosedTab, rememberClosedTab, takeClosedTab } from "./closed-tabs";
+import { isTauri, onAutonomyState, onEventSocketOpen, onSessionTitleChanged, onWorkspaceTabs, type SessionTitleChange } from "../api/transport";
+import { autonomyControl, autonomyStart, autonomyState } from "../api/autonomy";
+import { autonomyOf, autonomyTransitionNotice, isAutonomyActive, isAutonomyContinueText, openAutopilotDialog, setAutonomyStates } from "./autonomy";
+import {
+  AUTONOMY_DEFAULT_DURATION_MINUTES,
+  clearSessionAutonomyOverrides,
+  globalAutonomySettings,
+  writeSessionAutonomyOverrides,
+  type AutonomyLaunchSettings,
+} from "./autonomy-settings";
+import { contextWindowForModel } from "./context-window";
+import { pruneComposerDrafts, removeComposerDraft, setComposerDraft } from "./composer-drafts";
+import { folderPresetFor, type FolderPreset } from "./folder-presets";
+import { forgetClosedTab, forgetClosedTabsInFolder, rememberClosedTab, takeClosedTab } from "./closed-tabs";
+import { isRemovedWorktreePath, normalizeFolderPath } from "./removed-worktrees";
 import { forgetChatScroll, pruneChatScrollPositions } from "./chat-scroll-memory";
 import { removeImageAttachments } from "../composables/useImageAttachments";
 import { pruneComposerHistory, removeComposerHistory, rememberSentMessage } from "./composer-history";
@@ -57,7 +69,7 @@ import {
   takeLegacyCustomTitles,
   UNTITLED_SESSION,
 } from "./session-titles";
-import type { ContextBreakdown, DisplayMessage, HistoryItem, SessionMeta, SessionTab } from "../types";
+import type { AutonomyState, ContextBreakdown, DisplayMessage, HistoryItem, SessionMeta, SessionTab } from "../types";
 import {
   describeTaskNotification,
   isApiErrorMessage,
@@ -85,9 +97,13 @@ import {
 import { formatContextReport, formatModelReport } from "./local-command-replies";
 import { orderCompactBlock } from "./compact-summary";
 import { mergeHistoryAndLive } from "./history-merge";
+import { captureTurnStartCheckpoint, linkSessionCheckpoints } from "./checkpoints";
+import { applyVerifyState, restoreVerifyCard } from "./verify-feed";
+import { specFor, specPromptText, withSpecSuffix } from "./session-spec";
 import { applyTaskToolResult, applyTaskToolUse } from "./task-tracker";
 import { loadHomeDir } from "./home-dir";
 import { isShellCommandInput, shellCommandOf, formatShellContext, parseBashHistoryMessage, type BashHistoryEntry } from "./shell-commands";
+import { clearMcpToggles, markMcpRestartApplied, mcpStartArgs } from "./capabilities";
 import {
   activateSettingsTab,
   deactivateSettingsTab,
@@ -113,6 +129,100 @@ export const activeTab = computed(
 );
 /** Вкладка, ждущая подтверждения включения режима "без подтверждений". */
 export const bypassConfirmTabId = ref<string | null>(null);
+
+/** Последний известный снимок автопилота: по нему ловим переходы статусов. */
+let previousAutonomy = new Map<string, AutonomyState>();
+/** Событие автопилота уже пришло: начальный снимок с сервера не применяем. */
+let autonomyEventsSeen = false;
+/** Прежний режим разрешений сессии: возвращается после паузы/финиша. */
+const autopilotPreviousModes = new Map<string, string>();
+
+function handleAutonomySnapshot(states: AutonomyState[]): void {
+  autonomyEventsSeen = true;
+  applyAutonomySnapshot(states);
+}
+
+/** Применяет снимок автопилота так же, как событие с бэкенда (для проверок). */
+export function applyAutonomyStates(states: AutonomyState[]): void {
+  handleAutonomySnapshot(states);
+}
+
+/** Снимок автопилота с бэкенда: уведомления о переходах в ленту и состояние. */
+function applyAutonomySnapshot(states: AutonomyState[]): void {
+  const next = new Map(states.map((state) => [state.sessionId, state]));
+  for (const [sessionId, previous] of previousAutonomy) {
+    const current = next.get(sessionId);
+    const notice = autonomyTransitionNotice(previous, current, sessionId);
+    if (notice) pushAutonomyNotice(sessionId, notice);
+    const leftActive = previous.status === "active" && (!current || current.status !== "active");
+    const returnedActive = previous.status !== "active" && current?.status === "active";
+    if (leftActive) {
+      void restoreAutopilotMode(sessionId);
+      if (!current) autopilotPreviousModes.delete(sessionId);
+    }
+    if (returnedActive) void enableBypassForAutopilot(sessionId);
+  }
+  previousAutonomy = next;
+  setAutonomyStates(states);
+  for (const state of states) {
+    const tab = tabs.find((candidate) => candidate.id === state.sessionId);
+    if (tab) applyVerifyState(tab, state);
+  }
+}
+
+/** После паузы или окончания автопилота сессия возвращается в прежний режим. */
+async function restoreAutopilotMode(sessionId: string): Promise<void> {
+  const previous = autopilotPreviousModes.get(sessionId);
+  if (!previous || previous === "bypassPermissions") return;
+  const tab = tabs.find((candidate) => candidate.id === sessionId);
+  if (!tab || !tab.running || tab.permissionMode !== "bypassPermissions") return;
+  const before = tab.permissionMode;
+  tab.pendingPermissionMode = { mode: previous, previous: before };
+  tab.permissionMode = previous;
+  try {
+    await requestPermissionMode(sessionId, previous);
+  } catch {
+    tab.permissionMode = before;
+    tab.pendingPermissionMode = undefined;
+  }
+}
+
+/** Автопилот снова активен (продлили или продолжили): вернуть без подтверждений. */
+async function enableBypassForAutopilot(sessionId: string): Promise<void> {
+  const tab = tabs.find((candidate) => candidate.id === sessionId);
+  if (!tab || !tab.running || tab.permissionMode === "bypassPermissions") return;
+  if (!tab.allowBypassPermissions) return;
+  const before = tab.permissionMode;
+  tab.pendingPermissionMode = { mode: "bypassPermissions", previous: before };
+  tab.permissionMode = "bypassPermissions";
+  try {
+    await requestPermissionMode(sessionId, "bypassPermissions");
+  } catch {
+    tab.permissionMode = before;
+    tab.pendingPermissionMode = undefined;
+  }
+}
+
+function pushAutonomyNotice(sessionId: string, text: string): void {
+  const tab = tabs.find((candidate) => candidate.id === sessionId);
+  if (!tab) return;
+  tab.messages.push({
+    id: `autonomy-notice-${Date.now()}-${tab.messages.length}`,
+    kind: "notification",
+    text,
+    timestampMs: Date.now(),
+  });
+}
+
+/** Дозаправка состояния автопилота после переподключения или старта. */
+async function refreshAutonomyState(): Promise<void> {
+  try {
+    const states = await autonomyState();
+    applyAutonomySnapshot(states);
+  } catch {
+    // Сервер недоступен: состояние догонится следующей рассылкой.
+  }
+}
 
 /** Событие процесса сессии из ее канала. */
 function handleSessionEvent(message: SessionEventEnvelope): void {
@@ -149,6 +259,14 @@ export async function initSessionManager(): Promise<void> {
   // добавлено другим устройством, зеркалится во всех окнах.
   onWorkspaceTabs(applyWorkspaceTabs);
   onSessionTitleChanged(applySessionTitleChange);
+  onAutonomyState(handleAutonomySnapshot);
+  void autonomyState()
+    .then((states) => {
+      if (!autonomyEventsSeen) applyAutonomySnapshot(states);
+    })
+    .catch(() => {
+      // Автопилот догонится при следующем событии или переподключении.
+    });
   // Переподключение WebSocket (сон телефона, обрыв сети): заново следим за
   // вкладками, подписываемся на живые процессы и догоняем пропущенное.
   // Если сокет открылся во время начальной загрузки, откладываем resync до нее:
@@ -253,7 +371,10 @@ export async function refreshRecentSessions(): Promise<void> {
         const sessions = await listSessions(MAX_RECENT_SESSIONS);
         // Бэкенд уже подставил общие ручные имена: подтягиваем к ним зеркало.
         reconcileCustomTitles(sessions);
-        recentSessions.value = sessions;
+        // Сессии удаленных worktree не показываем: папки на диске уже нет.
+        recentSessions.value = sessions.filter(
+          (session) => !isRemovedWorktreePath(session.cwd),
+        );
         sessionsRefreshError.value = null;
         syncOpenTabTitles(sessions);
       } catch (error) {
@@ -313,24 +434,69 @@ export async function openSession(meta: SessionMeta): Promise<void> {
   void loadLocalCommands(tab.cwd);
 }
 
-/** Создает вкладку новой сессии; процесс стартует при первом сообщении. */
-export async function createSession(cwd: string): Promise<void> {
+/** Создает вкладку новой сессии; процесс стартует при первом сообщении.
+ *  Пресет папки задает модель, режим, автопилот и стартовый промпт.
+ *  presetFrom - исходная папка для worktree-сессии: пресет и запомненный
+ *  каталог берутся у нее, а не у новой папки worktree. */
+export async function createSession(
+  cwd: string,
+  options: { presetFrom?: string } = {},
+): Promise<void> {
   await closePreviewTabs();
-  try {
-    localStorage.setItem(LAST_NEW_SESSION_CWD_KEY, cwd);
-  } catch {
-    // Переполнение хранилища не критично: каталог не запомнится.
+  if (!options.presetFrom) {
+    try {
+      localStorage.setItem(LAST_NEW_SESSION_CWD_KEY, cwd);
+    } catch {
+      // Переполнение хранилища не критично: каталог не запомнится.
+    }
   }
+  const folderPreset = folderPresetFor(options.presetFrom ?? cwd);
   const preset = modelPresetForNewSession();
-  createTab({
+  const tab = createTab({
     id: randomUuid(),
     cwd,
     title: NEW_SESSION_TITLE,
     hasTranscript: false,
-    modelChoice: preset?.value,
+    modelChoice: folderPreset?.model ?? preset?.value,
   });
   newSessionDialogOpen.value = false;
   void loadLocalCommands(cwd);
+  await applyFolderPresetToNewTab(tab, folderPreset);
+}
+
+/** Переносит пресет папки на новую вкладку. Обычный режим уйдет в CLI при
+ *  старте процесса (сам процесс ради пресета не будим); режим автопилота
+ *  запускает его сразу, с задачей из стартового промпта. */
+async function applyFolderPresetToNewTab(tab: SessionTab, preset: FolderPreset | null): Promise<void> {
+  if (!preset) return;
+  if (preset.permissionMode && preset.permissionMode !== "default") {
+    tab.permissionMode = preset.permissionMode;
+  }
+  if (preset.autonomy && Object.keys(preset.autonomy).length > 0) {
+    writeSessionAutonomyOverrides(tab.id, preset.autonomy);
+  }
+  if (preset.autopilotEnabled) {
+    const instruction = (preset.starterPrompt ?? "").trim();
+    if (!instruction) {
+      // Без задачи автопилот не запустить: открываем диалог с уже подставленными настройками.
+      openAutopilotDialog(tab.id);
+      return;
+    }
+    try {
+      await startAutopilot(tab.id, {
+        instruction,
+        durationMinutes: preset.autopilotDurationMinutes ?? AUTONOMY_DEFAULT_DURATION_MINUTES,
+        settings: { ...globalAutonomySettings(), ...(preset.autonomy ?? {}) },
+      });
+    } catch (error) {
+      pushError(tab, describeError(error));
+    }
+    return;
+  }
+  if (preset.permissionMode && preset.permissionMode !== "default") {
+    tab.presetPermissionMode = preset.permissionMode;
+  }
+  if (preset.starterPrompt) setComposerDraft(tab.id, preset.starterPrompt);
 }
 
 /** Переключает активную вкладку; брошенный просмотр закрывается. */
@@ -386,9 +552,12 @@ export async function removeSession(sessionId: string): Promise<void> {
   await stopSession(sessionId).catch(() => {
     // Процесс уже завершился сам.
   });
+  void autonomyControl(sessionId, "stop").catch(() => {});
   await requestDeleteSession(sessionId);
   forgetSessionModel(sessionId);
   forgetClosedTab(sessionId);
+  clearSessionAutonomyOverrides(sessionId);
+  clearMcpToggles(sessionId);
   await refreshRecentSessions();
 }
 
@@ -450,6 +619,11 @@ export async function closeTab(id: string, preserveLocalState = false): Promise<
     hostWorkspaceIds.delete(id);
     locallyClosedHostIds.add(id);
   }
+  if (isAutonomyActive(id)) {
+    // Закрытая вкладка не должна оставлять работающий в фоне автопилот:
+    // процесс сессии остается, но продолжения прекращаются до «Продолжить».
+    void autonomyControl(id, "pause", { reason: "tab-closed" }).catch(() => {});
+  }
   removeTabLocally(id, preserveLocalState);
   if (pinned && isTauri()) {
     // Закрепленная вкладка уходит из общего списка: остальные устройства
@@ -466,6 +640,37 @@ export async function closeTab(id: string, preserveLocalState = false): Promise<
   } catch {
     // Процесс уже мог завершиться сам; вкладку все равно убираем.
   }
+}
+
+/** Папка worktree удалена: вкладки из нее закрываются без возврата по
+ *  Ctrl+Shift+T, а сессии сразу убираются из списка недавних, чтобы в
+ *  сайдбаре не висела группа с несуществующим каталогом. */
+export async function forgetFolderSessions(folder: string): Promise<void> {
+  const wanted = normalizeFolderPath(folder);
+  const matches = (path: string): boolean => normalizeFolderPath(path) === wanted;
+  for (const tab of tabs.filter((candidate) => matches(candidate.cwd))) {
+    await closeTab(tab.id);
+    // closeTab кладет вкладку в стек возврата - удаленной папке там не место.
+    forgetClosedTab(tab.id);
+  }
+  forgetClosedTabsInFolder(folder);
+  recentSessions.value = recentSessions.value.filter((session) => !matches(session.cwd));
+}
+
+/** Перезапускает процесс сессии, чтобы применились новые флаги запуска
+ *  (тумблеры MCP): вкладка и история остаются, процесс поднимается с resume
+ *  и актуальными аргументами. Во время хода перезапуск запрещен. */
+export async function restartSessionProcess(tabId: string): Promise<void> {
+  const tab = tabs.find((candidate) => candidate.id === tabId);
+  if (!tab || !tab.running) return;
+  if (tab.busy) throw new Error("Идет ход: дождитесь его конца, чтобы применить настройки");
+  try {
+    await stopSession(tab.id);
+  } catch {
+    // Процесса уже нет: ensureProcess все равно поднимет новый.
+  }
+  tab.running = false;
+  await ensureProcess(tab);
 }
 
 /** Снятия закрепленных вкладок из общего пространства, которые еще идут. */
@@ -558,6 +763,7 @@ export async function sendMessage(tabId: string, text: string, images: string[] 
   const uuid = randomUuid();
   const messageImages = images.length > 0 ? images : undefined;
   const isCommand = images.length === 0 && isSlashCommandInput(text);
+  const queuedBecauseBusy = tab.busy;
   tab.outcome = null;
   if (tab.busy) {
     // Claude еще отвечает: сообщение встает в очередь (как в терминале) и
@@ -583,6 +789,9 @@ export async function sendMessage(tabId: string, text: string, images: string[] 
   tab.turnStartedAt = Date.now();
   try {
     await ensureProcess(tab);
+    // Снимок до хода снимается до отправки в CLI: в него не должны попасть
+    // правки самого хода. Очередь и команды ход не открывают.
+    if (!queuedBecauseBusy && !isCommand) await captureTurnStartCheckpoint(tab, uuid);
     await sendUserMessage(tabId, uuid, text, images.map(toWireImage));
     rememberSentMessage(tabId, text);
     tab.hasTranscript = true;
@@ -659,6 +868,20 @@ async function runLocalSlashCommandInTab(tab: SessionTab, command: LocalSlashCom
   if (command.name === "/context") {
     pushChip();
     pushAnswer(formatContextReport(tab));
+    return;
+  }
+  if (command.name === "/rename") {
+    pushChip();
+    if (!command.args) {
+      pushAnswer("Укажите имя: `/rename <имя>`");
+      return;
+    }
+    // Живой CLI после /rename сам пришлет эхо команды и вывод "Session
+    // renamed to: ...": эхо гасим по pendingCommands, а спящей сессии
+    // подтверждение показываем сами.
+    if (tab.running) tab.pendingCommands.push(normalizeCommandText(command.raw));
+    renameSession(tab.id, command.args);
+    if (!tab.running) pushAnswer(`Имя сессии: ${command.args}`);
     return;
   }
   if (command.name === "/model") {
@@ -807,6 +1030,13 @@ export async function approvePlan(tabId: string, mode: string): Promise<void> {
  *  и отказ остановить ее не меняет исход. */
 export async function interrupt(tabId: string): Promise<void> {
   await interruptSession(tabId);
+  // Стоп и Esc во время автопилота ставят его на паузу: иначе следующий
+  // result тут же запустил бы продолжение, и кнопка «Стоп» не работала бы.
+  if (isAutonomyActive(tabId)) {
+    void autonomyControl(tabId, "pause", { reason: "interrupted" }).catch(() => {
+      // Бэкенд недоступен: следующая рассылка автопилота догонит состояние.
+    });
+  }
   const tab = tabs.find((candidate) => candidate.id === tabId);
   if (!tab) return;
   const taskIds = [...(tab.toolTaskIds ?? [])];
@@ -853,6 +1083,8 @@ export async function warmUpSession(tabId: string): Promise<void> {
     resume: tab.hasTranscript,
     model: startModelFlag(tab),
     allowBypassPermissions: tab.allowBypassPermissions === true,
+    autonomyGuard: tab.allowAutonomyGuard === true,
+    ...mcpStartArgs(tab.id),
   });
 }
 
@@ -910,6 +1142,11 @@ export async function setPermissionMode(tabId: string, mode: string): Promise<vo
     tab.pendingPermissionMode = { mode, previous };
     tab.permissionMode = mode;
     await requestPermissionMode(tabId, mode);
+    // Ручная смена режима во время автопилота ставит его на паузу: без
+    // режима "без подтверждений" автопродолжение упрется в карточки разрешений.
+    if (mode !== "bypassPermissions" && isAutonomyActive(tabId)) {
+      void autonomyControl(tabId, "pause", { reason: "manual" }).catch(() => {});
+    }
   } catch (error) {
     tab.permissionMode = previous;
     tab.pendingPermissionMode = undefined;
@@ -964,6 +1201,154 @@ export async function confirmBypassMode(): Promise<void> {
     tab.permissionMode = previous;
     tab.pendingPermissionMode = undefined;
     pushError(tab, describeError(error));
+  }
+}
+
+/** Параметры запуска автопилота из диалога. */
+export interface AutopilotStartOptions {
+  instruction: string;
+  /** Дедлайн (мс) или длительность в минутах: одно из двух. */
+  endAt?: number;
+  durationMinutes?: number;
+  /** Настройки запуска (глобальные + переопределения сессии); нет - общие. */
+  settings?: Partial<AutonomyLaunchSettings>;
+}
+
+/**
+ * Готовит процесс к автопилоту: режим "без подтверждений" и (по настройке)
+ * страж правил безопасности. Флаги задаются только при старте процесса,
+ * поэтому при расхождении сессия перезапускается с resume.
+ */
+async function prepareAutopilotProcess(tab: SessionTab, guardEnabled: boolean): Promise<void> {
+  const guardMatches = (tab.allowAutonomyGuard === true) === guardEnabled;
+  const runningWithFlags = tab.running && tab.allowBypassPermissions === true && guardMatches;
+  if (runningWithFlags) {
+    if (tab.permissionMode !== "bypassPermissions") {
+      const previous = tab.permissionMode;
+      tab.pendingPermissionMode = { mode: "bypassPermissions", previous };
+      tab.permissionMode = "bypassPermissions";
+      try {
+        await requestPermissionMode(tab.id, "bypassPermissions");
+      } catch (error) {
+        tab.permissionMode = previous;
+        tab.pendingPermissionMode = undefined;
+        throw error;
+      }
+    }
+    return;
+  }
+  if (tab.running) {
+    try {
+      await stopSession(tab.id);
+    } catch {
+      // Процесса уже нет: новый запуск все равно поднимет сессию.
+    }
+    tab.running = false;
+  }
+  tab.allowBypassPermissions = true;
+  tab.allowAutonomyGuard = guardEnabled;
+  try {
+    await ensureProcess(tab);
+  } catch (error) {
+    tab.allowBypassPermissions = false;
+    throw error;
+  }
+  const previous = tab.permissionMode;
+  tab.pendingPermissionMode = { mode: "bypassPermissions", previous };
+  tab.permissionMode = "bypassPermissions";
+  try {
+    await requestPermissionMode(tab.id, "bypassPermissions");
+  } catch (error) {
+    tab.permissionMode = previous;
+    tab.pendingPermissionMode = undefined;
+    throw error;
+  }
+}
+
+/**
+ * Запуск автопилота из диалога: готовит процесс, регистрирует состояние на
+ * бэкенде и отправляет стартовую задачу (если она задана).
+ */
+export async function startAutopilot(tabId: string, options: AutopilotStartOptions): Promise<void> {
+  const tab = tabs.find((candidate) => candidate.id === tabId);
+  if (!tab) throw new Error("Вкладка не найдена");
+  if (tab.busy && tab.running) {
+    throw new Error("Дождись окончания ответа или останови ход: автопилот перезапускает процесс сессии");
+  }
+  // Настройки запуска: общие значения, поверх них - переопределения сессии из диалога.
+  const settings: AutonomyLaunchSettings = { ...globalAutonomySettings(), ...(options.settings ?? {}) };
+  autopilotPreviousModes.set(tab.id, tab.permissionMode ?? "default");
+  await prepareAutopilotProcess(tab, settings.guardEnabled);
+  const contextWindow =
+    tab.contextWindow ?? contextWindowForModel(tab.contextModel ?? tab.model) ?? 1_000_000;
+  // Закрепленная задача сессии (B8): критерии приемки уходят в каждое
+  // продолжение и в возврат упавших проверок.
+  const spec = specFor(tab.id);
+  await autonomyStart({
+    sessionId: tab.id,
+    instruction: options.instruction.trim(),
+    endAt: options.endAt,
+    durationMinutes: options.durationMinutes,
+    contextThreshold: settings.thresholdPercent,
+    contextWindow,
+    guardEnabled: settings.guardEnabled,
+    maxFailures: settings.maxFailures,
+    continueDelayMs: Math.round(settings.continueDelaySeconds * 1000),
+    retryBaseMs: settings.retryBaseSeconds * 1000,
+    retryMaxMs: settings.retryMaxSeconds * 1000,
+    continueText: withSpecSuffix(settings.continueText, spec),
+    afterCompactText: withSpecSuffix(settings.afterCompactText, spec),
+    spec: specPromptText(spec) || undefined,
+    cwd: tab.cwd,
+    verifyCommands: settings.verifyCommands,
+    verifyMaxAttempts: settings.verifyMaxAttempts,
+    budgetUsd: settings.budgetUsd,
+  });
+  const instruction = options.instruction.trim();
+  if (instruction) {
+    await sendMessage(tab.id, instruction);
+  } else if (!tab.busy) {
+    // Пустая задача: продолжаем уже начатую работу прямо сейчас.
+    await autonomyControl(tab.id, "resume");
+  }
+}
+
+/** Продолжение автопилота с паузы: сперва процесс с нужными флагами. */
+export async function resumeAutopilot(tabId: string): Promise<void> {
+  const tab = tabs.find((candidate) => candidate.id === tabId);
+  const state = autonomyOf(tabId);
+  if (!tab || !state) return;
+  if (tab.busy && tab.running) {
+    pushError(tab, "Автопилот нельзя продолжить во время ответа: дождись конца хода");
+    return;
+  }
+  try {
+    await prepareAutopilotProcess(tab, state.guardEnabled);
+    await autonomyControl(tabId, "resume");
+  } catch (error) {
+    pushError(tab, describeError(error));
+  }
+}
+
+/** Продление автопилота (в том числе с завершенного): процесс с флагами готовим заранее. */
+export async function extendAutopilot(tabId: string, minutes: number): Promise<void> {
+  const tab = tabs.find((candidate) => candidate.id === tabId);
+  const state = autonomyOf(tabId);
+  if (!tab || !state) return;
+  if (!(tab.busy && tab.running)) {
+    await prepareAutopilotProcess(tab, state.guardEnabled);
+  }
+  await autonomyControl(tabId, "extend", { minutes });
+}
+
+/** Пауза или остановка автопилота из палитры команд: ошибки бэкенда в ленту,
+ *  чтобы действие из окна не пропадало молча. */
+export async function controlAutopilot(tabId: string, action: "pause" | "stop"): Promise<void> {
+  try {
+    await autonomyControl(tabId, action);
+  } catch (error) {
+    const tab = tabs.find((candidate) => candidate.id === tabId);
+    if (tab) pushError(tab, describeError(error));
   }
 }
 
@@ -1047,7 +1432,11 @@ async function ensureProcess(tab: SessionTab): Promise<void> {
       resume: tab.hasTranscript,
       model,
       allowBypassPermissions: tab.allowBypassPermissions === true,
+      autonomyGuard: tab.allowAutonomyGuard === true,
+      ...mcpStartArgs(tab.id),
     });
+    // Флаги тумблеров MCP ушли в запуск - ждать перезапуска больше нечего.
+    markMcpRestartApplied(tab.id);
     // --resume поднимает CLI с его собственной запомненной моделью и может
     // проигнорировать --model: явно ставим модель сессии, пока первое
     // сообщение еще не обработано. Неудача не роняет сессию.
@@ -1056,6 +1445,19 @@ async function ensureProcess(tab: SessionTab): Promise<void> {
         await requestSetModel(tab.id, model);
       } catch {
         // Модель останется той, с которой CLI поднялся.
+      }
+    }
+    // Режим из пресета папки: шлем до первого сообщения, чтобы карточки
+    // разрешений сразу соответствовали выбранному режиму.
+    const pendingPresetMode = tab.presetPermissionMode;
+    if (pendingPresetMode && pendingPresetMode !== "default") {
+      tab.presetPermissionMode = undefined;
+      tab.pendingPermissionMode = { mode: pendingPresetMode, previous: "default" };
+      try {
+        await requestPermissionMode(tab.id, pendingPresetMode);
+      } catch {
+        tab.permissionMode = "default";
+        tab.pendingPermissionMode = undefined;
       }
     }
   } catch (error) {
@@ -1117,6 +1519,8 @@ async function loadHistory(
     const liveMessages = tab.messages.slice(liveStart);
     tab.messages = mergeHistoryAndLive(fromDisk, liveMessages);
     tab.historyOffset = history.earlierOffset ?? null;
+    void linkSessionCheckpoints(tab);
+    restoreVerifyCard(tab, autonomyOf(tab.id));
     // Контекст последнего вызова модели с диска: виден сразу при открытии.
     if (history.contextUsed) {
       tab.contextUsed = history.contextUsed;
@@ -1318,6 +1722,14 @@ function toDisplayMessage(item: HistoryItem, index: number, idPrefix = ""): Disp
   const timestampMs = item.timestampMs ?? undefined;
   switch (item.kind) {
     case "user": {
+      if (isAutonomyContinueText(item.text)) {
+        return {
+          id: item.uuid ?? `${idPrefix}history-${index}`,
+          kind: "autonomy_continue",
+          text: item.text,
+          timestampMs,
+        };
+      }
       const notification = parseTaskNotification(item.text);
       if (notification) {
         return {
@@ -1718,6 +2130,7 @@ async function resyncAfterReconnect(): Promise<void> {
     await watchOpenTabs();
     await restoreLiveSessions();
     await refreshWorkspaceTabs();
+    await refreshAutonomyState();
     const existing = tabs.filter((tab) => existingIds.has(tab.id));
     await Promise.all(existing.map((tab) => resyncTabHistory(tab)));
     await refreshRecentSessions();
@@ -1742,6 +2155,8 @@ async function resyncTabHistory(tab: SessionTab): Promise<void> {
     const liveMessages = tab.messages.slice(liveStart);
     tab.messages = mergeHistoryAndLive(fromDisk, liveMessages);
     tab.historyOffset = history.earlierOffset ?? null;
+    void linkSessionCheckpoints(tab);
+    restoreVerifyCard(tab, autonomyOf(tab.id));
     if (history.contextUsed) {
       tab.contextUsed = history.contextUsed;
       if (history.contextModel) tab.contextModel = history.contextModel;
@@ -1838,6 +2253,7 @@ async function attachIfLive(tab: SessionTab): Promise<void> {
 function attachLiveTab(tab: SessionTab, info: LiveSessionInfo): Promise<void> {
   tab.running = true;
   tab.allowBypassPermissions = info.allowBypassPermissions;
+  tab.allowAutonomyGuard = info.autonomyGuard === true;
   if (info.busySinceMs !== null) {
     tab.busy = true;
     tab.turnStartedAt = info.busySinceMs;
@@ -1858,5 +2274,7 @@ function attachLiveTab(tab: SessionTab, info: LiveSessionInfo): Promise<void> {
     resume: true,
     model: startModelFlag(tab),
     allowBypassPermissions: tab.allowBypassPermissions === true,
+    autonomyGuard: tab.allowAutonomyGuard === true,
+    ...mcpStartArgs(tab.id),
   });
 }

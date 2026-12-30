@@ -7,6 +7,7 @@ import { useTheme } from "../../lib/composables/useTheme";
 import { copyText } from "../../lib/modules/code-copy";
 import { renderMermaidSvg } from "../../lib/modules/mermaid";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ source: string }>();
 
@@ -96,7 +97,7 @@ onBeforeUnmount(() => bindKeydown(false));
         </div>
       </div>
     </div>
-    <button v-else class="diagram" title="Открыть диаграмму: зум и перемещение" @click="openViewer">
+    <button v-else class="diagram" v-tooltip="'Открыть диаграмму: зум и перемещение'" @click="openViewer">
       <span class="diagram-graph" v-html="svg" />
     </button>
     <div class="actions">
@@ -104,7 +105,7 @@ onBeforeUnmount(() => bindKeydown(false));
         v-if="showSource || failed"
         class="action"
         :class="{ active: sourceCopied }"
-        :title="sourceCopied ? 'Скопировано' : 'Копировать код'"
+        v-tooltip="sourceCopied ? 'Скопировано' : 'Копировать код'"
         @click="copySource"
       >
         <Icon :name="sourceCopied ? 'check' : 'copy'" :size="14" />
@@ -113,7 +114,7 @@ onBeforeUnmount(() => bindKeydown(false));
         v-if="showSource || failed"
         class="action"
         :class="{ active: wrapLines }"
-        :title="wrapLines ? 'Отключить перенос строк' : 'Переносить длинные строки'"
+        v-tooltip="wrapLines ? 'Отключить перенос строк' : 'Переносить длинные строки'"
         @click="wrapLines = !wrapLines"
       >
         <Icon name="wrap" :size="14" />
@@ -121,7 +122,7 @@ onBeforeUnmount(() => bindKeydown(false));
       <button
         class="action"
         :class="{ active: showSource }"
-        :title="showSource ? 'Показать диаграмму' : 'Показать код'"
+        v-tooltip="showSource ? 'Показать диаграмму' : 'Показать код'"
         @click="showSource = !showSource"
       >
         <Icon name="code" :size="14" />
@@ -129,7 +130,7 @@ onBeforeUnmount(() => bindKeydown(false));
       <button
         v-if="!showSource && !failed"
         class="action"
-        title="Открыть во весь экран"
+        v-tooltip="'Открыть во весь экран'"
         @click="openViewer"
       >
         <Icon name="expand" :size="14" />
@@ -143,11 +144,11 @@ onBeforeUnmount(() => bindKeydown(false));
             <div class="viewer-bar">
               <span class="mermaid-label">Диаграмма</span>
               <span class="mermaid-spacer" />
-              <button class="icon-button" title="Уменьшить (-)" @click="zoomBy(1 / 1.25)">-</button>
+              <button class="icon-button" v-tooltip="'Уменьшить (-)'" @click="zoomBy(1 / 1.25)">-</button>
               <span class="viewer-zoom">{{ Math.round(scale * 100) }}%</span>
-              <button class="icon-button" title="Увеличить (+)" @click="zoomBy(1.25)">+</button>
-              <button class="bar-button" title="Сбросить масштаб (0)" @click="resetView">Сброс</button>
-              <button class="bar-button" title="Закрыть (Esc)" @click="closeViewer">Закрыть</button>
+              <button class="icon-button" v-tooltip="'Увеличить (+)'" @click="zoomBy(1.25)">+</button>
+              <button class="bar-button" v-tooltip="'Сбросить масштаб (0)'" @click="resetView">Сброс</button>
+              <button class="bar-button" v-tooltip="'Закрыть (Esc)'" @click="closeViewer">Закрыть</button>
             </div>
             <div
               ref="viewportElement"

@@ -7,6 +7,7 @@ import type { BackgroundTask, SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import RollingCount from "../ui/RollingCount.vue";
 import BackgroundTaskItem from "./BackgroundTaskItem.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ tab: SessionTab }>();
 
@@ -71,7 +72,7 @@ function emptyLabel(): string {
       :aria-expanded="open"
       aria-haspopup="dialog"
       :aria-label="`Фоновые процессы: ${tab.backgroundTasks.length}${activeCount > 0 ? `, работает ${activeCount}` : ''}`"
-      :title="`Фоновые процессы: ${tab.backgroundTasks.length}${activeCount > 0 ? `, работает ${activeCount}` : ''}`"
+      v-tooltip="`Фоновые процессы: ${tab.backgroundTasks.length}${activeCount > 0 ? `, работает ${activeCount}` : ''}`"
       @click="open = !open"
     >
       <span v-if="activeCount > 0" class="bg-live-dot" />
@@ -88,7 +89,7 @@ function emptyLabel(): string {
           <button
             v-if="finishedCount > 0"
             class="clear-finished"
-            title="Убрать завершенные из списка"
+            v-tooltip="'Убрать завершенные из списка'"
             @click="clearFinishedBackgroundTasks(tab.id)"
           >
             Очистить завершенные
@@ -185,8 +186,8 @@ function emptyLabel(): string {
   right: 0;
   bottom: calc(100% + 8px);
   z-index: 41;
-  width: min(460px, 78vw);
-  max-height: min(60vh, 520px);
+  width: min(460px, calc(var(--viewport-w, 100vw) * 78 / 100));
+  max-height: min(calc(var(--viewport-h, 100vh) * 60 / 100), 520px);
   display: flex;
   flex-direction: column;
   background: var(--glass-panel);
@@ -312,7 +313,7 @@ function emptyLabel(): string {
   }
 
   .bg-popover {
-    width: min(360px, calc(100vw - 24px));
+    width: min(360px, calc(var(--viewport-w, 100vw) - 24px));
   }
 
   .filter-chip {

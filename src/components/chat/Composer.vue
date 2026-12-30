@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, useTemplateRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from "vue";
 
 import { useComposerSuggestions } from "../../lib/composables/useComposerSuggestions";
 import { useImageAttachments } from "../../lib/composables/useImageAttachments";
@@ -7,7 +7,9 @@ import { useImageDrop } from "../../lib/composables/useImageDrop";
 import { compactViewport } from "../../lib/composables/useSidebarVisibility";
 import { useVoiceInput, voiceCaptureAvailable } from "../../lib/composables/useVoiceInput";
 import { composerDraft, setComposerDraft } from "../../lib/modules/composer-drafts";
+import { isTauri } from "../../lib/api/transport";
 import { composerHistory } from "../../lib/modules/composer-history";
+import { insertMentions, mentionPathFor } from "../../lib/modules/composer-mentions";
 import { interrupt, sendMessage } from "../../lib/modules/session-manager";
 import { settingsTabActive } from "../../lib/modules/settings-tab";
 import type { SessionTab } from "../../lib/types";
@@ -17,6 +19,8 @@ import ComposerAttachments from "./ComposerAttachments.vue";
 import ComposerInput from "./ComposerInput.vue";
 import ComposerSuggestions from "./ComposerSuggestions.vue";
 import VoiceOrb from "./VoiceOrb.vue";
+import { isFolderMissing } from "../../lib/modules/session-folder";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ tab: SessionTab }>();
 
@@ -54,7 +58,7 @@ const micTitle = computed(() =>
   voiceCaptureAvailable
     ? recording.value
       ? "Остановить запись (Esc или Ctrl+Shift+Space)"
-      : "Записать голосовое сообщение (Ctrl+Shift+Space)"
+      : "Записать голосовое сообщение (Ctrl+Shift+Space: нажатие или удержание)"
     : "Голосовой ввод доступен только по HTTPS (или на localhost)",
 );
 
@@ -75,8 +79,22 @@ const {
   clear: clearAttachments,
 } = useImageAttachments(() => props.tab.id);
 
-/** Ошибки голоса и вложений живут в одной строке над композером. */
-const composerError = computed(() => attachmentError.value ?? errorMessage.value);
+/** Папка сессии пропала: отправка блокируется с понятной причиной. */
+const sendError = ref<string | null>(null);
+const folderMissing = computed(() => isFolderMissing(props.tab.cwd));
+const folderMissingReason = computed(() =>
+  folderMissing.value
+    ? "Папка сессии удалена: восстановите worktree или уберите сессию из списка"
+    : null,
+);
+watch(folderMissing, (missing) => {
+  if (!missing) sendError.value = null;
+});
+
+/** Ошибки голоса, вложений и блокировки отправки живут в одной строке над композером. */
+const composerError = computed(
+  () => attachmentError.value ?? sendError.value ?? errorMessage.value,
+);
 
 const {
   dragging: imageDragging,
@@ -132,8 +150,13 @@ async function send(): Promise<void> {
   const message = text.value.trim();
   // Одинокий "!" - только вход в shell-режим, команды еще нет.
   if (message === "!") return;
+  if (folderMissing.value) {
+    sendError.value = "Папка сессии удалена: продолжить нельзя. Восстановите worktree или уберите сессию из списка.";
+    return;
+  }
   const images = attachments.value.map((item) => item.dataUrl);
   if (!message && images.length === 0) return;
+  sendError.value = null;
   // Отправка завершает диктовку: иначе распознавание продолжит дописывать
   // старый транскрипт в уже очищенное поле.
   if (recording.value) await stopVoice();
@@ -228,26 +251,160 @@ async function toggleRecording(): Promise<void> {
   });
 }
 
-/** Ctrl+Shift+Space запускает и останавливает запись голоса. */
-function onGlobalKeydown(event: KeyboardEvent): void {
-  if (!event.ctrlKey || !event.shiftKey || event.altKey || event.code !== "Space") return;
-  event.preventDefault();
-  // Диктовка идет в поле сессии: в настройках, чужих полях ввода и поверх
-  // модальных диалогов сессия скрыта или перекрыта, поэтому хоткей молчит.
-  if (settingsTabActive.value) return;
+// Голосовой хоткей: короткое нажатие Ctrl+Shift+Space переключает запись
+// (как раньше), удержание - push-to-talk: пишем, пока клавиша зажата.
+// Порог удержания отделяет одно от другого: до него решение не принято.
+const PUSH_TO_TALK_HOLD_MS = 300;
+let pushToTalkTimer: number | undefined;
+let pushToTalkHeld = false;
+let pushToTalkActive = false;
+
+function clearPushToTalkTimer(): void {
+  if (pushToTalkTimer !== undefined) {
+    window.clearTimeout(pushToTalkTimer);
+    pushToTalkTimer = undefined;
+  }
+}
+
+/** Диктовка идет в поле сессии: в настройках, чужих полях ввода и поверх
+ *  модальных диалогов сессия скрыта или перекрыта, поэтому хоткей молчит. */
+function voiceHotkeyAllowed(event: KeyboardEvent): boolean {
+  if (settingsTabActive.value) return false;
   const target = event.target;
   if (
     target instanceof HTMLElement &&
     (target.isContentEditable || target.tagName === "INPUT" || target.tagName === "SELECT")
   ) {
-    return;
+    return false;
   }
-  if (document.querySelector("[aria-modal='true']")) return;
-  void toggleRecording();
+  return !document.querySelector("[aria-modal='true']");
 }
 
-onMounted(() => window.addEventListener("keydown", onGlobalKeydown));
-onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown));
+function onGlobalKeydown(event: KeyboardEvent): void {
+  if (!event.ctrlKey || !event.shiftKey || event.altKey || event.code !== "Space") return;
+  if (!voiceHotkeyAllowed(event)) return;
+  event.preventDefault();
+  if (event.repeat) return;
+  clearPushToTalkTimer();
+  pushToTalkHeld = true;
+  pushToTalkTimer = window.setTimeout(() => {
+    pushToTalkTimer = undefined;
+    if (!pushToTalkHeld) return;
+    // Клавишу держат: пишем, пока ее не отпустят (или глушим уже идущую запись).
+    if (recording.value || preparing.value) {
+      pushToTalkActive = false;
+      void stopVoice();
+      restoreCaretAfterRecording();
+      return;
+    }
+    pushToTalkActive = true;
+    void toggleRecording();
+  }, PUSH_TO_TALK_HOLD_MS);
+}
+
+function onGlobalKeyup(event: KeyboardEvent): void {
+  if (event.code !== "Space" || !pushToTalkHeld) return;
+  pushToTalkHeld = false;
+  if (pushToTalkTimer !== undefined) {
+    // Короткое нажатие: привычное переключение записи.
+    clearPushToTalkTimer();
+    void toggleRecording();
+    return;
+  }
+  if (!pushToTalkActive) return;
+  pushToTalkActive = false;
+  if (recording.value || preparing.value) {
+    void stopVoice();
+    restoreCaretAfterRecording();
+  }
+}
+
+/** Окно потеряло фокус (Alt+Tab, клик в другое приложение): keyup может не
+ *  прийти, поэтому удержание push-to-talk отпускаем сами, не оставляя
+ *  микрофон включенным до ручной остановки. */
+function releasePushToTalk(): void {
+  const wasHeld = pushToTalkHeld || pushToTalkTimer !== undefined;
+  pushToTalkHeld = false;
+  clearPushToTalkTimer();
+  const wasActive = pushToTalkActive;
+  pushToTalkActive = false;
+  if (wasHeld && !wasActive) return;
+  if (wasActive && (recording.value || preparing.value)) {
+    void stopVoice();
+    restoreCaretAfterRecording();
+  }
+}
+
+function onVisibilityChange(): void {
+  if (document.hidden) releasePushToTalk();
+}
+
+// Запись закончилась сама (Esc, кнопка, ошибка): push-to-talk отпускаем.
+watch(recording, (active) => {
+  if (!active && !preparing.value) pushToTalkActive = false;
+});
+
+onMounted(() => {
+  window.addEventListener("keydown", onGlobalKeydown);
+  window.addEventListener("keyup", onGlobalKeyup);
+  window.addEventListener("blur", releasePushToTalk);
+  document.addEventListener("visibilitychange", onVisibilityChange);
+});
+onBeforeUnmount(() => {
+  clearPushToTalkTimer();
+  window.removeEventListener("keydown", onGlobalKeydown);
+  window.removeEventListener("keyup", onGlobalKeyup);
+  window.removeEventListener("blur", releasePushToTalk);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+});
+
+// На десктопе файлы и папки можно бросить в окно: Tauri отдает их пути,
+// они дописываются @-упоминаниями в каретку (или в конец текста).
+const composerRoot = ref<HTMLElement | null>(null);
+let stopDragDrop: (() => void) | null = null;
+let dragDropDisposed = false;
+
+/** Дроп принимает только видимый композер сессии: на вкладке настроек и
+ *  поверх модальных диалогов он скрыт или перекрыт. */
+function dropAllowed(): boolean {
+  if (settingsTabActive.value) return false;
+  return !document.querySelector("[aria-modal='true']");
+}
+
+function insertDroppedPaths(paths: string[]): void {
+  if (paths.length === 0 || !dropAllowed()) return;
+  const mentions = paths.map((path) => mentionPathFor(props.tab.cwd, path));
+  const inputFocused =
+    document.activeElement instanceof Node && composerRoot.value?.contains(document.activeElement);
+  const caret = inputFocused
+    ? (inputArea.value?.caretPosition() ?? text.value.length)
+    : text.value.length;
+  const next = insertMentions(text.value, caret, mentions);
+  if (next.text === text.value) return;
+  text.value = next.text;
+  void nextTick(() => inputArea.value?.focusAt(next.caret));
+}
+
+onMounted(() => {
+  if (!isTauri()) return;
+  void (async () => {
+    try {
+      const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+      const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+        if (dragDropDisposed) return;
+        if (event.payload.type === "drop") insertDroppedPaths(event.payload.paths);
+      });
+      if (dragDropDisposed) unlisten();
+      else stopDragDrop = unlisten;
+    } catch {
+      // Без Tauri API пути не получить: картинки обрабатывает HTML5 drop.
+    }
+  })();
+});
+onBeforeUnmount(() => {
+  dragDropDisposed = true;
+  stopDragDrop?.();
+});
 
 /** Возвращает фокус и каретку сразу после вставленного транскрипта. */
 function restoreCaretAfterRecording(): void {
@@ -257,6 +414,7 @@ function restoreCaretAfterRecording(): void {
 
 <template>
   <div
+    ref="composerRoot"
     class="composer"
     :class="{ 'drag-over': imageDragging }"
     @dragover="onImageDragOver"
@@ -282,14 +440,14 @@ function restoreCaretAfterRecording(): void {
       </div>
     </Transition>
     <div class="composer-row">
-      <button class="attach" title="Прикрепить изображение" @click="addFromDialog">
+      <button class="attach" v-tooltip="'Прикрепить изображение'" @click="addFromDialog">
         <Icon name="image" :size="18" />
       </button>
       <button
         class="mic"
         :class="{ recording }"
         :disabled="preparing"
-        :title="micTitle"
+        v-tooltip="micTitle"
         @click="toggleRecording"
       >
         <span v-if="preparing" class="spinner" />
@@ -312,6 +470,7 @@ function restoreCaretAfterRecording(): void {
         :running="tab.busy && tab.running"
         :queueing="tab.busy"
         :disabled="!text.trim() && attachments.length === 0"
+        :blocked-reason="folderMissingReason"
         @stop="interrupt(tab.id)"
         @send="send"
       />

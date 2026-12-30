@@ -3,6 +3,7 @@ import { computed, nextTick, ref, watch } from "vue";
 
 import { closeSearch, searchOpen, searchQuery } from "../../lib/modules/session-search";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ matches: number; current: number }>();
 const emit = defineEmits<{ navigate: [direction: 1 | -1] }>();
@@ -52,7 +53,7 @@ watch(
       <span class="search-count" role="status" aria-live="polite">{{ counterText }}</span>
       <button
         class="search-step"
-        title="Предыдущее совпадение (Shift+Enter, Shift+F3)"
+        v-tooltip="'Предыдущее совпадение (Shift+Enter, Shift+F3)'"
         aria-label="Предыдущее совпадение"
         :disabled="matches === 0"
         @click="emit('navigate', -1)"
@@ -61,7 +62,7 @@ watch(
       </button>
       <button
         class="search-step"
-        title="Следующее совпадение (Enter, F3)"
+        v-tooltip="'Следующее совпадение (Enter, F3)'"
         aria-label="Следующее совпадение"
         :disabled="matches === 0"
         @click="emit('navigate', 1)"
@@ -70,7 +71,7 @@ watch(
       </button>
       <button
         class="search-close"
-        title="Закрыть поиск (Esc)"
+        v-tooltip="'Закрыть поиск (Esc)'"
         aria-label="Закрыть поиск"
         @click="closeSearch"
       >

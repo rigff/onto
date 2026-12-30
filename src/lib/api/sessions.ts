@@ -52,6 +52,12 @@ export function startSession(
     model?: string;
     /** Разрешить режим "без подтверждений" (только после согласия пользователя). */
     allowBypassPermissions?: boolean;
+    /** Подключить страж правил безопасности автопилота. */
+    autonomyGuard?: boolean;
+    /** MCP-серверы, выключенные в этой сессии: исключаются из запуска. */
+    disabledMcpServers?: string[];
+    /** MCP-серверы, чьи инструменты разрешены без подтверждения. */
+    allowedMcpServers?: string[];
   },
   onEvent: (envelope: SessionEventEnvelope) => void,
 ): Promise<void> {
@@ -87,6 +93,8 @@ export interface LiveSessionInfo {
   busySinceMs: number | null;
   /** Процесс запущен с --allow-dangerously-skip-permissions. */
   allowBypassPermissions: boolean;
+  /** Процесс запущен со стражем правил безопасности автопилота. */
+  autonomyGuard?: boolean;
 }
 
 /** Живые процессы сессий: восстановление статуса вкладок после перезагрузки. */

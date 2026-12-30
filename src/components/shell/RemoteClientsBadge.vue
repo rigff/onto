@@ -5,6 +5,7 @@ import { useRemoteClients } from "../../lib/composables/useRemoteClients";
 import { describeUserAgent } from "../../lib/modules/client-info";
 import { registerOverlay } from "../../lib/modules/overlay-stack";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 // Индикатор удаленных подключений в полосе окна хоста: виден, только
 // когда кто-то подключен по сети (в браузере компонент пуст).
@@ -36,7 +37,7 @@ function connectedAt(timestampMs: number): string {
     <button
       class="remote-badge"
       :class="{ active: open }"
-      :title="title"
+      v-tooltip="title"
       :aria-expanded="open"
       aria-haspopup="dialog"
       :aria-label="title"

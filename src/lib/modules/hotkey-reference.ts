@@ -31,7 +31,8 @@ export const HOTKEY_GROUPS: HotkeyGroup[] = [
     entries: [
       { keys: "Alt+Стрелки", action: "Соседняя вкладка" },
       { keys: "Стрелки, Home, End", action: "Ход по вкладкам в полосе" },
-      { keys: "Ctrl+P", action: "Перейти к сессии (в окне)" },
+      { keys: "Ctrl+K", action: "Палитра команд" },
+      { keys: "Ctrl+P", action: "Переход к сессии (в окне)" },
       { keys: "Ctrl+N", action: "Новая сессия (в окне)" },
       { keys: "Ctrl+W", action: "Закрыть вкладку (в окне)" },
       { keys: "Ctrl+Shift+T", action: "Вернуть закрытую вкладку (в окне)" },
@@ -42,6 +43,7 @@ export const HOTKEY_GROUPS: HotkeyGroup[] = [
     title: "Поиск и экспорт",
     entries: [
       { keys: "Ctrl+F", action: "Поиск по текущей сессии" },
+      { keys: "Ctrl+Shift+F", action: "Поиск по всей истории сессий" },
       { keys: "Enter / Shift+Enter", action: "Следующее или предыдущее совпадение" },
       { keys: "F3 / Shift+F3", action: "То же из любого места сессии" },
       { keys: "Esc", action: "Закрыть поиск" },
@@ -57,7 +59,7 @@ export const HOTKEY_GROUPS: HotkeyGroup[] = [
       { keys: "@", action: "Подсказки файлов" },
       { keys: "/", action: "Слеш-команды" },
       { keys: "! в начале", action: "Shell-команда в каталоге сессии" },
-      { keys: "Ctrl+Shift+Space", action: "Голосовая запись" },
+      { keys: "Ctrl+Shift+Space", action: "Голосовая запись: нажатие или удержание (push-to-talk)" },
       { keys: "Esc во время записи", action: "Остановить голосовую запись" },
     ],
   },

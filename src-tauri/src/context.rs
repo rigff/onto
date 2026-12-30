@@ -6,8 +6,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::autonomy::AutonomyManager;
 use crate::claude::session_process::SessionProcessManager;
+use crate::history_search::HistorySearch;
 use crate::message_origins::MessageOrigins;
+use crate::push::PushManager;
+use crate::quick_actions::QuickActions;
 use crate::remote_clients::RemoteClients;
 use crate::session_titles::{SessionTitleChange, SessionTitles};
 use crate::workspace::Workspace;
@@ -16,6 +20,8 @@ use crate::workspace::Workspace;
 pub struct AppContext {
     /// Живые процессы сессий: одни и те же для окна и веб-клиентов.
     pub manager: Arc<SessionProcessManager>,
+    /// Автопилот сессий: общее состояние для окна и всех устройств.
+    pub autonomy: Arc<AutonomyManager>,
     /// Общий список закрепленных вкладок для всех устройств.
     pub workspace: Arc<Workspace>,
     /// Общие ручные имена сессий: видны окну и всем веб-клиентам.
@@ -24,6 +30,12 @@ pub struct AppContext {
     pub remote_clients: Arc<RemoteClients>,
     /// С какого устройства отправлено сообщение (по uuid сообщения).
     pub origins: Arc<MessageOrigins>,
+    /// Пуши на телефон через ntfy: настройки и отправка.
+    pub pushes: Arc<PushManager>,
+    /// Поиск по всей истории сессий: локальный индекс транскриптов.
+    pub search: Arc<HistorySearch>,
+    /// Одноразовые быстрые ответы из пуша на телефон (B15).
+    pub quick_actions: Arc<QuickActions>,
     /// Каталог данных приложения (модели голоса, веб-конфиг и сертификаты).
     pub data_dir: PathBuf,
 }
@@ -36,12 +48,27 @@ impl AppContext {
         let workspace = Arc::new(Workspace::new(&data_dir));
         let titles = Arc::new(SessionTitles::new());
         let origins = Arc::new(MessageOrigins::load(&data_dir));
+        let manager = Arc::new(SessionProcessManager::with_origins(Arc::clone(&origins)));
+        // Файлы --mcp-config сессий пишутся в каталог данных приложения.
+        manager.set_state_dir(data_dir.clone());
+        let pushes = Arc::new(PushManager::new(&data_dir));
+        let search = Arc::new(HistorySearch::new(&data_dir));
+        let quick_actions = Arc::new(QuickActions::new());
+        // Автопилот и менеджер процессов ссылаются друг на друга: первый шлет
+        // продолжения и interrupt через менеджер, второй сообщает ему о result.
+        let autonomy = Arc::new(AutonomyManager::new(&data_dir));
+        autonomy.attach_process(Arc::clone(&manager));
+        manager.set_autonomy(Arc::clone(&autonomy));
         Self {
-            manager: Arc::new(SessionProcessManager::with_origins(Arc::clone(&origins))),
+            manager,
+            autonomy,
             workspace,
             titles,
             remote_clients: Arc::new(RemoteClients::default()),
             origins,
+            pushes,
+            search,
+            quick_actions,
             data_dir,
         }
     }

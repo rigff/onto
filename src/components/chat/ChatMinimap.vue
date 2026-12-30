@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import type { ChatTurnMarker } from "../../lib/modules/chat-minimap";
+import { uiZoom } from "../../lib/modules/ui-zoom";
+import Icon from "../ui/Icon.vue";
 
 const props = defineProps<{
   markers: ChatTurnMarker[];
@@ -62,6 +64,11 @@ const hoveredMarker = computed(() =>
   hoverIndex.value === null ? null : (props.markers[hoverIndex.value] ?? null),
 );
 
+/** Подпись маркера для скринридера: заметка о точке отката не только цветом. */
+function markerLabel(marker: ChatTurnMarker): string {
+  return marker.checkpoint ? `${marker.title} · есть точка отката` : marker.title;
+}
+
 const previewTop = computed(() => {
   const count = props.markers.length;
   if (hoverIndex.value === null || count === 0) return "0%";
@@ -69,7 +76,9 @@ const previewTop = computed(() => {
   return `clamp(34px, ${percent}%, calc(100% - 34px))`;
 });
 
-/** Ширина штриха: косинусная волна от наведенного маркера к соседям. */
+/** Ширина штриха: косинусная волна от наведенного маркера к соседям.
+ *  Все штрихи одной длины в покое и выровнены по правому краю - рейка
+ *  читается как ровный столбик, без точек-пуль слева. */
 function markerWidth(index: number): number {
   if (hoverIndex.value === null) return MIN_MARKER_WIDTH;
   const distance = Math.abs(index - hoverIndex.value);
@@ -89,7 +98,7 @@ function markerIndexAt(clientY: number): number {
   const rail = railElement.value;
   const count = props.markers.length;
   if (!rail || count === 0) return 0;
-  const step = markerStep.value;
+  const step = markerStep.value * uiZoom();
   const index = Math.floor((clientY - rail.getBoundingClientRect().top) / step);
   return Math.min(count - 1, Math.max(0, index));
 }
@@ -135,8 +144,7 @@ async function jumpToMarker(index: number): Promise<void> {
   const anchor = await resolveAnchor(marker.anchorId);
   if (!anchor || !container.isConnected) return;
   const top =
-    anchor.getBoundingClientRect().top -
-    container.getBoundingClientRect().top +
+    (anchor.getBoundingClientRect().top - container.getBoundingClientRect().top) / uiZoom() +
     container.scrollTop -
     12;
   container.scrollTo({ top, behavior: "smooth" });
@@ -155,7 +163,8 @@ function updateActiveMarker(): void {
     return;
   }
   const threshold =
-    container.getBoundingClientRect().top + Math.min(180, container.clientHeight * 0.35);
+    container.getBoundingClientRect().top +
+    Math.min(180, container.clientHeight * 0.35) * uiZoom();
   let active = 0;
   for (let index = 0; index < props.markers.length; index++) {
     const anchor = anchorAt(index);
@@ -221,7 +230,7 @@ onBeforeUnmount(() => {
         class="minimap-item"
         :class="{ current: index === activeIndex, wave: isInWave(index) }"
         :tabindex="index === tabbableIndex ? 0 : -1"
-        :aria-label="marker.title"
+        :aria-label="markerLabel(marker)"
         :aria-current="index === activeIndex ? 'location' : undefined"
         @focus="hoverIndex = index"
         @blur="hoverIndex = null"
@@ -234,6 +243,10 @@ onBeforeUnmount(() => {
         <div v-if="hoveredMarker" class="minimap-preview" :style="{ top: previewTop }">
           <p class="preview-title">{{ hoveredMarker.title }}</p>
           <p class="preview-description">{{ hoveredMarker.description }}</p>
+          <p v-if="hoveredMarker.checkpoint" class="preview-checkpoint">
+            <Icon class="row-icon" name="undo" :size="11" />
+            Есть точка отката: файлы можно вернуть до хода
+          </p>
         </div>
       </Transition>
     </div>
@@ -376,5 +389,17 @@ onBeforeUnmount(() => {
   -webkit-line-clamp: 4;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+/* Подпись о точке отката - обычная серая мета, не действие: превью
+   не кликабельно, поэтому акцентный цвет не должен обещать нажатие. */
+.preview-checkpoint {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 4px 0 0;
+  color: var(--text-faint);
+  font-size: 11px;
+  line-height: 1.4;
 }
 </style>

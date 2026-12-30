@@ -44,7 +44,26 @@ pub fn spawn_stdout_reader(
             // Результат закрывает один отправленный ход: состояние нужно
             // бэкенду, чтобы восстановить статус после перезагрузки окна.
             if kind == "result" {
-                manager.mark_turn_finished(&session_id);
+                let busy_remaining = manager.mark_turn_finished(&session_id);
+                if let Some(autonomy) = manager.autonomy() {
+                    // Расход хода (B13): копится в бюджет смены до решения on_result.
+                    autonomy.note_cost(&session_id, parsed.get("total_cost_usd").and_then(Value::as_f64));
+                    let is_error = parsed.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                    let result_text = parsed.get("result").and_then(Value::as_str).unwrap_or("");
+                    let num_turns = parsed.get("num_turns").and_then(Value::as_u64);
+                    autonomy.on_result(&session_id, is_error, busy_remaining, result_text, num_turns);
+                }
+            } else if kind == "assistant" {
+                // Занятость контекста для порога автопилота: usage основного
+                // потока (подагенты и синтетика не считаются).
+                if let Some(autonomy) = manager.autonomy() {
+                    if let Some(tokens) = assistant_context_tokens(&parsed) {
+                        autonomy.note_context_usage(&session_id, tokens);
+                    }
+                    if let Some((has_tool_use, text)) = assistant_main_report(&parsed) {
+                        autonomy.note_assistant(&session_id, has_tool_use, &text);
+                    }
+                }
             }
             batcher.push(kind, parsed);
         }
@@ -105,6 +124,62 @@ fn handle_control_requests(manager: &Arc<SessionProcessManager>, session_id: &st
     }
 }
 
+/// Сообщение основного агента (не подагента и не синтетика): были ли в нем
+/// вызовы инструментов и его текст. Нужно автопилоту, чтобы понять, что ход
+/// без инструментов после продолжения - это уже итог, а не работа.
+fn assistant_main_report(data: &Value) -> Option<(bool, String)> {
+    if data.get("parent_tool_use_id").is_some_and(|value| !value.is_null()) {
+        return None;
+    }
+    let message = data.get("message")?;
+    if message
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|model| model.starts_with("<synthetic>"))
+    {
+        return None;
+    }
+    let content = message.get("content")?.as_array()?;
+    let mut has_tool_use = false;
+    let mut texts: Vec<&str> = Vec::new();
+    for block in content {
+        match block.get("type").and_then(Value::as_str) {
+            Some("tool_use") => has_tool_use = true,
+            Some("text") => {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    texts.push(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((has_tool_use, texts.join("\n")))
+}
+
+/// Токены контекста из assistant-кадра основного потока: input плюс кэш.
+fn assistant_context_tokens(data: &Value) -> Option<u64> {
+    if data.get("parent_tool_use_id").is_some_and(|value| !value.is_null()) {
+        return None;
+    }
+    let message = data.get("message")?;
+    if message
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|model| model.starts_with("<synthetic>"))
+    {
+        return None;
+    }
+    let usage = message.get("usage")?;
+    let tokens = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
+        + usage.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0)
+        + usage.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    if tokens == 0 {
+        None
+    } else {
+        Some(tokens)
+    }
+}
+
 fn envelope_kind(data: &Value) -> &'static str {
     match data.get("type").and_then(Value::as_str) {
         Some("system") => "system",
@@ -143,5 +218,31 @@ mod tests {
         let mut assistant = json!({ "type": "assistant", "uuid": "u-1" });
         attach_message_origin(&manager, &mut assistant);
         assert!(assistant.get("origin").is_none());
+    }
+
+    #[test]
+    fn context_tokens_take_main_stream_usage_only() {
+        let main = json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": {
+                "model": "deepseek-flash",
+                "usage": { "input_tokens": 2000, "cache_read_input_tokens": 840000, "cache_creation_input_tokens": 18000 }
+            }
+        });
+        assert_eq!(assistant_context_tokens(&main), Some(860000));
+        let subagent = json!({
+            "type": "assistant",
+            "parent_tool_use_id": "toolu_1",
+            "message": { "usage": { "input_tokens": 500 } }
+        });
+        assert_eq!(assistant_context_tokens(&subagent), None);
+        let synthetic = json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": { "model": "<synthetic>", "usage": { "input_tokens": 10 } }
+        });
+        assert_eq!(assistant_context_tokens(&synthetic), None);
+        assert_eq!(assistant_context_tokens(&json!({ "type": "assistant", "message": {} })), None);
     }
 }

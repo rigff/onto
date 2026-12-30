@@ -159,6 +159,15 @@ pub struct SessionStartRequest {
     /// только после явного подтверждения пользователя.
     #[serde(default)]
     pub allow_bypass_permissions: bool,
+    /// Подключить страж правил безопасности автопилота (--settings с hooks).
+    #[serde(default)]
+    pub autonomy_guard: bool,
+    /// MCP-серверы, выключенные в этой сессии (B9): исключаются из запуска.
+    #[serde(default)]
+    pub disabled_mcp_servers: Vec<String>,
+    /// MCP-серверы, инструменты которых разрешены без подтверждения.
+    #[serde(default)]
+    pub allowed_mcp_servers: Vec<String>,
 }
 
 /// Живой процесс сессии: по нему фронтенд после перезагрузки окна
@@ -171,6 +180,8 @@ pub struct LiveSessionInfo {
     pub busy_since_ms: Option<i64>,
     /// Процесс запущен с --allow-dangerously-skip-permissions.
     pub allow_bypass_permissions: bool,
+    /// Процесс запущен со стражем правил безопасности автопилота.
+    pub autonomy_guard: bool,
 }
 
 /// Событие сессии, уходящее во frontend через канал start_session.

@@ -477,6 +477,11 @@ fn is_custom_title_line(line: &str) -> bool {
 }
 
 /// Ищет файл транскрипта сессии по всем проектным директориям.
+/// Файл транскрипта сессии по ее id (для индекса поиска по истории).
+pub(crate) fn session_file(session_id: &str) -> Option<PathBuf> {
+    find_session_file(session_id)
+}
+
 fn find_session_file(session_id: &str) -> Option<PathBuf> {
     let cached = {
         let cache = session_path_cache().lock().unwrap();

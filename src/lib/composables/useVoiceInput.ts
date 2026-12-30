@@ -99,6 +99,9 @@ export function useVoiceInput() {
   let latestTranscript = "";
   let errorTimer: number | undefined;
   const TRANSCRIPT_UI_INTERVAL_MS = 90;
+  /** Номер запуска подготовки: stop во время подготовки отменяет его, и
+   *  запись не включится уже после отпущенной клавиши. */
+  let startToken = 0;
 
   function showError(message: string): void {
     errorMessage.value = message;
@@ -140,15 +143,19 @@ export function useVoiceInput() {
     clearTranscriptTimer();
     latestTranscript = "";
     transcript.value = "";
+    const token = ++startToken;
+    const cancelled = (): boolean => token !== startToken;
     preparing.value = true;
     try {
       await ensureAsrReady();
+      if (cancelled()) return;
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       });
       // Поток и контекст запоминаем сразу: cleanup в catch должен уметь
       // остановить их, даже если подготовка распознавания сорвется.
       mediaStream = stream;
+      if (cancelled()) return;
       const context = new AudioContext();
       audioContext = context;
       const blobUrl = URL.createObjectURL(
@@ -156,6 +163,7 @@ export function useVoiceInput() {
       );
       await context.audioWorklet.addModule(blobUrl);
       URL.revokeObjectURL(blobUrl);
+      if (cancelled()) return;
       const source = context.createMediaStreamSource(stream);
       const resampler = new AudioWorkletNode(context, "resample-to-16k");
       resampler.port.onmessage = (event: MessageEvent<Float32Array>) => pushPcm(event.data);
@@ -168,6 +176,7 @@ export function useVoiceInput() {
       source.connect(analyser);
 
       const recognition = await startRecognition();
+      if (cancelled()) return;
       recognizer = recognition.session;
       stopCallback = onDone;
       // Живой транскрипт - склейка финального текста и частичного хвоста.
@@ -191,6 +200,12 @@ export function useVoiceInput() {
       preparing.value = false;
       showError(describeError(error));
       cleanup();
+    } finally {
+      if (cancelled()) {
+        // Отменили во время подготовки: гасим поток и контекст, записи не будет.
+        preparing.value = false;
+        cleanup();
+      }
     }
   }
 
@@ -221,6 +236,14 @@ export function useVoiceInput() {
   }
 
   async function stop(): Promise<void> {
+    // Отмена во время подготовки модели: запись еще не началась, но
+    // отпущенная клавиша push-to-talk не должна включать ее задним числом.
+    if (preparing.value) {
+      startToken += 1;
+      preparing.value = false;
+      cleanup();
+      return;
+    }
     if (!recording.value) return;
     recording.value = false;
     transcriptWatcher?.();

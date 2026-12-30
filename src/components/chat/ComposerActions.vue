@@ -1,16 +1,36 @@
 <script setup lang="ts">
+import { computed } from "vue";
+
+import type { TooltipContent } from "../../lib/modules/tooltip";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 import Icon from "../ui/Icon.vue";
 
-defineProps<{
+const props = defineProps<{
   /** Идет ход: рядом с отправкой показываем стоп. */
   running: boolean;
   /** Claude еще отвечает: отправка встанет в очередь, а не уйдет сразу. */
   queueing: boolean;
   /** Отправлять нечего. */
   disabled: boolean;
+  /** Отправка заблокирована (например, папка сессии удалена): причина в тултипе. */
+  blockedReason?: string | null;
 }>();
 
 defineEmits<{ stop: []; send: [] }>();
+
+const sendTip = computed<TooltipContent>(() => {
+  if (props.blockedReason) {
+    return { description: "Отправить сообщение", note: props.blockedReason };
+  }
+  if (props.disabled) {
+    return { description: "Отправить сообщение", note: "Пусто: напишите текст или прикрепите файл" };
+  }
+  if (props.queueing) {
+    return { description: "Встанет в очередь: Claude еще отвечает", keys: ["Enter"] };
+  }
+  return { description: "Отправить сообщение", keys: ["Enter"] };
+});
+const stopTip: TooltipContent = { description: "Остановить текущий ход", keys: ["Esc"] };
 </script>
 
 <template>
@@ -21,7 +41,7 @@ defineEmits<{ stop: []; send: [] }>();
       v-if="running"
       key="stop"
       class="stop"
-      title="Остановить текущий ход (Esc)"
+      v-tooltip="stopTip"
       aria-label="Остановить"
       @click="$emit('stop')"
     >
@@ -31,9 +51,9 @@ defineEmits<{ stop: []; send: [] }>();
       key="send"
       class="send"
       :class="{ queueing }"
-      :title="queueing ? 'Встанет в очередь: Claude еще отвечает (Enter)' : 'Отправить (Enter)'"
+      v-tooltip="sendTip"
       aria-label="Отправить"
-      :disabled="disabled"
+      :disabled="disabled || Boolean(blockedReason)"
       @click="$emit('send')"
     >
       <Icon name="arrowUp" :size="18" />

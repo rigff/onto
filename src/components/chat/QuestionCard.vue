@@ -5,6 +5,7 @@ import { resolvePermission, resolveQuestion } from "../../lib/modules/session-ma
 import { canTakeAutofocus, onArrowNavigate } from "../../lib/modules/ui-focus";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 interface QuestionOption {
   label: string;
@@ -121,65 +122,70 @@ async function submit(): Promise<void> {
       class="card-toggle"
       :aria-expanded="!collapsed"
       aria-controls="question-card-body"
-      :title="collapsed ? 'Развернуть вопрос' : 'Свернуть вопрос'"
+      v-tooltip="collapsed ? 'Развернуть вопрос' : 'Свернуть вопрос'"
       @click="collapsed = !collapsed"
     >
       <Icon class="row-icon" name="chevron" :size="12" :rotate="collapsed ? 0 : 90" />
       <span class="card-heading">{{ heading }}</span>
       <span v-if="collapsed" class="card-preview">{{ preview }}</span>
     </button>
-    <template v-if="!collapsed">
-      <div id="question-card-body" class="question-body">
-        <div v-for="(question, qi) in questions" :key="qi" class="question" :class="{ missing: !isAnswered(qi) }">
-          <p v-if="showsHeader(question, qi)" class="question-header">{{ question.header }}</p>
-          <p class="question-text">{{ question.question }}</p>
-          <div class="options">
-            <button
-              v-for="option in question.options"
-              :key="option.label"
-              class="option"
-              :class="{
-                selected: isChosen(qi, option.label) && !isCustomActive(qi),
-                multi: question.multiSelect,
-              }"
-              :aria-pressed="isChosen(qi, option.label)"
-              @click="toggle(qi, option, question.multiSelect)"
-            >
-              <span class="option-mark">
-                <Icon v-if="isChosen(qi, option.label)" name="check" :size="11" />
-              </span>
-              <span class="option-body">
-                <span class="option-label">{{ option.label }}</span>
-                <span v-if="option.description" class="option-desc">{{ option.description }}</span>
-              </span>
-            </button>
-            <input
-              v-model="custom[qi]"
-              class="option-other"
-              :placeholder="question.multiSelect ? 'Свой вариант (несколько через запятую)...' : 'Свой вариант ответа...'"
-            />
-            <p v-if="overridesChoice(qi)" class="option-note">
-              Уйдет только свой вариант: выбранные варианты не учитываются.
-            </p>
+    <Transition name="fold">
+      <div v-if="!collapsed" class="question-fold fold">
+        <div class="fold-inner">
+          <div id="question-card-body" class="question-body">
+            <div v-for="(question, qi) in questions" :key="qi" class="question" :class="{ missing: !isAnswered(qi) }">
+              <p v-if="showsHeader(question, qi)" class="question-header">{{ question.header }}</p>
+              <p class="question-text">{{ question.question }}</p>
+              <div class="options">
+                <button
+                  v-for="option in question.options"
+                  :key="option.label"
+                  class="option"
+                  :class="{
+                    selected: isChosen(qi, option.label) && !isCustomActive(qi),
+                    multi: question.multiSelect,
+                  }"
+                  :aria-pressed="isChosen(qi, option.label)"
+                  @click="toggle(qi, option, question.multiSelect)"
+                >
+                  <span class="option-mark">
+                    <Icon v-if="isChosen(qi, option.label)" name="check" :size="11" />
+                  </span>
+                  <span class="option-body">
+                    <span class="option-label">{{ option.label }}</span>
+                    <span v-if="option.description" class="option-desc">{{ option.description }}</span>
+                  </span>
+                </button>
+                <input
+                  v-model="custom[qi]"
+                  class="option-other"
+                  :placeholder="question.multiSelect ? 'Свой вариант (несколько через запятую)...' : 'Свой вариант ответа...'"
+                />
+                <p v-if="overridesChoice(qi)" class="option-note">
+                  Уйдет только свой вариант: выбранные варианты не учитываются.
+                </p>
+              </div>
+              <p v-if="!isAnswered(qi)" class="question-missing">Нужен ответ: выберите вариант или впишите свой.</p>
+            </div>
           </div>
-          <p v-if="!isAnswered(qi)" class="question-missing">Нужен ответ: выберите вариант или впишите свой.</p>
+          <div class="actions" @keydown="onArrowNavigate">
+            <p v-if="!allAnswered" id="question-missing-hint" class="missing-summary">
+              Ответьте на все вопросы
+            </p>
+            <button class="deny" @click="resolvePermission(tab.id, false)">Отклонить</button>
+            <button
+              class="submit"
+              :disabled="!allAnswered"
+              v-tooltip="allAnswered ? 'Отправить ответы' : 'Ответьте на все вопросы, чтобы отправить'"
+              :aria-describedby="allAnswered ? undefined : 'question-missing-hint'"
+              @click="submit"
+            >
+              Ответить
+            </button>
+          </div>
         </div>
       </div>
-      <div class="actions" @keydown="onArrowNavigate">
-        <p v-if="!allAnswered" id="question-missing-hint" class="missing-summary">
-          Ответьте на все вопросы
-        </p>
-        <button class="deny" @click="resolvePermission(tab.id, false)">Отклонить</button>
-        <button
-          class="submit"
-          :disabled="!allAnswered"
-          :aria-describedby="allAnswered ? undefined : 'question-missing-hint'"
-          @click="submit"
-        >
-          Ответить
-        </button>
-      </div>
-    </template>
+    </Transition>
   </div>
 </template>
 
@@ -192,7 +198,7 @@ async function submit(): Promise<void> {
   border-radius: var(--radius);
   display: flex;
   flex-direction: column;
-  max-height: min(50vh, 38dvh);
+  max-height: min(calc(var(--viewport-h, 100vh) * 50 / 100), calc(var(--viewport-h, 100vh) * 38 / 100));
   overflow: hidden;
 }
 
@@ -205,7 +211,19 @@ async function submit(): Promise<void> {
   text-transform: uppercase;
 }
 
-/* Тело вопросов скроллится отдельно, кнопки решения всегда видны в футере. */
+/* Тело вопросов скроллится отдельно, кнопки решения всегда видны в футере.
+   Обертка сворачивания растягивается на остаток высоты карточки. */
+.question-fold {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.question-fold .fold-inner {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .question-body {
   flex: 1 1 auto;
   min-height: 0;

@@ -1,26 +1,44 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { save } from "@tauri-apps/plugin-dialog";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
-import { openInExplorer, saveTextFile } from "../../lib/api/files";
+import { openInExplorer } from "../../lib/api/files";
 import { isTauri } from "../../lib/api/transport";
 import { copyText } from "../../lib/modules/code-copy";
-import { downloadMarkdown, exportFileName, exportSessionToMarkdown } from "../../lib/modules/session-export";
-import { refreshRecentSessions, reloadSession } from "../../lib/modules/session-manager";
+import { changeReviewScope, closeChangeReview } from "../../lib/modules/change-review-dialog";
+import { exportSessionMarkdown } from "../../lib/modules/session-export-action";
+import { forgetFolderSessions, refreshRecentSessions, reloadSession } from "../../lib/modules/session-manager";
 import { resetSearch, searchOpen, selectedFeedText, toggleSearch } from "../../lib/modules/session-search";
 import { settingsTabActive } from "../../lib/modules/settings-tab";
+import { detectWorktreeRecord, type WorktreeRecord } from "../../lib/modules/worktrees";
+import { requestSpecEdit } from "../../lib/modules/session-spec";
+import { closeHandoffDialog, handoffDialogTabId } from "../../lib/modules/handoff-dialog";
+import { closeRetroDialog, retroDialogTabId } from "../../lib/modules/retro-dialog";
+import { capabilitiesDialogTabId, closeCapabilitiesDialog } from "../../lib/modules/capabilities-dialog";
+import { closeNightDialog, nightDialogTabId } from "../../lib/modules/night-dialog";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import ChangeReviewDialog from "./ChangeReviewDialog.vue";
 import Composer from "./Composer.vue";
 import MessageList from "./MessageList.vue";
+import SessionGitControl from "./SessionGitControl.vue";
 import ModelSwitcher from "./ModelSwitcher.vue";
 import PermissionCard from "./PermissionCard.vue";
 import PlanApprovalCard from "./PlanApprovalCard.vue";
 import QuestionCard from "./QuestionCard.vue";
 import QueuePanel from "./QueuePanel.vue";
+import RetroDialog from "./RetroDialog.vue";
+import CapabilitiesDialog from "./CapabilitiesDialog.vue";
+import NightShiftDialog from "./NightShiftDialog.vue";
 import SessionTitle from "./SessionTitle.vue";
 import StatusBar from "./StatusBar.vue";
 import TasksPanel from "./TasksPanel.vue";
+import HandoffDialog from "./HandoffDialog.vue";
+import { refreshFolderExists } from "../../lib/modules/session-folder";
+import SessionFolderMissingBanner from "./SessionFolderMissingBanner.vue";
+import SessionSpecCard from "./SessionSpecCard.vue";
+import WorktreeDialog from "./WorktreeDialog.vue";
+import type { TooltipContent } from "../../lib/modules/tooltip";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ tab: SessionTab }>();
 
@@ -30,6 +48,67 @@ const reloadError = ref<string | null>(null);
 let reloadErrorTimer: number | undefined;
 /** Проводник есть только на машине с приложением: в браузере кнопка не нужна. */
 const canOpenExplorer = isTauri();
+
+const cwdTip = computed<TooltipContent>(() => ({
+  description: "Копировать путь",
+  lines: [props.tab.cwd],
+}));
+const specTip: TooltipContent = {
+  title: "Задача сессии",
+  description: "Цель, критерии приемки, ограничения",
+};
+const searchTip: TooltipContent = { title: "Поиск по сессии", keys: ["Ctrl+F"] };
+const reloadTip = computed<TooltipContent>(() => ({
+  title: "Обновить сессию",
+  description: "Перечитать историю с диска",
+  keys: ["Ctrl+R"],
+  note: props.tab.busy ? "Идет ход: дождитесь его конца" : undefined,
+}));
+const exportTip = computed<TooltipContent>(() => ({
+  title: "Экспортировать сессию в Markdown",
+  keys: ["Ctrl+Shift+S"],
+  note: exporting.value ? "Экспорт уже идет..." : undefined,
+}));
+const worktreeTip = computed<TooltipContent | null>(() => {
+  const record = worktreeRecord.value;
+  if (!record) return null;
+  return {
+    title: `Worktree ${record.branch}`,
+    description: record.baseBranch ? `Базовая ветка: ${record.baseBranch}` : "Папка worktree сессии",
+    note: "Клик - слить ветку в базовую или удалить папку",
+  };
+});
+
+/** Сессия живет в worktree: вход в экран слияния и удаления в шапке.
+ *  Запись ищем в localStorage и в самом git (сессия с другого устройства). */
+const worktreeRecord = ref<WorktreeRecord | null>(null);
+const worktreeDialogOpen = ref(false);
+let worktreeDetectId = 0;
+
+async function refreshWorktreeRecord(): Promise<void> {
+  const requestId = ++worktreeDetectId;
+  try {
+    const record = await detectWorktreeRecord(props.tab.cwd);
+    if (requestId === worktreeDetectId) worktreeRecord.value = record;
+  } catch {
+    if (requestId === worktreeDetectId) worktreeRecord.value = null;
+  }
+}
+
+watch(
+  () => props.tab.cwd,
+  () => {
+    void refreshWorktreeRecord();
+  },
+  { immediate: true },
+);
+
+function onWorktreeRemoved(): void {
+  worktreeDialogOpen.value = false;
+  worktreeRecord.value = null;
+  // Папки worktree больше нет: закрываем ее вкладки и убираем сессии из списка.
+  void forgetFolderSessions(props.tab.cwd);
+}
 
 /** Короткая подпись у пути: копирование или ошибка открытия папки, гаснет сама. */
 const cwdNotice = ref<{ text: string; error: boolean } | null>(null);
@@ -65,28 +144,15 @@ function showExportStatus(text: string | null, error = false): void {
   }, 3000);
 }
 
-/** Экспорт переписки в Markdown: в окне - диалог сохранения, в браузере - скачивание. */
+/** Экспорт переписки в Markdown: в окне диалог сохранения, в браузере скачивание. */
 async function exportSession(): Promise<void> {
   if (exporting.value) return;
   exporting.value = true;
   showExportStatus(null);
-  const current = props.tab;
-  const fileName = exportFileName(current.title);
-  const markdown = exportSessionToMarkdown(current, new Date());
   try {
-    if (isTauri()) {
-      const path = await save({
-        title: "Экспорт сессии",
-        defaultPath: fileName,
-        filters: [{ name: "Markdown", extensions: ["md"] }],
-      });
-      if (!path) return;
-      await saveTextFile(path, markdown);
-      showExportStatus("Файл сохранен");
-    } else {
-      downloadMarkdown(fileName, markdown);
-      showExportStatus("Скачивание начато");
-    }
+    const result = await exportSessionMarkdown(props.tab);
+    if (result === "cancelled") return;
+    showExportStatus(result === "saved" ? "Файл сохранен" : "Скачивание начато");
   } catch (error) {
     showExportStatus(error instanceof Error ? error.message : "Не удалось сохранить файл", true);
   } finally {
@@ -123,6 +189,21 @@ function onSessionKeydown(event: KeyboardEvent): void {
 
 onMounted(() => window.addEventListener("keydown", onSessionKeydown));
 onBeforeUnmount(() => window.removeEventListener("keydown", onSessionKeydown));
+
+// Папку сессии могли удалить вне Onto (worktree убрали в терминале или
+// вручную): проверяем при открытии и при возврате фокуса в окно.
+function onFolderCheckFocus(): void {
+  void refreshFolderExists(props.tab.cwd);
+}
+watch(
+  () => props.tab.cwd,
+  (cwd) => {
+    void refreshFolderExists(cwd);
+  },
+  { immediate: true },
+);
+onMounted(() => window.addEventListener("focus", onFolderCheckFocus));
+onBeforeUnmount(() => window.removeEventListener("focus", onFolderCheckFocus));
 
 // Поиск относится к конкретной сессии: при смене вкладки он закрывается.
 watch(() => props.tab.id, () => resetSearch());
@@ -178,7 +259,7 @@ async function reload(): Promise<void> {
         <div class="cwd-row">
           <button
             class="session-cwd"
-            :title="`Копировать путь: ${tab.cwd}`"
+            v-tooltip="cwdTip"
             @click="copyPath"
           >
             {{ tab.cwd }}
@@ -189,7 +270,7 @@ async function reload(): Promise<void> {
           <button
             v-if="canOpenExplorer"
             class="open-cwd"
-            title="Открыть папку в проводнике"
+            v-tooltip="{ description: 'Открыть папку в проводнике' }"
             @click="openFolder"
           >
             <Icon class="row-icon" name="folderOpen" :size="12" />
@@ -206,10 +287,31 @@ async function reload(): Promise<void> {
           {{ exportStatus.text }}
         </span>
         <span v-if="reloadError" class="reload-error" role="status">{{ reloadError }}</span>
+        <SessionGitControl :tab="tab" />
+        <ModelSwitcher :tab="tab" />
+        <button
+          class="spec-toggle"
+          v-tooltip="specTip"
+          aria-label="Задача сессии"
+          @click="requestSpecEdit"
+        >
+          <Icon name="pin" :size="14" />
+        </button>
+        <button
+          v-if="worktreeRecord"
+          class="worktree-toggle"
+          v-tooltip="worktreeTip"
+          aria-label="Worktree сессии"
+          :aria-expanded="worktreeDialogOpen"
+          aria-haspopup="dialog"
+          @click="worktreeDialogOpen = true"
+        >
+          <Icon name="gitBranch" :size="14" />
+        </button>
         <button
           class="search-toggle"
           :class="{ active: searchOpen }"
-          title="Поиск по сессии (Ctrl+F)"
+          v-tooltip="searchTip"
           aria-keyshortcuts="Control+F"
           :aria-expanded="searchOpen"
           @mousedown="onSearchMouseDown"
@@ -217,12 +319,11 @@ async function reload(): Promise<void> {
         >
           <Icon name="search" :size="14" />
         </button>
-        <ModelSwitcher :tab="tab" />
         <button
           class="reload"
           :class="{ spinning: reloading }"
           :disabled="tab.busy"
-          title="Обновить сессию: перечитать историю с диска (Ctrl+R)"
+          v-tooltip="reloadTip"
           aria-keyshortcuts="Control+R"
           @click="reload"
         >
@@ -231,7 +332,7 @@ async function reload(): Promise<void> {
         <button
           class="export-toggle"
           :disabled="exporting"
-          title="Экспортировать сессию в Markdown (Ctrl+Shift+S)"
+          v-tooltip="exportTip"
           aria-keyshortcuts="Control+Shift+S"
           @click="exportSession"
         >
@@ -239,6 +340,8 @@ async function reload(): Promise<void> {
         </button>
       </div>
     </header>
+    <SessionSpecCard :key="`spec-${tab.id}`" :tab="tab" />
+    <SessionFolderMissingBanner :cwd="tab.cwd" />
     <!-- Свой экземпляр ленты на вкладку: состояние карточек и прокрутки
          не переезжает между сессиями, окно рендера стартует с хвоста. -->
     <MessageList :key="tab.id" :tab="tab" />
@@ -257,6 +360,35 @@ async function reload(): Promise<void> {
     <QueuePanel :tab-id="tab.id" :items="tab.queued" />
     <Composer :tab="tab" />
     <StatusBar :tab="tab" />
+    <ChangeReviewDialog
+      v-if="changeReviewScope && changeReviewScope.tabId === tab.id"
+      :tab="tab"
+      :scope="changeReviewScope"
+      @close="closeChangeReview"
+    />
+    <WorktreeDialog
+      v-if="worktreeDialogOpen"
+      :tab="tab"
+      :record="worktreeRecord"
+      @close="worktreeDialogOpen = false"
+      @removed="onWorktreeRemoved"
+    />
+    <HandoffDialog
+      v-if="handoffDialogTabId === tab.id"
+      :tab-id="tab.id"
+      @close="closeHandoffDialog"
+    />
+    <RetroDialog v-if="retroDialogTabId === tab.id" :tab-id="tab.id" @close="closeRetroDialog" />
+    <CapabilitiesDialog
+      v-if="capabilitiesDialogTabId === tab.id"
+      :tab-id="tab.id"
+      @close="closeCapabilitiesDialog"
+    />
+    <NightShiftDialog
+      v-if="nightDialogTabId === tab.id"
+      :tab-id="tab.id"
+      @close="closeNightDialog"
+    />
   </section>
 </template>
 
@@ -367,7 +499,7 @@ async function reload(): Promise<void> {
 .session-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
@@ -386,15 +518,22 @@ async function reload(): Promise<void> {
   color: var(--danger);
 }
 
+/* Иконки-действия одной высоты с текстовыми чипами ветки и модели: ряд
+   шапки читается как «сначала значения, потом действия». */
 .reload,
 .search-toggle,
-.export-toggle {
+.export-toggle,
+.worktree-toggle,
+.spec-toggle {
   display: inline-flex;
   align-items: center;
-  padding: 5px;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
   background: transparent;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: 10px;
   color: var(--text-faint);
   transition:
     color 0.15s ease,
@@ -406,7 +545,9 @@ async function reload(): Promise<void> {
 
 .reload:hover:not(:disabled),
 .search-toggle:hover,
-.export-toggle:hover:not(:disabled) {
+.export-toggle:hover:not(:disabled),
+.worktree-toggle:hover,
+.spec-toggle:hover {
   color: var(--text);
   background: var(--surface-high);
   border-color: var(--border);
@@ -414,7 +555,9 @@ async function reload(): Promise<void> {
 
 .reload:not(:disabled):active,
 .search-toggle:active,
-.export-toggle:not(:disabled):active {
+.export-toggle:not(:disabled):active,
+.worktree-toggle:active,
+.spec-toggle:active {
   transform: scale(0.9);
 }
 
@@ -467,7 +610,9 @@ async function reload(): Promise<void> {
 
   .reload,
   .search-toggle,
-  .export-toggle {
+  .export-toggle,
+  .worktree-toggle,
+  .spec-toggle {
     justify-content: center;
     min-width: 42px;
     min-height: 42px;
@@ -483,7 +628,9 @@ async function reload(): Promise<void> {
 
   .reload svg,
   .search-toggle svg,
-  .export-toggle svg {
+  .export-toggle svg,
+  .worktree-toggle svg,
+  .spec-toggle svg {
     width: 17px;
     height: 17px;
   }
@@ -518,7 +665,9 @@ async function reload(): Promise<void> {
   .open-cwd:active,
   .reload:not(:disabled):active,
   .search-toggle:active,
-  .export-toggle:not(:disabled):active {
+  .export-toggle:not(:disabled):active,
+  .worktree-toggle:active,
+  .spec-toggle:active {
     transform: none;
   }
 

@@ -5,8 +5,12 @@ import { autoScrollEnabled } from "../../lib/composables/useAutoScroll";
 import { useSessionSearch } from "../../lib/composables/useSessionSearch";
 import { activityCollapseMode } from "../../lib/modules/chat-activity";
 import { provideMessageIndexLookup } from "../../lib/modules/chat-stable-keys";
+import type { RestoreOutcome } from "../../lib/api/checkpoints";
 import { buildChatEntries, type ChatEntry } from "../../lib/modules/chat-entries";
 import { buildChatTurns } from "../../lib/modules/chat-minimap";
+import { describeRestoreOutcome } from "../../lib/modules/checkpoint-format";
+import { turnReviewScope } from "../../lib/modules/change-review";
+import { openChangeReview } from "../../lib/modules/change-review-dialog";
 import {
   captureChatScrollPosition,
   chatScrollPosition,
@@ -15,12 +19,17 @@ import {
 } from "../../lib/modules/chat-scroll-memory";
 import { buildMessageFiles, type MessageFileEntry } from "../../lib/modules/message-files";
 import { showMessageFiles } from "../../lib/modules/message-files-settings";
+import { provideSessionCwd } from "../../lib/modules/session-context";
 import { hasOpenTab, loadEarlierHistory, retryableApiErrorId, retryApiError } from "../../lib/modules/session-manager";
+import { revealRequest } from "../../lib/modules/session-search";
+import { uiZoom } from "../../lib/modules/ui-zoom";
 import type { DisplayMessage, SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import ActivityGroupCard from "./ActivityGroupCard.vue";
 import AssistantMessage from "./AssistantMessage.vue";
+import AutonomyContinueChip from "./AutonomyContinueChip.vue";
 import ChatMinimap from "./ChatMinimap.vue";
+import CheckpointDialog from "./CheckpointDialog.vue";
 import CommandMessage from "./CommandMessage.vue";
 import CommandOutputCard from "./CommandOutputCard.vue";
 import CompactSummaryCard from "./CompactSummaryCard.vue";
@@ -34,8 +43,38 @@ import ToolGroupCard from "./ToolGroupCard.vue";
 import ToolResultCard from "./ToolResultCard.vue";
 import ToolUseCard from "./ToolUseCard.vue";
 import UserMessage from "./UserMessage.vue";
+import VerifyCard from "./VerifyCard.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ tab: SessionTab }>();
+
+/** Открытый диалог отката: точка отката выбранного сообщения. */
+const rollbackTargetId = ref<string | null>(null);
+
+function openRollback(message: DisplayMessage): void {
+  if (!message.checkpointId || props.tab.busy) return;
+  rollbackTargetId.value = message.checkpointId;
+}
+
+/** Откат прошел: итог остается в ленте, диалог закрывается. */
+/** «Что изменилось» у сообщения: сводный diff хода по снимкам. */
+function onReviewTurn(message: DisplayMessage): void {
+  const scope = turnReviewScope(props.tab.id, message);
+  if (scope) openChangeReview(scope);
+}
+
+function onRollbackRestored(outcome: RestoreOutcome, checkpointTime: string): void {
+  props.tab.messages.push({
+    id: `checkpoint-restored-${Date.now()}-${props.tab.messages.length}`,
+    kind: "notification",
+    text: describeRestoreOutcome(outcome, checkpointTime),
+    timestampMs: Date.now(),
+  });
+  rollbackTargetId.value = null;
+}
+// Каталог сессии для карточек инструментов: относительный путь правки
+// превращается в абсолютный для «открыть в редакторе».
+provideSessionCwd(computed(() => props.tab.cwd));
 
 // Карта id -> позиция: по ней раскрытия карточек переживают перезагрузку,
 // когда история приходит с другими id сообщений.
@@ -354,7 +393,9 @@ async function applySavedScroll(saved: ChatScrollPosition): Promise<boolean> {
   if (!anchor) anchor = await revealAnchor(saved.anchorId);
   if (!anchor || !listElement.value) return false;
   const listTop = element.getBoundingClientRect().top;
-  element.scrollTop += anchor.getBoundingClientRect().top - listTop - saved.anchorOffset;
+  const zoom = uiZoom();
+  element.scrollTop +=
+    (anchor.getBoundingClientRect().top - listTop) / zoom - saved.anchorOffset;
   const arrived = Math.max(0, props.tab.messages.length - saved.messageCount);
   if (arrived > 0) unseenMessages.value = arrived;
   return true;
@@ -417,6 +458,42 @@ function rememberCurrentScrollPosition(): void {
 }
 
 onMounted(() => void restoreScrollPosition());
+
+/** Запись ленты, в которой лежит сообщение с данным id. */
+function entryContainsMessageId(entry: ChatEntry, messageId: string): boolean {
+  if (entry.kind === "message" || entry.kind === "toolCall") return entry.message.id === messageId;
+  return entry.items.some((item) => item.id === messageId);
+}
+
+/** Переход из поиска по истории: раскрываем окно ленты на нужном сообщении
+ *  (запись могла быть за его пределами и не иметь DOM) и прокручиваем к нему. */
+watch(
+  revealRequest,
+  async (request) => {
+    if (!request || request.tabId !== props.tab.id) return;
+    // Запрос одноразовый: при возврате на вкладку лента не должна снова
+    // прыгать к старому найденному сообщению.
+    revealRequest.value = null;
+    await nextTick();
+    const index = entries.value.findIndex((entry) => entryContainsMessageId(entry, request.messageId));
+    if (index < 0) return;
+    const total = entries.value.length;
+    windowStart.value = Math.max(0, index - 20);
+    windowEnd.value = index + 40 >= total ? null : index + 40;
+    await nextTick();
+    await nextTick();
+    const list = listElement.value;
+    const anchor = document.getElementById(`chat-msg-${request.messageId}`);
+    if (!list || !anchor) return;
+    stickToBottom.value = false;
+    const top =
+      list.scrollTop +
+      (anchor.getBoundingClientRect().top - list.getBoundingClientRect().top) / uiZoom() -
+      list.clientHeight / 3;
+    list.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+  },
+  { immediate: true },
+);
 
 // Последний id ленты: по нему отличаем новое сообщение внизу от догрузки
 // более ранней истории в начало (там последний id не меняется).
@@ -496,6 +573,9 @@ watch(
               :id="`chat-msg-${entry.message.id}`"
               :message="entry.message"
               :fresh="entry.message.id === freshMessageId"
+              :rollback-reason="tab.busy ? 'Дождитесь конца текущего хода' : null"
+              @rollback="openRollback(entry.message)"
+              @review="onReviewTurn(entry.message)"
             />
             <AssistantMessage
               v-else-if="entry.message.kind === 'assistant'"
@@ -530,6 +610,11 @@ watch(
               :id="`chat-msg-${entry.message.id}`"
               :message="entry.message"
             />
+            <AutonomyContinueChip
+              v-else-if="entry.message.kind === 'autonomy_continue'"
+              :id="`chat-msg-${entry.message.id}`"
+              :message="entry.message"
+            />
             <CommandMessage
               v-else-if="entry.message.kind === 'command'"
               :id="`chat-msg-${entry.message.id}`"
@@ -550,6 +635,11 @@ watch(
               :id="`chat-msg-${entry.message.id}`"
               :message="entry.message"
             />
+            <VerifyCard
+              v-else-if="entry.message.kind === 'verify'"
+              :id="`chat-msg-${entry.message.id}`"
+              :message="entry.message"
+            />
           </template>
         </template>
         <StreamingMessage v-if="tab.streamingText" :block="tab.streamingText" />
@@ -561,7 +651,7 @@ watch(
       <button
         v-if="!stickToBottom"
         class="scroll-bottom"
-        :title="unseenMessages > 0 ? `Прокрутить вниз: новых сообщений ${unseenMessages}` : 'Прокрутить вниз'"
+        v-tooltip="unseenMessages > 0 ? `Прокрутить вниз: новых сообщений ${unseenMessages}` : 'Прокрутить вниз'"
         :aria-label="unseenMessages > 0 ? `Прокрутить вниз: новых сообщений ${unseenMessages}` : 'Прокрутить вниз'"
         @click="jumpToBottom"
       >
@@ -582,6 +672,13 @@ watch(
       :matches="searchMatches"
       :current="searchCurrent"
       @navigate="navigateSearch"
+    />
+    <CheckpointDialog
+      v-if="rollbackTargetId"
+      :tab="tab"
+      :checkpoint-id="rollbackTargetId"
+      @close="rollbackTargetId = null"
+      @restored="onRollbackRestored"
     />
   </div>
 </template>

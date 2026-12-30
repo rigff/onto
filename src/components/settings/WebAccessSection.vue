@@ -2,6 +2,7 @@
 import { isTauri, logoutWeb } from "../../lib/api/transport";
 import { useWebAccess } from "../../lib/composables/useWebAccess";
 import WebAccessConnection from "./WebAccessConnection.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const isWindow = isTauri();
 const { info, busy, error, draft, dirty, saved, save, regenerate } = useWebAccess();
@@ -30,7 +31,7 @@ const { info, busy, error, draft, dirty, saved, save, regenerate } = useWebAcces
             class="web-save"
             :class="{ saved }"
             :disabled="busy || !dirty"
-            :title="dirty ? 'Применить настройки доступа' : 'Изменений нет'"
+            v-tooltip="dirty ? 'Применить настройки доступа' : 'Изменений нет'"
             @click="save"
           >
             {{ busy ? "Применяю..." : saved ? "Сохранено" : "Сохранить" }}
@@ -49,7 +50,7 @@ const { info, busy, error, draft, dirty, saved, save, regenerate } = useWebAcces
       />
     </template>
     <template v-else>
-      <p class="section-hint">Вы открыли Onto в браузере на другом устройстве</p>
+      <p class="web-browser-hint">Вы открыли Onto в браузере на другом устройстве</p>
       <p class="web-hint">
         Доступом управляют в приложении Onto на основной машине, а здесь можно выйти на этом устройстве.
       </p>
@@ -70,7 +71,8 @@ const { info, busy, error, draft, dirty, saved, save, regenerate } = useWebAcces
   color: var(--text);
 }
 
-.section-hint {
+.section-hint,
+.web-browser-hint {
   margin: 3px 0 10px;
   font-size: 12px;
   color: var(--text-dim);
@@ -183,7 +185,8 @@ const { info, busy, error, draft, dirty, saved, save, regenerate } = useWebAcces
     font-size: 16px;
   }
 
-  .section-hint {
+  .section-hint,
+  .web-browser-hint {
     margin-bottom: 12px;
     font-size: 13px;
   }

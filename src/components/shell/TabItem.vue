@@ -2,9 +2,11 @@
 import { computed } from "vue";
 
 import { hasComposerDraft } from "../../lib/modules/composer-drafts";
+import { isAutonomyActive } from "../../lib/modules/autonomy";
 import { TAB_STATUS_LABELS, tabStatus } from "../../lib/modules/tab-status";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ tab: SessionTab; active: boolean }>();
 
@@ -19,17 +21,19 @@ function onAuxClick(event: MouseEvent): void {
 
 const status = computed(() => tabStatus(props.tab));
 const hasDraft = computed(() => hasComposerDraft(props.tab.id));
+const autonomous = computed(() => isAutonomyActive(props.tab.id));
 
 /** Подсказка: имя, пометка просмотра и что происходит в сессии сейчас. */
 const tooltip = computed(() => {
   const preview = props.tab.pinned ? "" : " (просмотр: закроется при переходе)";
   const draft = hasDraft.value ? " · есть черновик" : "";
-  return `${props.tab.title}${preview} · ${TAB_STATUS_LABELS[status.value]}${draft}`;
+  const auto = autonomous.value ? " · автопилот активен" : "";
+  return `${props.tab.title}${preview} · ${TAB_STATUS_LABELS[status.value]}${draft}${auto}`;
 });
 </script>
 
 <template>
-  <div class="tab" :class="{ active, preview: !tab.pinned }" :title="tooltip" @auxclick="onAuxClick">
+  <div class="tab" :class="{ active, preview: !tab.pinned }" v-tooltip="tooltip" @auxclick="onAuxClick">
     <button
       class="tab-main"
       :aria-current="active ? 'page' : undefined"
@@ -37,6 +41,14 @@ const tooltip = computed(() => {
     >
       <span class="tab-dot" :class="status" aria-hidden="true" />
       <span class="tab-title">{{ tab.title }}</span>
+      <span
+        v-if="autonomous"
+        class="tab-auto"
+        role="img"
+        aria-label="Автопилот активен"
+      >
+        <Icon name="autopilot" :size="11" />
+      </span>
       <span class="sr-only">{{ TAB_STATUS_LABELS[status] }}</span>
     </button>
     <span
@@ -44,7 +56,7 @@ const tooltip = computed(() => {
       class="tab-draft"
       role="img"
       aria-label="Есть неотправленный черновик"
-      title="Есть неотправленный черновик"
+      v-tooltip="'Есть неотправленный черновик'"
     >
       <Icon name="pencil" :size="11" />
     </span>
@@ -52,7 +64,7 @@ const tooltip = computed(() => {
       v-if="!tab.pinned"
       class="tab-pin"
       :aria-label="`Закрепить вкладку «${tab.title}»`"
-      title="Закрепить вкладку: не закроется при переходе"
+      v-tooltip="'Закрепить вкладку: не закроется при переходе'"
       @click.stop="$emit('pin')"
     >
       <Icon name="pin" :size="12" />
@@ -60,7 +72,7 @@ const tooltip = computed(() => {
     <button
       class="tab-close"
       :aria-label="`Закрыть вкладку «${tab.title}»`"
-      title="Закрыть сессию"
+      v-tooltip="'Закрыть сессию'"
       @click.stop="$emit('close')"
     >
       <Icon name="x" :size="12" />
@@ -166,6 +178,14 @@ const tooltip = computed(() => {
 .tab-title {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Автопилот активен: маленький значок play в круге рядом с именем. */
+.tab-auto {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--accent);
 }
 
 /* Черновик в неактивной вкладке: карандаш рядом с крестиком, чтобы текст

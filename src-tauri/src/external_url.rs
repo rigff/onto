@@ -1,8 +1,9 @@
 //! Открытие внешних ссылок браузером по умолчанию: WebView не должен уходить
 //! со страницы приложения по клику на ссылку в чате.
 
-/// Разрешенные схемы: веб и почта. file:, javascript: и прочее не открываем.
-const ALLOWED_SCHEMES: [&str; 3] = ["http://", "https://", "mailto:"];
+/// Разрешенные схемы: веб, почта и ссылки редактора VS Code (vscode://file/...).
+/// file:, javascript: и прочее не открываем.
+const ALLOWED_SCHEMES: [&str; 4] = ["http://", "https://", "mailto:", "vscode://"];
 
 /// Открывает ссылку системным обработчиком по умолчанию.
 pub fn open_external_url(url: String) -> Result<(), String> {
@@ -120,5 +121,15 @@ mod tests {
         assert!(open_local_file("   ".to_string()).is_err());
         assert!(open_local_file("D:/onto-definitely-missing-file-xyz.txt".to_string()).is_err());
         assert!(open_local_file("bad\npath".to_string()).is_err());
+    }
+
+    #[test]
+    fn allows_editor_scheme_and_rejects_others() {
+        assert!(has_allowed_scheme("vscode://file/c:/work/onto/src/App.vue:10"));
+        assert!(has_allowed_scheme("vscode://file/Users/onto/src/App.vue:10"));
+        assert!(has_allowed_scheme("https://example.com"));
+        assert!(!has_allowed_scheme("file:///etc/passwd"));
+        assert!(!has_allowed_scheme("javascript:alert(1)"));
+        assert!(!has_allowed_scheme("vscode://"));
     }
 }

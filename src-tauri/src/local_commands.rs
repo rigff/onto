@@ -75,41 +75,51 @@ fn scan_commands(dir: &Path) -> Vec<LocalCommand> {
 
 /// Достает name, description и argument-hint из YAML-шапки markdown-файла.
 fn parse_frontmatter(markdown: &str) -> (Option<String>, String, String) {
+    let fields = parse_frontmatter_fields(markdown);
+    (
+        fields.get("name").filter(|value| !value.is_empty()).cloned(),
+        fields.get("description").cloned().unwrap_or_default(),
+        fields.get("argument-hint").cloned().unwrap_or_default(),
+    )
+}
+
+/// Поля YAML-шапки markdown-файла (между двумя "---"): ключи в нижнем
+/// регистре, значения без кавычек. Строки с отступом - продолжение значения
+/// предыдущего ключа (блок >, | или перенос длинной строки): склеиваются
+/// пробелом. Общий для команд, скиллов и подагентов.
+pub(crate) fn parse_frontmatter_fields(markdown: &str) -> std::collections::BTreeMap<String, String> {
+    let mut fields = std::collections::BTreeMap::new();
     let mut lines = markdown.lines();
     if lines.next().map(str::trim) != Some("---") {
-        return (None, String::new(), String::new());
+        return fields;
     }
-    let mut name: Option<String> = None;
-    let mut description = String::new();
-    let mut argument_hint = String::new();
-    let mut block: Option<&str> = None;
+    let mut current: Option<String> = None;
     for line in lines {
         let trimmed = line.trim();
         if trimmed == "---" {
             break;
         }
-        // Строки с отступом - продолжение многострочного значения (блок >).
         if line.starts_with(' ') || line.starts_with('\t') {
-            if block == Some("description") && !trimmed.is_empty() {
-                if !description.is_empty() {
-                    description.push(' ');
+            if let Some(key) = &current {
+                if !trimmed.is_empty() {
+                    let value = fields.entry(key.clone()).or_insert_with(String::new);
+                    if !value.is_empty() {
+                        value.push(' ');
+                    }
+                    value.push_str(trimmed);
                 }
-                description.push_str(trimmed);
             }
             continue;
         }
-        block = None;
-        if let Some(value) = trimmed.strip_prefix("name:") {
-            name = Some(unquote(value));
-        } else if let Some(value) = trimmed.strip_prefix("description:") {
-            block = Some("description");
-            description = block_value(value);
-        } else if let Some(value) = trimmed.strip_prefix("argument-hint:") {
-            block = Some("argument-hint");
-            argument_hint = block_value(value);
-        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            current = None;
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        fields.insert(key.clone(), block_value(value));
+        current = Some(key);
     }
-    (name, description, argument_hint)
+    fields
 }
 
 /// Значение ключа: пустая строка для блочного ">" или "|", иначе текст без кавычек.

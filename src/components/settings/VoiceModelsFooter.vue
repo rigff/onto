@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { vTooltip } from "../../lib/modules/tooltip-directive";
+
 defineProps<{ vadReady: boolean; lidReady: boolean; modelsDir: string }>();
 </script>
 
@@ -8,7 +10,7 @@ defineProps<{ vadReady: boolean; lidReady: boolean; modelsDir: string }>();
       Silero VAD: {{ vadReady ? "установлен" : "не установлен" }} ·
       tinylid: {{ lidReady ? "установлен" : "не установлен" }}
     </span>
-    <span class="models-dir" :title="modelsDir">{{ modelsDir }}</span>
+    <span class="models-dir" v-tooltip="modelsDir">{{ modelsDir }}</span>
   </footer>
 </template>
 

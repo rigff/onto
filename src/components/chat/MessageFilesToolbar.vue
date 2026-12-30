@@ -9,6 +9,7 @@ import {
   type MessageFilesView,
 } from "../../lib/modules/message-files-settings";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 defineProps<{
   selectedCount: number;
@@ -50,7 +51,7 @@ const VIEW_OPTIONS: { value: MessageFilesView; label: string; icon: "grid" | "li
         class="segment-button"
         :class="{ active: messageFilesSource === option.value }"
         :aria-pressed="messageFilesSource === option.value"
-        :title="option.title"
+        v-tooltip="option.title"
         @click="setMessageFilesSource(option.value)"
       >
         <Icon :name="option.icon" :size="13" />
@@ -65,7 +66,7 @@ const VIEW_OPTIONS: { value: MessageFilesView; label: string; icon: "grid" | "li
         :class="{ active: messageFilesView === option.value }"
         :aria-pressed="messageFilesView === option.value"
         :aria-label="option.label"
-        :title="option.label"
+        v-tooltip="option.label"
         @click="setMessageFilesView(option.value)"
       >
         <Icon :name="option.icon" :size="13" />
@@ -75,7 +76,7 @@ const VIEW_OPTIONS: { value: MessageFilesView; label: string; icon: "grid" | "li
       <span class="files-selected-count" aria-live="polite">Выбрано: {{ selectedCount }}</span>
       <button
         class="files-copy-files"
-        :title="canReveal ? 'Скопировать выбранные файлы в буфер обмена' : 'Скопировать пути выбранных файлов'"
+        v-tooltip="canReveal ? 'Скопировать выбранные файлы в буфер обмена' : 'Скопировать пути выбранных файлов'"
         @click="$emit('copyFiles')"
       >
         <Icon name="copy" :size="13" />
@@ -85,7 +86,7 @@ const VIEW_OPTIONS: { value: MessageFilesView; label: string; icon: "grid" | "li
       <button
         v-if="canReveal"
         class="files-copy-paths"
-        title="Скопировать пути текстом"
+        v-tooltip="'Скопировать пути текстом'"
         @click="$emit('copyPaths')"
       >
         Пути текстом
@@ -93,7 +94,7 @@ const VIEW_OPTIONS: { value: MessageFilesView; label: string; icon: "grid" | "li
       <button
         class="files-clear"
         aria-label="Очистить выделение"
-        title="Очистить выделение"
+        v-tooltip="'Очистить выделение'"
         @click="$emit('clearSelection')"
       >
         <Icon name="x" :size="12" />
@@ -103,12 +104,12 @@ const VIEW_OPTIONS: { value: MessageFilesView; label: string; icon: "grid" | "li
       v-else
       class="files-text-button"
       :disabled="visibleCount === 0"
-      :title="`Выбрать все видимые файлы: ${visibleCount}`"
+      v-tooltip="`Выбрать все видимые файлы: ${visibleCount}`"
       @click="$emit('selectAll')"
     >
       Выбрать все
     </button>
-    <span v-if="notice" class="files-notice" :class="notice.severity" role="status" :title="notice.detail">
+    <span v-if="notice" class="files-notice" :class="notice.severity" role="status" v-tooltip="notice.detail">
       {{ notice.text }}
     </span>
   </div>

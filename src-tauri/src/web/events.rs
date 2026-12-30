@@ -19,6 +19,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use super::WebState;
+use crate::autonomy::{AutonomySink, AutonomyState};
 use crate::claude::session_process::SessionEventSink;
 use crate::models::SessionEvent;
 use crate::session_titles::{SessionTitleChange, SessionTitlesSink};
@@ -116,6 +117,25 @@ impl WsSessionTitlesSink {
 impl SessionTitlesSink for WsSessionTitlesSink {
     fn titles_changed(&self, change: &SessionTitleChange) {
         if let Ok(message) = serde_json::to_string(&serde_json::json!({ "sessionTitle": change })) {
+            self.clients.broadcast_json(&message);
+        }
+    }
+}
+
+/// Слушатель автопилота: шлет изменения его состояния в веб-сокеты.
+pub struct WsAutonomySink {
+    clients: Arc<WsClients>,
+}
+
+impl WsAutonomySink {
+    pub fn new(clients: Arc<WsClients>) -> Self {
+        Self { clients }
+    }
+}
+
+impl AutonomySink for WsAutonomySink {
+    fn state_changed(&self, states: &[AutonomyState]) {
+        if let Ok(message) = serde_json::to_string(&serde_json::json!({ "autonomy": states })) {
             self.clients.broadcast_json(&message);
         }
     }

@@ -5,6 +5,7 @@ import { isChatExpanded, rememberChatExpanded } from "../../lib/modules/chat-exp
 import { oneLine } from "../../lib/modules/tool-format";
 import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = withDefaults(defineProps<{ message: DisplayMessage; nested?: boolean }>(), {
   nested: false,
@@ -27,7 +28,7 @@ function toggle(): void {
   <div class="tool-result" :class="{ error: message.isError, nested }">
     <button
       class="result-header"
-      :title="firstLine || undefined"
+      v-tooltip="firstLine || undefined"
       :aria-expanded="expanded"
       @click="toggle"
     >
@@ -35,7 +36,13 @@ function toggle(): void {
       <span class="result-label">{{ message.isError ? "Результат (ошибка)" : "Результат" }}</span>
       <span v-if="preview" class="result-preview">{{ preview }}</span>
     </button>
-    <pre v-if="expanded" class="result-text">{{ message.text }}</pre>
+    <Transition name="fold">
+      <div v-if="expanded" class="result-fold fold">
+        <div class="fold-inner">
+          <pre class="result-text">{{ message.text }}</pre>
+        </div>
+      </div>
+    </Transition>
   </div>
 </template>
 

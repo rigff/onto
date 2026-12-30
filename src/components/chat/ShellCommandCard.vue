@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 defineProps<{ message: DisplayMessage }>();
 </script>
 
 <template>
-  <div class="shell-command" title="Shell-команда: выполнена локально в каталоге сессии">
+  <div class="shell-command" v-tooltip="'Shell-команда: выполнена локально в каталоге сессии'">
     <span class="shell-prompt">
       <Icon class="row-icon" name="terminal" :size="13" />
       <span class="shell-sign">$</span>

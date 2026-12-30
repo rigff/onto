@@ -2,6 +2,7 @@
 import { useTurnActivity } from "../../lib/composables/useTurnActivity";
 import type { SessionTab } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ tab: SessionTab }>();
 
@@ -15,7 +16,7 @@ const { activity } = useTurnActivity(() => props.tab);
     </span>
     <Transition name="turn-text" mode="out-in">
       <span :key="`${activity.label}|${activity.phase}`" class="turn-text">
-        <span class="turn-label" :title="activity.label">{{ activity.label }}</span>
+        <span class="turn-label" v-tooltip="activity.label">{{ activity.label }}</span>
         <span class="turn-meta">{{ activity.elapsedLabel }} · {{ activity.phaseLabel }}</span>
       </span>
     </Transition>

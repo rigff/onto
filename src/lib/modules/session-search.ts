@@ -4,6 +4,24 @@ import { ref } from "vue";
 // Состояние общее для кнопки в шапке и панели поиска над лентой.
 export const searchOpen = ref(false);
 export const searchQuery = ref("");
+/** Сколько совпадений сейчас подсвечено в отрисованной ленте. */
+export const searchMatchCount = ref(0);
+/** Подсветка по словам после перехода из поиска по истории: там совпадение
+ *  ищется по всем словам запроса, а не по целой фразе. Действует, пока
+ *  запрос в панели совпадает с тем, что пришел из истории. */
+export const searchTokenHighlight = ref<{ query: string; tokens: string[] } | null>(null);
+
+/** Просьба показать сообщение в окне ленты (переход из поиска по истории). */
+export interface RevealRequest {
+  tabId: string;
+  messageId: string;
+  nonce: number;
+}
+export const revealRequest = ref<RevealRequest | null>(null);
+
+export function requestMessageReveal(tabId: string, messageId: string): void {
+  revealRequest.value = { tabId, messageId, nonce: Date.now() };
+}
 
 /** Короткий текст в одну строку - пригодный запрос поиска. */
 function normalizeSelection(raw: string): string {
@@ -30,6 +48,7 @@ export function openSearch(): void {
 export function closeSearch(): void {
   searchOpen.value = false;
   searchQuery.value = "";
+  searchTokenHighlight.value = null;
 }
 
 /** Выделенный в ленте текст подставляется в запрос, если поле пустое. */
@@ -47,6 +66,7 @@ export function toggleSearch(selectedText = ""): void {
 export function resetSearch(): void {
   searchOpen.value = false;
   searchQuery.value = "";
+  searchTokenHighlight.value = null;
 }
 
 /** Ctrl+F при уже открытой панели: фокус и выделение возвращаются в поле. */

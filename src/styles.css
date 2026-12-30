@@ -253,28 +253,63 @@ textarea {
   opacity: 0;
 }
 
-.overlay-dialog-enter-active :is(.dialog, .picker, .viewer, .popover) {
+.overlay-dialog-enter-active :is(.dialog, .picker, .viewer, .popover, .night-dialog, .caps-dialog, .review-dialog, .checkpoint-dialog, .retro-dialog, .handoff-dialog, .worktree-dialog, .git-commit-dialog, .memory-dialog, .history-dialog) {
   transition:
     opacity 0.18s ease,
     transform 0.24s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.overlay-dialog-leave-active :is(.dialog, .picker, .viewer, .popover) {
+.overlay-dialog-leave-active :is(.dialog, .picker, .viewer, .popover, .night-dialog, .caps-dialog, .review-dialog, .checkpoint-dialog, .retro-dialog, .handoff-dialog, .worktree-dialog, .git-commit-dialog, .memory-dialog, .history-dialog) {
   transition:
     opacity 0.12s ease,
     transform 0.14s ease-in;
 }
 
-.overlay-dialog-enter-from :is(.dialog, .picker, .viewer, .popover),
-.overlay-dialog-leave-to :is(.dialog, .picker, .viewer, .popover) {
+.overlay-dialog-enter-from :is(.dialog, .picker, .viewer, .popover, .night-dialog, .caps-dialog, .review-dialog, .checkpoint-dialog, .retro-dialog, .handoff-dialog, .worktree-dialog, .git-commit-dialog, .memory-dialog, .history-dialog),
+.overlay-dialog-leave-to :is(.dialog, .picker, .viewer, .popover, .night-dialog, .caps-dialog, .review-dialog, .checkpoint-dialog, .retro-dialog, .handoff-dialog, .worktree-dialog, .git-commit-dialog, .memory-dialog, .history-dialog) {
   opacity: 0;
   transform: translateY(8px) scale(0.98);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .overlay-dialog-enter-from :is(.dialog, .picker, .viewer, .popover),
-  .overlay-dialog-leave-to :is(.dialog, .picker, .viewer, .popover) {
+  .overlay-dialog-enter-from :is(.dialog, .picker, .viewer, .popover, .night-dialog, .caps-dialog, .review-dialog, .checkpoint-dialog, .retro-dialog, .handoff-dialog, .worktree-dialog, .git-commit-dialog, .memory-dialog, .history-dialog),
+  .overlay-dialog-leave-to :is(.dialog, .picker, .viewer, .popover, .night-dialog, .caps-dialog, .review-dialog, .checkpoint-dialog, .retro-dialog, .handoff-dialog, .worktree-dialog, .git-commit-dialog, .memory-dialog, .history-dialog) {
     transform: none;
+  }
+}
+
+/* Плавное сворачивание раскрывающихся блоков ленты: строка сетки едет от 0fr
+   к высоте содержимого, внутренняя обертка обрезает выступ. Разметка:
+   <Transition name="fold"><div v-if class="fold"><div class="fold-inner">...</div></div></Transition>. */
+.fold {
+  display: grid;
+  grid-template-rows: 1fr;
+}
+
+.fold-inner {
+  min-height: 0;
+  /* clip, а не hidden: hidden сделал бы обертку скролл-контейнером и сломал
+     липкие шапки вложенных карточек (они липнут к своей ленте, не к fold). */
+  overflow: clip;
+}
+
+.fold-enter-active,
+.fold-leave-active {
+  transition:
+    grid-template-rows 0.22s cubic-bezier(0.2, 0.9, 0.3, 1),
+    opacity 0.16s ease;
+}
+
+.fold-enter-from,
+.fold-leave-to {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fold-enter-active,
+  .fold-leave-active {
+    transition: none;
   }
 }
 
@@ -431,6 +466,29 @@ textarea {
 .row-icon {
   position: relative;
   top: 1px;
+}
+
+/* Вид изменения файла - как подсветка diff: создано зеленым, изменено синим,
+   удалено красным; остальные виды - семантическим цветом статуса. */
+.change-kind-added {
+  color: var(--green);
+}
+
+.change-kind-modified {
+  color: var(--accent);
+}
+
+.change-kind-deleted,
+.change-kind-conflict {
+  color: var(--danger);
+}
+
+.change-kind-renamed {
+  color: var(--warning);
+}
+
+.change-kind-other {
+  color: var(--text-faint);
 }
 
 /* Телефонный экран: тач-эргономика и читаемые размеры. Порог совпадает

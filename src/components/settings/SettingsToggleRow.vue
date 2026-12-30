@@ -28,6 +28,10 @@ function onChange(event: Event): void {
 
 <style scoped>
 .toggle-row {
+  /* Скрытый чекбокс позиционируется внутри строки: без своего containing
+     block он привязывался к области сессии, вылезал из прокрутки настроек и
+     фокус при клике прокручивал всю панель настроек вверх. */
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;

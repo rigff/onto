@@ -17,6 +17,8 @@ import Icon from "../ui/Icon.vue";
 import RollingCount from "../ui/RollingCount.vue";
 import ToolResultCard from "./ToolResultCard.vue";
 import ToolUseCard from "./ToolUseCard.vue";
+import type { TooltipContent } from "../../lib/modules/tooltip";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 const props = defineProps<{ items: DisplayMessage[] }>();
 
@@ -101,13 +103,12 @@ const chips = computed<GroupChip[]>(() =>
   })),
 );
 
-const headerTitle = computed(() => {
-  const parts = chips.value.map((chip) => `${chip.label} ×${chip.count}`);
-  if (actionCount.value > 0) parts.push(actionsLabel(actionCount.value));
-  if (errorCount.value > 0) parts.push(errorsLabel(errorCount.value));
-  if (totalDurationMs.value > 0) parts.push(formatDuration(totalDurationMs.value));
-  return `Цепочка вызовов: ${parts.join(" · ")} (Shift+клик - все группы)`;
-});
+/** Состав цепочки уже виден в шапке: подсказка только про Shift+клик. */
+const headerTitle = computed<TooltipContent>(() => ({
+  description: expanded.value
+    ? "Shift+клик - свернуть все группы ленты"
+    : "Shift+клик - раскрыть все группы ленты",
+}));
 </script>
 
 <template>
@@ -116,7 +117,7 @@ const headerTitle = computed(() => {
       :ref="bindHeader"
       class="group-header"
       :style="headerStyle"
-      :title="headerTitle"
+      v-tooltip="headerTitle"
       :aria-expanded="expanded"
       @click="onToggle"
     >
@@ -138,15 +139,21 @@ const headerTitle = computed(() => {
         </span>
       </span>
     </button>
-    <TransitionGroup v-if="expanded" name="group-entry" tag="div" class="group-body">
-      <ToolUseCard
-        v-for="pair in chain.pairs"
-        :key="pair.key"
-        :message="pair.use"
-        :result="pair.result"
-      />
-      <ToolResultCard v-for="orphan in chain.orphans" :key="orphan.id" :message="orphan" />
-    </TransitionGroup>
+    <Transition name="fold">
+      <div v-if="expanded" class="group-fold fold">
+        <div class="fold-inner">
+          <TransitionGroup name="group-entry" tag="div" class="group-body">
+            <ToolUseCard
+              v-for="pair in chain.pairs"
+              :key="pair.key"
+              :message="pair.use"
+              :result="pair.result"
+            />
+            <ToolResultCard v-for="orphan in chain.orphans" :key="orphan.id" :message="orphan" />
+          </TransitionGroup>
+        </div>
+      </div>
+    </Transition>
   </div>
 </template>
 

@@ -7,6 +7,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ref } from "vue";
 
 import { randomUuid } from "../modules/uuid";
+import type { AutonomyState } from "../types";
 import type { RemoteClientInfo } from "./clients";
 import type { SessionEventEnvelope } from "./sessions";
 import type { WorkspaceTab } from "./workspace";
@@ -41,6 +42,9 @@ export interface SessionTitleChange {
 }
 type SessionTitleListener = (change: SessionTitleChange) => void;
 let sessionTitleListener: SessionTitleListener | null = null;
+/** Снимок состояния автопилота (одинаков для окна и веб-клиентов). */
+type AutonomyListener = (states: AutonomyState[]) => void;
+let autonomyListener: AutonomyListener | null = null;
 
 let socket: WebSocket | null = null;
 let socketReadyPromise: Promise<void> | null = null;
@@ -87,6 +91,7 @@ export interface SessionStartPayload {
   resume: boolean;
   model?: string;
   allowBypassPermissions?: boolean;
+  autonomyGuard?: boolean;
 }
 
 export async function startSessionTransport(
@@ -182,6 +187,30 @@ export function onSessionTitleChanged(listener: SessionTitleListener): () => voi
     disposed = true;
     unlisten?.();
     if (sessionTitleListener === listener) sessionTitleListener = null;
+  };
+}
+
+/** Подписка на изменения автопилота: окну событие шлет бэкенд, браузеру -
+ *  сообщение WebSocket. Возвращает функцию отписки. */
+export function onAutonomyState(listener: AutonomyListener): () => void {
+  autonomyListener = listener;
+  if (!isTauri()) {
+    return () => {
+      if (autonomyListener === listener) autonomyListener = null;
+    };
+  }
+  let disposed = false;
+  let unlisten: (() => void) | null = null;
+  void listen<AutonomyState[]>("autonomy-state", (event) => {
+    if (!disposed) listener(event.payload);
+  }).then((stop) => {
+    if (disposed) stop();
+    else unlisten = stop;
+  });
+  return () => {
+    disposed = true;
+    unlisten?.();
+    if (autonomyListener === listener) autonomyListener = null;
   };
 }
 
@@ -310,6 +339,11 @@ function isSessionTitleMessage(message: unknown): message is { sessionTitle: Ses
   return typeof message === "object" && message !== null && "sessionTitle" in message;
 }
 
+/** Сообщение сокета со снимком автопилота. */
+function isAutonomyMessage(message: unknown): message is { autonomy: AutonomyState[] } {
+  return typeof message === "object" && message !== null && "autonomy" in message;
+}
+
 function connectSocket(): void {
   if (isTauri() || socket) return;
   const current = new WebSocket(socketUrl());
@@ -338,6 +372,10 @@ function connectSocket(): void {
     }
     if (isSessionTitleMessage(message)) {
       sessionTitleListener?.(message.sessionTitle);
+      return;
+    }
+    if (isAutonomyMessage(message)) {
+      autonomyListener?.(message.autonomy);
       return;
     }
     const envelope = message as SessionEventEnvelope;

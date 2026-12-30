@@ -2,14 +2,18 @@
 import { computed, defineAsyncComponent, ref } from "vue";
 
 import { useStickyHeader } from "../../lib/composables/useStickyHeader";
+import { isTauri } from "../../lib/api/transport";
 import { errorsLabel, stepsLabel, summarizeActivity } from "../../lib/modules/activity-summary";
 import { isChatExpanded, rememberChatExpanded } from "../../lib/modules/chat-expanded";
+import { openFileInEditor } from "../../lib/modules/editor-links";
+import { useSessionCwd } from "../../lib/modules/session-context";
 import { formatDuration } from "../../lib/modules/timestamps";
 import { describeToolCall, displayToolName, type ToolView } from "../../lib/modules/tool-format";
 import type { DisplayMessage } from "../../lib/types";
 import Icon from "../ui/Icon.vue";
 import DiffView from "./DiffView.vue";
 import ToolResultCard from "./ToolResultCard.vue";
+import { vTooltip } from "../../lib/modules/tooltip-directive";
 
 // Лог подагента ссылается на карточки вызовов - асинхронный импорт рвет цикл.
 const SubagentLog = defineAsyncComponent(() => import("./SubagentLog.vue"));
@@ -35,6 +39,35 @@ const hasInputDetail = computed(
 );
 const running = computed(() => !pending.value && props.message.durationMs === undefined);
 const failed = computed(() => props.result?.isError === true);
+
+/** Открытие файла в редакторе доступно только в окне приложения. */
+const canOpenEditor = isTauri();
+const sessionCwd = useSessionCwd();
+
+/** Строка для «В редакторе»: начало сниппета cat -n из результата правки. */
+const diffStartLine = computed(() => {
+  if (!diffView.value) return undefined;
+  const match = /^[ \t]*(\d+)[\t→]/m.exec(props.result?.text ?? "");
+  if (match?.[1]) {
+    const line = Number(match[1]);
+    if (Number.isFinite(line) && line > 0) return line;
+  }
+  return props.message.toolName === "Write" ? 1 : undefined;
+});
+
+function openDiffInEditor(): void {
+  const filePath = diffView.value?.filePath;
+  if (!filePath) return;
+  const isAbsolute = /^[A-Za-z]:[\\/]/.test(filePath) || filePath.startsWith("/");
+  if (!isAbsolute && !sessionCwd?.value) return;
+  const base = (sessionCwd?.value ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const absolute = isAbsolute
+    ? filePath
+    : `${base}/${filePath.replace(/\\/g, "/").replace(/^\/+/, "")}`;
+  void openFileInEditor(absolute, diffStartLine.value).catch((error: unknown) => {
+    console.error("[onto] Не удалось открыть файл в редакторе:", error);
+  });
+}
 
 function toggle(): void {
   const collapsing = expanded.value;
@@ -85,7 +118,7 @@ const subagentBadge = computed(() => {
       :ref="bindHeader"
       class="tool-header"
       :style="headerStyle"
-      :title="pending ? 'Ввод ещё не разобран' : (view.title ?? view.summary)"
+      v-tooltip="pending ? 'Ввод ещё не разобран' : (view.title ?? view.summary)"
       :aria-expanded="expanded"
       @click="toggle"
     >
@@ -104,20 +137,31 @@ const subagentBadge = computed(() => {
         {{ formatDuration(message.durationMs) }}
       </span>
     </button>
-    <div v-if="expanded" class="tool-body">
-      <!-- Результат вложен прямо под своим вызовом: видно, к какому Read он относится. -->
-      <div
-        v-if="hasInputDetail"
-        class="tool-detail"
-        :class="{ divided: result || message.subagent }"
-      >
-        <DiffView v-if="diffView" :lines="diffView.lines" :file-path="diffView.filePath" />
-        <pre v-else-if="textView !== null" class="tool-text">{{ textView }}</pre>
-        <pre v-else-if="pending" class="tool-text">{{ message.inputPartial }}</pre>
+    <Transition name="fold">
+      <div v-if="expanded" class="tool-body fold">
+        <div class="fold-inner">
+          <!-- Результат вложен прямо под своим вызовом: видно, к какому Read он относится. -->
+          <div
+            v-if="hasInputDetail"
+            class="tool-detail"
+            :class="{ divided: result || message.subagent }"
+          >
+            <DiffView
+              v-if="diffView"
+              :lines="diffView.lines"
+              :file-path="diffView.filePath"
+              :can-open-in-editor="canOpenEditor"
+              hide-path
+              @open-editor="openDiffInEditor"
+            />
+            <pre v-else-if="textView !== null" class="tool-text">{{ textView }}</pre>
+            <pre v-else-if="pending" class="tool-text">{{ message.inputPartial }}</pre>
+          </div>
+          <SubagentLog v-if="message.subagent" :run="message.subagent" />
+          <ToolResultCard v-if="result" :message="result" nested />
+        </div>
       </div>
-      <SubagentLog v-if="message.subagent" :run="message.subagent" />
-      <ToolResultCard v-if="result" :message="result" nested />
-    </div>
+    </Transition>
   </div>
 </template>
 
@@ -288,15 +332,18 @@ const subagentBadge = computed(() => {
   background: var(--bg);
 }
 
+/* Внутренняя обертка сворачивания: содержимое карточки без собственных полей. */
+.tool-body .fold-inner {
+  display: flex;
+  flex-direction: column;
+}
+
 /* Ввод инструмента отделен от вложенного результата тонкой линией. */
 .tool-detail.divided {
   border-bottom: 1px solid var(--border);
 }
 
-/* Путь уже есть в шапке карточки: внутри диффа он не дублируется. */
-.tool-detail :deep(.diff-file) {
-  display: none;
-}
+/* Путь уже есть в шапке карточки: внутри диффа остается только кнопка редактора. */
 
 /* В узкой колонке подсказка вызова не помещается и только обрезается. */
 @container (max-width: 620px) {

@@ -5,6 +5,9 @@ cd /d "%~dp0"
 
 rem Собирает exe и установщик Onto через tauri build и кладет их в release.
 rem Аргумент --no-pause отключает паузу в конце (для запуска из скриптов).
+rem Аргумент --fast передает сборку в build-fast.bat (быстрый exe без установщика).
+
+if /i "%~1"=="--fast" goto :fast_mode
 
 where npm >nul 2>nul
 if errorlevel 1 (
@@ -40,3 +43,7 @@ exit /b 0
 echo [onto] Сборка не удалась.
 if /i not "%~1"=="--no-pause" pause
 exit /b 1
+
+:fast_mode
+call "%~dp0build-fast.bat" %2
+exit /b %errorlevel%
